@@ -305,6 +305,13 @@ public:
     bool disconnect_peer(std::shared_ptr<Peer> peer, const std::string& reason);
 
     /**
+     * @brief Начислить штрафные очки пиру за нарушение протокола/консенсуса.
+     *
+     * При достижении порога пир получает временный бан по IP и отключается.
+     */
+    bool misbehaving_peer(std::shared_ptr<Peer> peer, uint32_t points, const std::string& reason);
+
+    /**
      * @brief Добавить ручной бан по IP
      */
     bool set_manual_ban(const std::string& address_or_ip, uint64_t ban_seconds);
@@ -447,6 +454,7 @@ private:
         bytes secure_hello_payload;
         Hash256 channel_binding{};
         secure_bytes pending_private_key;
+        std::shared_ptr<const crypto::falcon512::ExpandedKeyPair> local_expanded_keypair;
         Address local_auth_address{};
         bool is_inbound = false;
         bool secure_established = false;
@@ -461,6 +469,8 @@ private:
         std::chrono::steady_clock::time_point last_score_decay_at;
         std::deque<std::chrono::steady_clock::time_point> recent_inv_msgs;
         std::deque<std::chrono::steady_clock::time_point> recent_getdata_msgs;
+        std::deque<std::chrono::steady_clock::time_point> recent_getheaders_msgs;
+        std::deque<std::chrono::steady_clock::time_point> recent_getblocks_msgs;
         std::deque<std::chrono::steady_clock::time_point> recent_addr_msgs;
         std::deque<std::chrono::steady_clock::time_point> recent_all_msgs;
         std::deque<std::chrono::steady_clock::time_point> recent_tx_msgs;
@@ -501,6 +511,9 @@ private:
     // Список добавленных узлов для постоянного подключения
     std::vector<std::string> added_nodes_;
     bytes private_key_;  // Приватный ключ для подключений
+    secure_bytes cached_identity_seed_;
+    std::shared_ptr<const crypto::falcon512::ExpandedKeyPair> cached_identity_keypair_;
+    Address cached_identity_address_;
 
     int local_port_ = 0;  // Порт, на котором слушаем (для проверки self-connection)
     std::chrono::milliseconds outbound_connect_timeout_{5000};
@@ -526,6 +539,11 @@ private:
     HandshakeBucket inbound_handshake_bucket_;
     std::unordered_map<std::string, HandshakeBucket> inbound_handshake_group_buckets_;
     bool admit_inbound_handshake_unlocked(const std::string& address);
+    bool resolve_local_identity_unlocked(
+        const bytes& private_key,
+        std::shared_ptr<const crypto::falcon512::ExpandedKeyPair>& out_keypair,
+        Address& out_address
+    );
 
     /**
      * @brief Обработать пира (чтение сообщений, аутентификация)

@@ -487,6 +487,7 @@ if(BUILD_QT_GUI)
         src/qt/corporatepage_history.cpp
     )
     set_target_properties(test_gui_contract PROPERTIES AUTOMOC ON AUTOUIC ON AUTORCC ON)
+    target_compile_definitions(test_gui_contract PRIVATE GEOCOIN_ENABLE_GUI_TEST_HOOKS=1)
     target_include_directories(test_gui_contract PRIVATE src/qt "${CMAKE_CURRENT_SOURCE_DIR}/include")
     target_link_libraries(
         test_gui_contract
@@ -546,6 +547,7 @@ if(BUILD_QT_GUI)
         src/qt/geocoin.qrc
     )
     set_target_properties(test_gui_wallet_lifecycle PROPERTIES AUTOMOC ON AUTOUIC ON AUTORCC ON)
+    target_compile_definitions(test_gui_wallet_lifecycle PRIVATE GEOCOIN_ENABLE_GUI_TEST_HOOKS=1)
     target_include_directories(test_gui_wallet_lifecycle PRIVATE src/qt "${CMAKE_CURRENT_SOURCE_DIR}/include")
     target_link_libraries(test_gui_wallet_lifecycle PRIVATE ${_gui_lifecycle_libraries})
     geocoin_stage_runtime_dependencies(test_gui_wallet_lifecycle)
@@ -1151,3 +1153,40 @@ target_compile_definitions(test_chainstate_determinism PRIVATE
 geocoin_stage_runtime_dependencies(test_chainstate_determinism)
 add_test(NAME test_chainstate_determinism COMMAND test_chainstate_determinism)
 set_tests_properties(test_chainstate_determinism PROPERTIES LABELS "consensus;determinism" TIMEOUT 180)
+
+add_executable(test_falcon512_security tests/test_falcon512_security.cpp)
+target_link_libraries(test_falcon512_security PRIVATE
+    geocoin_network_peer
+    geocoin_wallet
+    geocoin_state
+    geocoin_storage
+    geocoin_consensus
+    geocoin_core
+    geocoin_crypto
+)
+geocoin_stage_runtime_dependencies(test_falcon512_security)
+add_test(NAME test_falcon512_security COMMAND test_falcon512_security)
+set_tests_properties(test_falcon512_security PROPERTIES LABELS "crypto;security;oqs" TIMEOUT 120)
+
+add_executable(test_security_audit_regressions tests/test_security_audit_regressions.cpp)
+target_link_libraries(test_security_audit_regressions PRIVATE
+    geocoin_rpc
+    geocoin_node
+    geocoin_network
+    geocoin_blockchain
+    geocoin_state
+    geocoin_storage
+    geocoin_wallet
+    geocoin_consensus
+    geocoin_chain
+    geocoin_core
+    geocoin_crypto
+)
+target_compile_definitions(test_security_audit_regressions PRIVATE
+    GEOCOIN_ENABLE_RPC_SERVER_TEST_ACCESS
+    GEOCOIN_ENABLE_PEER_MANAGER_TEST_ACCESS
+    GEOCOIN_ENABLE_CHAINSTATE_TEST_ACCESS
+)
+geocoin_stage_runtime_dependencies(test_security_audit_regressions)
+add_test(NAME test_security_audit_regressions COMMAND test_security_audit_regressions)
+set_tests_properties(test_security_audit_regressions PROPERTIES LABELS "security;consensus;p2p;rpc" TIMEOUT 180)

@@ -102,6 +102,7 @@ std::vector<Amount> ChainState::project_block_transaction_fees(
     fees.reserve(transactions.size() - first_index);
 
     std::map<Hash256, const core::Transaction*> earlier_transactions;
+    std::set<std::pair<Hash256, uint32_t>> spent_outpoints;
     SidechainOverlay overlay;
     for (size_t i = first_index; i < transactions.size(); ++i) {
         const auto& tx = transactions[i];
@@ -109,7 +110,8 @@ std::vector<Amount> ChainState::project_block_transaction_fees(
             tx.type == core::TransactionType::REDEEM_SIDECHAIN) {
             SidechainRegistryEntry entry;
             Amount fee = 0;
-            if (SidechainReadView(*this, &overlay).get_sidechain_registry(tx.sidechain_id, entry)) {
+            if (SidechainReadView(*this, &overlay, &earlier_transactions, &spent_outpoints, applying_height)
+                    .get_sidechain_registry(tx.sidechain_id, entry)) {
                 fee = consensus::calc_sidechain_fee(tx.sidechain_amount, entry.fee_bps);
             }
             fees.push_back(fee >= 0 ? fee : 0);
@@ -118,7 +120,8 @@ std::vector<Amount> ChainState::project_block_transaction_fees(
         }
 
         if (core::is_sidechain_transition_type(tx.type)) {
-            const SidechainReadView view(*this, &overlay);
+            const SidechainReadView view(
+                *this, &overlay, &earlier_transactions, &spent_outpoints, applying_height);
             SidechainTransition transition;
             // An inapplicable transition leaves the overlay unchanged; the
             // block is rejected when that transaction is applied.
@@ -135,6 +138,11 @@ std::vector<Amount> ChainState::project_block_transaction_fees(
                 }
                 for (auto& [id, deposit] : transition.deposits) overlay.deposits[id] = std::move(deposit);
                 for (auto& [id, entry] : transition.registries) overlay.registries[id] = std::move(entry);
+            }
+        }
+        if (!tx.is_coinbase() && tx.type != core::TransactionType::ANGLE_COMMITMENT) {
+            for (const auto& input : tx.inputs) {
+                spent_outpoints.emplace(input.prev_tx_hash, input.vout);
             }
         }
         earlier_transactions.emplace(tx.get_hash(), &tx);

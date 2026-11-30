@@ -135,11 +135,11 @@ bool PeerManager::start_authentication(
         return false;
     }
 
-    // Вычисляем наш адрес
+    // Вычисляем (или берем из кеша) расширенную ключевую пару и адрес.
+    std::shared_ptr<const crypto::falcon512::ExpandedKeyPair> local_expanded_keypair;
     Address our_address;
-
-    if (!crypto::compute_address_from_private_key(our_private_key, our_address)) {
-        GEO_LOG_ERROR("peers", "start_authentication: failed to compute address from private key");
+    if (!resolve_local_identity_unlocked(our_private_key, local_expanded_keypair, our_address)) {
+        GEO_LOG_ERROR("peers", "start_authentication: failed to derive local Falcon identity");
         return false;
     }
 
@@ -158,8 +158,9 @@ bool PeerManager::start_authentication(
         return false;
     }
 
+    ctx.local_expanded_keypair = std::move(local_expanded_keypair);
     ctx.local_auth_address = std::move(our_address);
-    ctx.pending_private_key.assign(our_private_key.begin(), our_private_key.end());
+    utils::cleanse_container(ctx.pending_private_key);
     ctx.secure_hello_payload = payload;
     ctx.secure_handshake = std::move(handshake);
     ctx.peer->set_state(PeerState::AUTHENTICATING);
@@ -273,12 +274,20 @@ void PeerManager::handle_secure_reply(PeerContext& ctx, const bytes& payload) {
         ctx.secure_handshake.reset();
         ctx.secure_hello_payload.clear();
 
-        bytes auth_key(ctx.pending_private_key.begin(), ctx.pending_private_key.end());
-        utils::ScopedContainerCleanser<bytes> auth_key_cleanser(auth_key);
-        if (!authenticator_.start_as_prover(
-                auth_key, ctx.channel_binding, ctx.auth_session)) {
+        bool prover_started = false;
+        if (ctx.local_expanded_keypair && ctx.local_expanded_keypair->valid()) {
+            prover_started = authenticator_.start_as_prover(
+                ctx.local_expanded_keypair, ctx.channel_binding, ctx.auth_session);
+        } else {
+            bytes auth_key(ctx.pending_private_key.begin(), ctx.pending_private_key.end());
+            utils::ScopedContainerCleanser<bytes> auth_key_cleanser(auth_key);
+            prover_started = authenticator_.start_as_prover(
+                auth_key, ctx.channel_binding, ctx.auth_session);
+        }
+        if (!prover_started) {
             throw std::runtime_error("Falcon prover initialization failed");
         }
+        ctx.local_expanded_keypair.reset();
         utils::cleanse_container(ctx.pending_private_key);
 
         if (!send_local_version(ctx)) {
@@ -622,15 +631,23 @@ void PeerManager::handle_response(
         // ждём reverse challenge от outbound, не выставляя READY преждевременно.
         if (authenticator_.is_authenticated(ctx.auth_session)) {
             if (ctx.is_inbound) {
-                bytes auth_key(
-                    ctx.pending_private_key.begin(), ctx.pending_private_key.end());
-                utils::ScopedContainerCleanser<bytes> auth_key_cleanser(auth_key);
-                if (!authenticator_.start_as_prover(
-                        auth_key, ctx.channel_binding, ctx.auth_session)) {
+                bool prover_started = false;
+                if (ctx.local_expanded_keypair && ctx.local_expanded_keypair->valid()) {
+                    prover_started = authenticator_.start_as_prover(
+                        ctx.local_expanded_keypair, ctx.channel_binding, ctx.auth_session);
+                } else {
+                    bytes auth_key(
+                        ctx.pending_private_key.begin(), ctx.pending_private_key.end());
+                    utils::ScopedContainerCleanser<bytes> auth_key_cleanser(auth_key);
+                    prover_started = authenticator_.start_as_prover(
+                        auth_key, ctx.channel_binding, ctx.auth_session);
+                }
+                if (!prover_started) {
                     GEO_LOG_ERROR("peers", "Failed to start reverse authentication prover");
                     disconnect_peer_unlocked(ctx, "reverse-auth-prover-start-failed");
                     return;
                 }
+                ctx.local_expanded_keypair.reset();
                 utils::cleanse_container(ctx.pending_private_key);
                 ctx.peer->set_state(PeerState::AUTHENTICATING);
                 ctx.last_useful_message_at = std::chrono::steady_clock::now();

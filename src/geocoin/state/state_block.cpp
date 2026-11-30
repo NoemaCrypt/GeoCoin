@@ -55,6 +55,9 @@ bool ChainState::apply_block(const core::Block& block,
     } block_time_scope(*this, block.header.timestamp);
 
     const bool is_genesis = (block.header.prev_block_hash == Hash256{});
+    if (block.transactions.empty()) {
+        return invalid("bad-blk-length");
+    }
     if (!is_genesis && current_height_ == (std::numeric_limits<Height>::max)()) {
         GEO_LOG_ERROR("chainstate", "Cannot apply block: height overflow");
         return false;
@@ -63,6 +66,13 @@ bool ChainState::apply_block(const core::Block& block,
     for (const auto& tx : block.transactions) {
         if (!consensus::is_final_transaction(tx, applying_height, block.header.timestamp)) {
             return invalid("bad-txns-nonfinal");
+        }
+    }
+    if (!is_genesis) {
+        consensus::ValidationState hardening_state;
+        if (!consensus::check_block_transaction_hardening(block, applying_height, hardening_state)) {
+            validation = hardening_state;
+            return false;
         }
     }
 
@@ -398,7 +408,7 @@ bool ChainState::apply_block(const core::Block& block,
             prepare_card_undo_(tx, tx_undo);
         }
 
-        if (!is_coinbase) {
+        if (!is_coinbase && !core::is_multisig_family_type(tx.type)) {
             std::set<std::string> seen_witness_pubkeys;
             for (const auto& w : tx.witnesses) {
                 // Same filter as register_witness_pubkeys_from_tx(): undo must
@@ -451,14 +461,12 @@ bool ChainState::apply_block(const core::Block& block,
 
     block_undo.interest_pool_delta = interest_pool_delta;
 
-    // Сохраняем undo данные
+    // Сохраняем undo данные (удаление устаревших undo выполняется строго ПОСЛЕ
+    // успешного commit_batch() и только вне многоблочного reorg, чтобы откат
+    // никогда не потерял undo-записи активной цепи).
     if (!save_block_undo(block_undo)) {
         GEO_LOG_ERROR("chainstate", "Failed to save undo data (cannot guarantee rollback)");
         return fail_with_rollback(block.transactions.size(), "undo persistence failure");
-    }
-    if (!prune_expired_undo_(applying_height)) {
-        GEO_LOG_ERROR("chainstate", "Failed to prune expired undo data");
-        return fail_with_rollback(block.transactions.size(), "undo pruning failure");
     }
 
     if (is_genesis) {
@@ -567,6 +575,14 @@ bool ChainState::apply_block(const core::Block& block,
     // Persistent storage is the authority for disconnects. Keeping every
     // serialized undo object in RAM duplicates an ever-growing history.
     undo_log_.erase(hash256_to_hex(block_undo.block_hash));
+
+    // Prune expired undo only after commit succeeds and never while a
+    // multi-block reorg is in progress.
+    if (!defer_undo_pruning_ && !is_genesis) {
+        if (!prune_expired_undo_(applying_height)) {
+            GEO_LOG_WARN("chainstate", "Deferred expired undo pruning at height " << applying_height);
+        }
+    }
 
     // ANGLE_COMMITMENT transactions are same-block authorization envelopes.
     // Their full transactions remain available through the persistent tx index,

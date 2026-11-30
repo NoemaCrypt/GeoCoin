@@ -346,6 +346,11 @@ bool BlockStorage::open(
     options_ = options;
     last_open_error_.clear();
 
+    if (backend != StorageBackend::ROCKSDB) {
+        last_open_error_ = "Unsupported block storage backend";
+        return false;
+    }
+
     const auto chain_path = utils::path_from_utf8(path_ + "/chaindata/blocks");
     const auto index_path = utils::path_from_utf8(path_ + "/index/blocks");
     const auto chain_utf8 = chain_path.u8string();
@@ -353,8 +358,17 @@ bool BlockStorage::open(
     chaindata_path_.assign(chain_utf8.begin(), chain_utf8.end());
     index_path_.assign(index_utf8.begin(), index_utf8.end());
 
-    std::filesystem::create_directories(chain_path);
-    std::filesystem::create_directories(index_path);
+    std::error_code dir_ec;
+    std::filesystem::create_directories(chain_path, dir_ec);
+    if (dir_ec) {
+        last_open_error_ = "Failed to create chaindata directory: " + dir_ec.message();
+        return false;
+    }
+    std::filesystem::create_directories(index_path, dir_ec);
+    if (dir_ec) {
+        last_open_error_ = "Failed to create block index directory: " + dir_ec.message();
+        return false;
+    }
 
     if (!ensure_backend_marker(chaindata_path_, backend) ||
         !ensure_backend_marker(index_path_, backend)) {
@@ -362,7 +376,6 @@ bool BlockStorage::open(
         return false;
     }
 
-    if (backend != StorageBackend::ROCKSDB) return false;
     chain_db_ = std::make_unique<RocksDBStore>(BlockStoreRole::CHAIN_DATA);
     index_db_ = std::make_unique<RocksDBStore>(BlockStoreRole::INDEX);
 
@@ -1092,7 +1105,7 @@ bool BlockStorage::delete_block(const Hash256& block_hash) {
     batch.push_back({KVWrite::Type::DELETE_KEY, witness_payload_key(block_hash), {}});
     batch.push_back({KVWrite::Type::DELETE_KEY, witness_payload_hash_key(block_hash), {}});
 
-    return db_write_batch(std::move(batch), false);
+    return db_write_batch(std::move(batch), true);
 }
 
 bool BlockStorage::prune_block_body_at_height(Height height, Hash256* pruned_hash) {
@@ -1203,7 +1216,7 @@ bool BlockStorage::prune_block_bodies_below_height(
     if (!db_put(
             kBlockBodyPruneNextHeightKey,
             std::string(reinterpret_cast<const char*>(next_data.data()), next_data.size()),
-            false
+            true
         )) {
         return false;
     }
@@ -1621,7 +1634,7 @@ bool BlockStorage::set_pruning_stats(const PruningStats& stats) {
     return db_put(
         kPruneStatsKey,
         std::string(reinterpret_cast<const char*>(data.data()), data.size()),
-        false
+        true
     );
 }
 
@@ -1645,7 +1658,7 @@ bool BlockStorage::set_witness_pruned_height(Height height) {
     return db_put(
         kWitnessPrunedHeightKey,
         std::string(reinterpret_cast<const char*>(data.data()), data.size()),
-        false
+        true
     );
 }
 
@@ -1696,7 +1709,7 @@ bool BlockStorage::set_witness_payload(const Hash256& block_hash, const bytes& p
         std::string(reinterpret_cast<const char*>(payload_hash.data()), payload_hash.size())
     });
 
-    return db_write_batch(std::move(batch), false);
+    return db_write_batch(std::move(batch), true);
 }
 
 bool BlockStorage::build_witness_payload_from_block(const Hash256& block_hash, bytes& out) const {
@@ -1849,9 +1862,29 @@ uint64_t BlockStorage::get_size() const {
         }
         std::filesystem::recursive_directory_iterator it(directory, ec), end;
         for (; !ec && it != end; it.increment(ec)) {
-            if (it->is_regular_file(ec)) total += it->file_size(ec);
+            std::error_code entry_ec;
+            if (!it->is_regular_file(entry_ec)) {
+                if (entry_ec && entry_ec != std::errc::no_such_file_or_directory) {
+                    ec = entry_ec;
+                    break;
+                }
+                continue;
+            }
+            const auto sz = it->file_size(entry_ec);
+            if (entry_ec) {
+                if (entry_ec == std::errc::no_such_file_or_directory) {
+                    // Background RocksDB compaction can remove an SST file between
+                    // directory enumeration and stat(); skip vanished files safely.
+                    continue;
+                }
+                ec = entry_ec;
+                break;
+            }
+            total += sz;
         }
-        if (ec) throw ReadError(ReadStatus::IO_ERROR, "Storage size scan: " + ec.message());
+        if (ec && ec != std::errc::no_such_file_or_directory) {
+            throw ReadError(ReadStatus::IO_ERROR, "Storage size scan: " + ec.message());
+        }
     }
 
     {

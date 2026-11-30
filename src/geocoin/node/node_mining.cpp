@@ -258,39 +258,53 @@ void Node::mining_thread(int thread_id) {
 
         const uint32_t prev_timestamp = static_cast<uint32_t>(parent_snapshot.median_time_past);
         const Hash256 prev_hash = parent_snapshot.hash;
-        bool found = miner.mine_block_optimized(
-            block,
-            block.header.bits,
-            prev_timestamp,
-            prev_hash,
-            parent_snapshot.height + 1,
-            max_iterations,
-            &mining_,
-            thread_id,
-            &total_hashes_,
-            nonce_step
-        );
-        next_nonce = block.header.nonce;
+        bool found = false;
+        while (mining_) {
+            const uint64_t batch_start_nonce = block.header.nonce;
+            found = miner.mine_block_optimized(
+                block,
+                block.header.bits,
+                prev_timestamp,
+                prev_hash,
+                parent_snapshot.height + 1,
+                max_iterations,
+                &mining_,
+                thread_id,
+                &total_hashes_,
+                nonce_step
+            );
+            next_nonce = block.header.nonce;
 
-        if (!found && mining_) {
+            if (found || !mining_) {
+                break;
+            }
+
             if (config_.mining_cooperative_pause_us > 0) {
                 pause_cpu_mining_worker(mining_, std::chrono::microseconds(config_.mining_cooperative_pause_us));
             } else {
                 std::this_thread::yield();
             }
+
+            if (!blockchain_->is_active_tip(parent_snapshot.hash)) {
+                // Tip изменился, другой поток нашел блок - начинаем майнить новый блок
+                break;
+            }
+            if (block.header.nonce < batch_start_nonce) {
+                // Nonce переполнился - пересоздаем шаблон блока с обновленным timestamp
+                break;
+            }
+
+            // Проверяем обновления mempool / периодическое обновление шаблона (как в Bitcoin)
+            const uint64_t nTime = std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::system_clock::now().time_since_epoch()
+            ).count();
+            if (nTime >= nStart + 60 ||
+                (mempool_->get_transactions_updated() != nTransactionsUpdatedLast && nTime >= nStart + 5)) {
+                break;
+            }
         }
 
-        if (!blockchain_->is_active_tip(parent_snapshot.hash)) {
-            // Tip изменился, другой поток нашел блок - начинаем майнить новый блок
-            continue;
-        }
-
-        // Проверяем обновления mempool (как в Bitcoin)
-        uint64_t nTime = std::chrono::duration_cast<std::chrono::seconds>(
-            std::chrono::system_clock::now().time_since_epoch()
-        ).count();
-        if (mempool_->get_transactions_updated() != nTransactionsUpdatedLast && nTime - nStart > 60) {
-            // Mempool обновился и прошло больше 60 секунд - пересоздаем блок
+        if (!found) {
             continue;
         }
 

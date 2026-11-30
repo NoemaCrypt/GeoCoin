@@ -1,5 +1,6 @@
 #include "geocoin/state/state_card_internal.hpp"
 
+#include "geocoin/consensus/consensus.hpp"
 #include "geocoin/utils/bytes.hpp"
 #include "geocoin/utils/logger.hpp"
 
@@ -128,13 +129,20 @@ bool ChainState::apply_card_transaction_(const core::Transaction& tx, Height hei
     return true;
 }
 
-bool ChainState::validate_card_transaction_(const core::Transaction& tx) const {
+bool ChainState::validate_card_transaction_(
+    const core::Transaction& tx,
+    std::optional<Height> evaluation_height,
+    bool require_canonical
+) const {
+    const bool enforce_hardening = require_canonical ||
+        (evaluation_height.has_value() &&
+         consensus::is_transaction_hardening_active(*evaluation_height));
     std::string_view error;
-    if (!validate_card_transition(CardReadView(*this), tx, &error)) {
+    if (!validate_card_transition(CardReadView(*this), tx, &error, enforce_hardening)) {
         if (!error.empty()) GEO_LOG_ERROR("chainstate", error);
         return false;
     }
-    return verify_owned_utxo_inputs_(tx);
+    return verify_owned_utxo_inputs_(tx, nullptr, evaluation_height, require_canonical);
 }
 
 } // namespace geocoin::state

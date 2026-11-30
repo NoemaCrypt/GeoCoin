@@ -130,7 +130,12 @@ void test_shared_limits() {
         auto type = TransactionType::MINT_SIDECHAIN;
         Amount amount = 6 * COIN;
         if (name == "mint-capacity") f.registry.issuance_limit = 10 * COIN;
-        if (name == "mint-fees") f.deposit.amount = 3 * consensus::params::MIN_TX_FEE / 2;
+        if (name == "mint-fees") {
+            f.deposit.amount = 3 * consensus::params::MIN_TX_FEE / 2;
+            // Keep amount within remaining post-fee collateral * multiplier so the
+            // first mint succeeds and the second is rejected specifically on fees.
+            amount = 10000;
+        }
         if (name == "redeem-supply" || name == "redeem-deposit") {
             type = TransactionType::REDEEM_SIDECHAIN;
             f.registry.total_issued = name == "redeem-supply" ? 10 * COIN : 20 * COIN;

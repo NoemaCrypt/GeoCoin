@@ -227,13 +227,16 @@ bool serve_http_client(
     const auto fd = socket_detail::from_fd(socket_fd);
     const auto header_deadline = std::chrono::steady_clock::now() + kHttpReadTimeout;
     raw.reserve(4096);
-    while (raw.find("\r\n\r\n") == std::string::npos) {
+    size_t scan_offset = 0;
+    size_t marker = std::string::npos;
+    while ((marker = raw.find("\r\n\r\n", scan_offset)) == std::string::npos) {
         if (raw.size() >= kMaxHttpHeaderBytes) {
             response = create_plain_response(413, "Payload Too Large", "HTTP header too large");
             send_response(socket_fd, response);
             socket_detail::shutdown_both(fd);
             return true;
         }
+        scan_offset = raw.size() >= 3 ? raw.size() - 3 : 0;
         size_t got = 0;
         const IoStatus status = socket_detail::read_some(
             fd,
@@ -247,7 +250,6 @@ bool serve_http_client(
         raw.append(body_chunk.data(), got);
     }
 
-    const auto marker = raw.find("\r\n\r\n");
     if (marker + 4 > kMaxHttpHeaderBytes) {
         response = create_plain_response(413, "Payload Too Large", "HTTP header too large");
         send_response(socket_fd, response);
@@ -431,6 +433,292 @@ void finish_http_exchange(
     send_response(socket_fd, response);
     socket_detail::shutdown_both(socket_detail::from_fd(socket_fd));
     utils::cleanse_container(response.body);
+}
+
+HTTPClientReader::HTTPClientReader(std::intptr_t socket_fd, std::string remote_addr)
+    : socket_fd_(socket_fd)
+    , remote_addr_(std::move(remote_addr))
+    , deadline_(std::chrono::steady_clock::now() + kHttpReadTimeout) {
+    raw_.reserve(4096);
+}
+
+HTTPClientReader::~HTTPClientReader() {
+    cleanse_secrets();
+}
+
+HTTPClientReader::HTTPClientReader(HTTPClientReader&& other) noexcept
+    : socket_fd_(other.socket_fd_)
+    , remote_addr_(std::move(other.remote_addr_))
+    , raw_(std::move(other.raw_))
+    , header_scan_offset_(other.header_scan_offset_)
+    , headers_parsed_(other.headers_parsed_)
+    , has_length_(other.has_length_)
+    , content_length_(other.content_length_)
+    , request_(std::move(other.request_))
+    , deadline_(other.deadline_) {
+    other.socket_fd_ = -1;
+    other.header_scan_offset_ = 0;
+    other.headers_parsed_ = false;
+    other.has_length_ = false;
+    other.content_length_ = 0;
+}
+
+HTTPClientReader& HTTPClientReader::operator=(HTTPClientReader&& other) noexcept {
+    if (this != &other) {
+        cleanse_secrets();
+        socket_fd_ = other.socket_fd_;
+        remote_addr_ = std::move(other.remote_addr_);
+        raw_ = std::move(other.raw_);
+        header_scan_offset_ = other.header_scan_offset_;
+        headers_parsed_ = other.headers_parsed_;
+        has_length_ = other.has_length_;
+        content_length_ = other.content_length_;
+        request_ = std::move(other.request_);
+        deadline_ = other.deadline_;
+        other.socket_fd_ = -1;
+        other.header_scan_offset_ = 0;
+        other.headers_parsed_ = false;
+        other.has_length_ = false;
+        other.content_length_ = 0;
+    }
+    return *this;
+}
+
+void HTTPClientReader::cleanse_secrets() noexcept {
+    cleanse_http_request_secrets(request_);
+    utils::cleanse_container(raw_);
+}
+
+void HTTPClientReader::send_and_shutdown(const HTTPResponse& response) {
+    if (socket_fd_ < 0) {
+        return;
+    }
+    send_response(socket_fd_, response);
+    socket_detail::shutdown_both(socket_detail::from_fd(socket_fd_));
+}
+
+void HTTPClientReader::on_timeout() {
+    if (socket_fd_ < 0) {
+        return;
+    }
+    if (headers_parsed_ && has_length_ && request_.body.size() < content_length_) {
+        send_and_shutdown(create_plain_response(408, "Request Timeout", "HTTP request body timed out"));
+    } else {
+        socket_detail::shutdown_both(socket_detail::from_fd(socket_fd_));
+    }
+    cleanse_secrets();
+}
+
+HTTPReadStepResult HTTPClientReader::advance(
+    const std::shared_ptr<HTTPRequestGate>& request_gate,
+    const HTTPPreflightHandler& preflight_handler,
+    const HTTPDispatchHandler& dispatch) {
+    if (socket_fd_ < 0) {
+        return HTTPReadStepResult::Closed;
+    }
+    constexpr size_t kMaxBytesPerStep = 256 * 1024;
+    const auto fd = socket_detail::from_fd(socket_fd_);
+    std::array<char, 64 * 1024> chunk{};
+    struct ChunkCleanser {
+        std::array<char, 64 * 1024>& buf;
+        ~ChunkCleanser() { OPENSSL_cleanse(buf.data(), buf.size()); }
+    } chunk_guard{chunk};
+
+    auto recv_once = [&](size_t max_len, size_t& got) -> int {
+        got = 0;
+        while (true) {
+#ifdef _WIN32
+            const int r = ::recv(fd, chunk.data(), static_cast<int>(max_len), 0);
+            if (r == SOCKET_ERROR) {
+#else
+            const ssize_t r = ::recv(fd, chunk.data(), max_len, 0);
+            if (r < 0) {
+#endif
+                const int err = socket_detail::last_error();
+                if (socket_detail::interrupted(err)) {
+                    continue;
+                }
+                if (socket_detail::would_block(err)) {
+                    return 0; // would block
+                }
+                return -1; // error/closed
+            }
+            if (r == 0) {
+                return -2; // EOF
+            }
+            got = static_cast<size_t>(r);
+            return 1; // data
+        }
+    };
+
+    size_t step_bytes = 0;
+    try {
+        while (!headers_parsed_) {
+            const size_t marker = raw_.find("\r\n\r\n", header_scan_offset_);
+            if (marker == std::string::npos) {
+                if (raw_.size() >= kMaxHttpHeaderBytes) {
+                    send_and_shutdown(create_plain_response(413, "Payload Too Large", "HTTP header too large"));
+                    cleanse_secrets();
+                    return HTTPReadStepResult::Closed;
+                }
+                header_scan_offset_ = raw_.size() >= 3 ? raw_.size() - 3 : 0;
+                if (step_bytes >= kMaxBytesPerStep) {
+                    return HTTPReadStepResult::NeedMoreData;
+                }
+                size_t got = 0;
+                const int rc = recv_once(chunk.size(), got);
+                if (rc == 0) {
+                    return HTTPReadStepResult::NeedMoreData;
+                }
+                if (rc < 0) {
+                    cleanse_secrets();
+                    return HTTPReadStepResult::Closed;
+                }
+                raw_.append(chunk.data(), got);
+                step_bytes += got;
+                continue;
+            }
+
+            if (marker + 4 > kMaxHttpHeaderBytes) {
+                send_and_shutdown(create_plain_response(413, "Payload Too Large", "HTTP header too large"));
+                cleanse_secrets();
+                return HTTPReadStepResult::Closed;
+            }
+
+            std::string headers_data;
+            utils::ScopedContainerCleanser<std::string> headers_cleanser(headers_data);
+            {
+                std::istringstream header_stream(raw_);
+                std::string line;
+                while (std::getline(header_stream, line) && line != "\r") {
+                    headers_data += line + "\n";
+                }
+            }
+            std::string leftover = raw_.substr(marker + 4);
+            utils::ScopedContainerCleanser<std::string> leftover_cleanser(leftover);
+            utils::cleanse_container(raw_);
+            raw_.shrink_to_fit();
+
+            request_ = parse_http_request(headers_data);
+            request_.remote_addr = remote_addr_;
+
+            if (request_.headers.find("transfer-encoding") != request_.headers.end()) {
+                const bool has_cl = request_.headers.find("content-length") != request_.headers.end();
+                send_and_shutdown(create_plain_response(
+                    has_cl ? 400 : 501,
+                    has_cl ? "Bad Request" : "Not Implemented",
+                    has_cl
+                        ? "Transfer-Encoding and Content-Length cannot be combined"
+                        : "Transfer-Encoding is not supported"));
+                cleanse_secrets();
+                return HTTPReadStepResult::Closed;
+            }
+
+            const auto length_header = request_.headers.find("content-length");
+            has_length_ = length_header != request_.headers.end();
+            content_length_ = 0;
+            if (has_length_) {
+                if (!parse_rpc_content_length(length_header->second, content_length_)) {
+                    send_and_shutdown(create_plain_response(400, "Bad Request", "Invalid Content-Length"));
+                    cleanse_secrets();
+                    return HTTPReadStepResult::Closed;
+                }
+                if (content_length_ > kMaxHttpBodyBytes) {
+                    send_and_shutdown(create_plain_response(413, "Payload Too Large", "Request body too large"));
+                    cleanse_secrets();
+                    return HTTPReadStepResult::Closed;
+                }
+            } else if (request_.method == "POST") {
+                send_and_shutdown(create_plain_response(411, "Length Required", "Content-Length is required"));
+                cleanse_secrets();
+                return HTTPReadStepResult::Closed;
+            }
+
+            if (preflight_handler) {
+                std::optional<HTTPResponse> rejection;
+                try {
+                    rejection = preflight_handler(request_);
+                } catch (const std::exception& error) {
+                    GEO_LOG_ERROR(
+                        "rpc",
+                        "RPC header preflight exception: " <<
+                            sanitize_rpc_log_value(error.what(), 256));
+                    send_and_shutdown(create_error_response("Internal RPC error"));
+                    cleanse_secrets();
+                    return HTTPReadStepResult::Closed;
+                } catch (...) {
+                    GEO_LOG_ERROR("rpc", "RPC header preflight non-standard exception");
+                    send_and_shutdown(create_error_response("Internal RPC error"));
+                    cleanse_secrets();
+                    return HTTPReadStepResult::Closed;
+                }
+                if (rejection) {
+                    send_and_shutdown(*rejection);
+                    cleanse_secrets();
+                    return HTTPReadStepResult::Closed;
+                }
+            }
+
+            if (has_length_) {
+                const size_t buffered = std::min(leftover.size(), content_length_);
+                request_.body.assign(leftover.data(), buffered);
+                deadline_ = std::chrono::steady_clock::now() + kHttpReadTimeout;
+            }
+            headers_parsed_ = true;
+        }
+
+        while (has_length_ && request_.body.size() < content_length_) {
+            if (step_bytes >= kMaxBytesPerStep) {
+                return HTTPReadStepResult::NeedMoreData;
+            }
+            const size_t remaining = content_length_ - request_.body.size();
+            const size_t want = std::min(remaining, chunk.size());
+            size_t got = 0;
+            const int rc = recv_once(want, got);
+            if (rc == 0) {
+                return HTTPReadStepResult::NeedMoreData;
+            }
+            if (rc < 0 || got == 0 || got > remaining) {
+                send_and_shutdown(create_plain_response(
+                    400,
+                    "Bad Request",
+                    "Incomplete HTTP request body"));
+                cleanse_secrets();
+                return HTTPReadStepResult::Closed;
+            }
+            request_.body.append(chunk.data(), got);
+            step_bytes += got;
+        }
+
+        if (!request_gate || !request_gate->try_acquire()) {
+            HTTPResponse busy = create_plain_response(503, "Service Unavailable", "RPC worker queue is full");
+            busy.headers["Retry-After"] = "1";
+            send_and_shutdown(busy);
+            cleanse_secrets();
+            return HTTPReadStepResult::Closed;
+        }
+
+        const std::intptr_t handoff_fd = socket_fd_;
+        if (!dispatch || !dispatch(handoff_fd, std::move(request_))) {
+            request_gate->release();
+            HTTPResponse stopping = create_plain_response(503, "Service Unavailable", "RPC server is stopping");
+            stopping.headers["Retry-After"] = "1";
+            send_and_shutdown(stopping);
+            cleanse_secrets();
+            return HTTPReadStepResult::Closed;
+        }
+        socket_fd_ = -1;
+        return HTTPReadStepResult::Dispatched;
+    } catch (const HTTPParseException& error) {
+        send_and_shutdown(create_plain_response(error.status_code, error.status_text, error.what()));
+        cleanse_secrets();
+        return HTTPReadStepResult::Closed;
+    } catch (const std::exception&) {
+        GEO_LOG_WARN("rpc", "Unexpected HTTP request parsing failure");
+        send_and_shutdown(create_plain_response(400, "Bad Request", "Malformed HTTP request"));
+        cleanse_secrets();
+        return HTTPReadStepResult::Closed;
+    }
 }
 
 HTTPRequest parse_http_request(const std::string& data) {

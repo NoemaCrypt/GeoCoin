@@ -62,12 +62,14 @@ namespace {
 bool verify_nft_payload_signature(
     const bytes& unsigned_payload,
     const Signature& signature,
-    const Address& expected_signer
+    const Address& expected_signer,
+    bool require_canonical
 ) {
     Hash256 msg32 = crypto::sha256(unsigned_payload);
 
     Address recovered;
-    if (!crypto::recover_signer_address_from_signed_message(msg32, signature, recovered)) {
+    if (!crypto::recover_signer_address_from_signed_message(
+            msg32, signature, recovered, require_canonical)) {
         return false;
     }
 
@@ -79,12 +81,12 @@ bool verify_nft_payload_signature(
 
 } // namespace
 
-bool verify_nft_transaction(const Transaction& tx) {
+bool verify_nft_transaction(const Transaction& tx, bool require_canonical) {
     if (tx.type == TransactionType::NFT_CREATE) {
         if (!tx.nft_create.has_value()) {
             return false;
         }
-        if (!verify_all_inputs(tx)) {
+        if (!verify_all_inputs(tx, require_canonical)) {
             return false;
         }
 
@@ -101,7 +103,8 @@ bool verify_nft_transaction(const Transaction& tx) {
         return verify_nft_payload_signature(
             unsigned_payload,
             tx.nft_create->signature,
-            tx.nft_create->creator_address
+            tx.nft_create->creator_address,
+            require_canonical
         );
     }
 
@@ -109,7 +112,7 @@ bool verify_nft_transaction(const Transaction& tx) {
         if (!tx.nft_transfer.has_value()) {
             return false;
         }
-        if (!verify_all_inputs(tx)) {
+        if (!verify_all_inputs(tx, require_canonical)) {
             return false;
         }
 
@@ -117,7 +120,8 @@ bool verify_nft_transaction(const Transaction& tx) {
         return verify_nft_payload_signature(
             unsigned_payload,
             tx.nft_transfer->signature,
-            tx.nft_transfer->from
+            tx.nft_transfer->from,
+            require_canonical
         );
     }
 
@@ -125,7 +129,7 @@ bool verify_nft_transaction(const Transaction& tx) {
         if (!tx.nft_burn.has_value()) {
             return false;
         }
-        if (!verify_all_inputs(tx)) {
+        if (!verify_all_inputs(tx, require_canonical)) {
             return false;
         }
 
@@ -133,7 +137,8 @@ bool verify_nft_transaction(const Transaction& tx) {
         return verify_nft_payload_signature(
             unsigned_payload,
             tx.nft_burn->signature,
-            tx.nft_burn->owner
+            tx.nft_burn->owner,
+            require_canonical
         );
     }
 

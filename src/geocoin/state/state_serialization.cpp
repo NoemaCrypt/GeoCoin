@@ -398,11 +398,12 @@ TxUndo TxUndo::deserialize(const bytes& data) {
         if (reader.read_u8("deposit batch tag") != kTxUndoDepositBatchTagLocal)
             throw std::runtime_error("TxUndo: invalid deposit batch tag");
         uint32_t batch_count = reader.read_u32_le("deposit batch count");
-        if (batch_count > reader.remaining()) {
+        if (batch_count > reader.remaining() ||
+            batch_count > consensus::params::MAX_BATCH_SIDECHAIN_CHECKPOINTS) {
             throw std::runtime_error("TxUndo: invalid deposit batch count");
         }
         tx_undo.deposit_undo_batch.clear();
-        tx_undo.deposit_undo_batch.reserve(batch_count);
+        tx_undo.deposit_undo_batch.reserve(std::min<size_t>(batch_count, 256));
         for (uint32_t i = 0; i < batch_count; ++i) {
             TxUndo::DepositUndo du;
             du.kind = reader.read_u8("deposit batch undo kind");

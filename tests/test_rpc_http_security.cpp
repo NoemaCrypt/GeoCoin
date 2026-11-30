@@ -790,6 +790,38 @@ void test_connection_limits_disabled_by_default() {
     server.stop();
 }
 
+void test_slowloris_cannot_starve_rpc() {
+    geocoin::rpc::RPCServer server;
+    const uint16_t port = find_free_port();
+    expect_true(server.start("127.0.0.1", port, "slow-admin", "slow-pass"),
+                "failed to start Slowloris resilience RPC server");
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    // Open 8 stalled half-header clients (2x the old 4-worker ceiling).
+    std::vector<TcpStream> stalls(8);
+    for (auto& stall : stalls) {
+        stall.connect("127.0.0.1", port);
+        stall.write_all("POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Slowloris: ");
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    const auto start = std::chrono::steady_clock::now();
+    const auto response = send_rpc_method(port, "help", "slow-admin", "slow-pass");
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - start
+    ).count();
+
+    expect_true(response.status == 200 && !response.body.contains("error"),
+                "legitimate RPC request must succeed while Slowloris connections stall");
+    expect_true(elapsed_ms < 2000,
+                "non-blocking HTTP I/O loop must not stall legitimate RPC behind Slowloris clients");
+
+    for (auto& stall : stalls) {
+        stall.close();
+    }
+    server.stop();
+}
+
 } // namespace
 
 int main() {
@@ -829,6 +861,7 @@ int main() {
         test_rate_limit_from_server_context();
         test_connection_limits_when_configured();
         test_connection_limits_disabled_by_default();
+        test_slowloris_cannot_starve_rpc();
 
         std::cout << "RPC HTTP security tests passed.\n";
         return 0;

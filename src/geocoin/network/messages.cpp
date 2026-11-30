@@ -558,6 +558,10 @@ InvMessage InvMessage::deserialize(const bytes& data) {
     if (count > kMaxInvItems) {
         throw std::runtime_error("Too many inv items");
     }
+    constexpr size_t kMinInvItemBytes = 4 + 32;
+    if (static_cast<size_t>(count) > (data.size() - offset) / kMinInvItemBytes) {
+        throw std::runtime_error("Truncated InvMessage");
+    }
     msg.items.reserve(count);
     std::set<std::pair<uint32_t, Hash256>> seen;
 
@@ -639,6 +643,10 @@ GetBlocksMessage GetBlocksMessage::deserialize(const bytes& data) {
     if (count > kMaxLocatorHashes) {
         throw std::runtime_error("Too many locator hashes");
     }
+    if (data.size() - offset < 32 ||
+        static_cast<size_t>(count) > (data.size() - offset - 32) / 32) {
+        throw std::runtime_error("Truncated GetBlocksMessage");
+    }
 
     msg.locator_hashes.reserve(count);
     for (uint32_t i = 0; i < count; i++) {
@@ -683,13 +691,13 @@ HeadersMessage HeadersMessage::deserialize(const bytes& data) {
         throw std::runtime_error("Too many headers");
     }
 
-    msg.headers.reserve(count);
-
     constexpr size_t kCanonicalHeaderBytes = 124;
     const size_t remaining = data.size() - offset;
     if (remaining != static_cast<size_t>(count) * kCanonicalHeaderBytes) {
         throw std::runtime_error("Invalid HeadersMessage size");
     }
+
+    msg.headers.reserve(count);
 
     for (uint32_t i = 0; i < count; i++) {
         bytes header_bytes(data.begin() + offset, data.begin() + offset + kCanonicalHeaderBytes);
@@ -732,6 +740,10 @@ AddrMessage AddrMessage::deserialize(const bytes& data) {
     uint32_t count = read_uint32(data, offset);
     if (count > kMaxAddressCount) {
         throw std::runtime_error("Too many addresses");
+    }
+    constexpr size_t kMinAddrEntryBytes = 8 + 1 + 2 + 8;
+    if (static_cast<size_t>(count) > (data.size() - offset) / kMinAddrEntryBytes) {
+        throw std::runtime_error("Truncated AddrMessage");
     }
     msg.addresses.reserve(count);
 

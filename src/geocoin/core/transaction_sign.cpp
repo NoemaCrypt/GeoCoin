@@ -1,6 +1,7 @@
 #include "geocoin/core/transaction.hpp"
 #include "geocoin/core/transaction_internal.hpp"
 #include "geocoin/consensus/consensus.hpp"
+#include "geocoin/crypto/falcon512.hpp"
 #include "geocoin/crypto/geo_area.hpp"
 #include "geocoin/crypto/signatures.hpp"
 #include "geocoin/utils/logger.hpp"
@@ -28,13 +29,36 @@ inline bool SyncDebugEnabled() {
 } // namespace
 
 void Transaction::sign(const bytes& private_key) {
-    if (private_key.size() != 32) {
+    if (private_key.size() != 32 || inputs.empty()) {
         return;
     }
 
-    // Подписываем все входы одним ключом
+    if (type == TransactionType::ANGLE_COMMITMENT ||
+        type == TransactionType::MULTISIG_SPEND ||
+        type == TransactionType::DELEGATION_PROOF ||
+        type == TransactionType::REVOKE_DELEGATION) {
+        return;
+    }
+
+    // Расширяем Falcon-512 keypair один раз на всю транзакцию вместо N запусков keygen.
+    crypto::falcon512::ExpandedKeyPair expanded;
+    if (!crypto::falcon512::expand_keypair_from_seed32(private_key, expanded)) {
+        GEO_LOG_ERROR("tx", "sign: expand_keypair_from_seed32 failed");
+        return;
+    }
+
+    sign(expanded);
+}
+
+void Transaction::sign(const crypto::falcon512::ExpandedKeyPair& keypair) {
+    if (!keypair.valid()) {
+        GEO_LOG_ERROR("tx", "sign: expanded keypair is invalid");
+        return;
+    }
+
+    // Подписываем все входы одним расширенным ключом
     for (size_t i = 0; i < inputs.size(); i++) {
-        sign_input(i, private_key);
+        sign_input(i, keypair);
     }
 }
 
@@ -46,6 +70,35 @@ void Transaction::sign_input(size_t input_index, const bytes& private_key) {
 
     if (private_key.size() != 32) {
         GEO_LOG_ERROR("tx", "sign_input: private_key.size() != 32");
+        return;
+    }
+
+    if (type == TransactionType::ANGLE_COMMITMENT ||
+        type == TransactionType::MULTISIG_SPEND ||
+        type == TransactionType::DELEGATION_PROOF ||
+        type == TransactionType::REVOKE_DELEGATION) {
+        return;
+    }
+
+    crypto::falcon512::ExpandedKeyPair expanded;
+    if (!crypto::falcon512::expand_keypair_from_seed32(private_key, expanded)) {
+        GEO_LOG_ERROR("tx", "sign_input: expand_keypair_from_seed32 failed");
+        return;
+    }
+    sign_input(input_index, expanded);
+}
+
+void Transaction::sign_input(
+    size_t input_index,
+    const crypto::falcon512::ExpandedKeyPair& keypair
+) {
+    if (input_index >= inputs.size()) {
+        GEO_LOG_ERROR("tx", "sign_input: input_index >= inputs.size()");
+        return;
+    }
+
+    if (!keypair.valid()) {
+        GEO_LOG_ERROR("tx", "sign_input: expanded keypair is invalid");
         return;
     }
 
@@ -70,7 +123,7 @@ void Transaction::sign_input(size_t input_index, const bytes& private_key) {
 
     bytes pub;
     Signature sig;
-    if (!crypto::sign_transaction_input_detached(tx_hash, input_index, private_key, pub, sig)) {
+    if (!crypto::sign_transaction_input_detached(tx_hash, input_index, keypair, pub, sig)) {
         GEO_LOG_ERROR("tx", "sign_input: sign_transaction_input_detached failed");
         return;
     }
@@ -80,19 +133,18 @@ void Transaction::sign_input(size_t input_index, const bytes& private_key) {
     witnesses[input_index].public_key_hash = crypto::sha256(witnesses[input_index].public_key);
     inputs[input_index].signature.clear();
     inputs[input_index].signature_hash = crypto::sha256(witnesses[input_index].signature);
-
 }
 
-bool verify_all_inputs(const Transaction& tx) {
+bool verify_all_inputs(const Transaction& tx, bool require_canonical) {
     for (size_t i = 0; i < tx.inputs.size(); i++) {
-        if (!tx.verify_input(i)) {
+        if (!tx.verify_input(i, require_canonical)) {
             return false;
         }
     }
     return true;
 }
 
-bool Transaction::verify() const {
+bool Transaction::verify(bool require_canonical) const {
     if (unused_payload_field()) return false;
     if (!is_known_transaction_type(type)) {
         GEO_LOG_ERROR("tx", "verify: unknown transaction type");
@@ -113,7 +165,7 @@ bool Transaction::verify() const {
 
     // ANGLE_COMMITMENT: единственная криптографическая проверка - подпись commitment.
     if (type == TransactionType::ANGLE_COMMITMENT) {
-        return verify_angle_commitment_transaction(*this);
+        return verify_angle_commitment_transaction(*this, require_canonical);
     }
 
     // Multisig-root cryptography is verified by MultisigVerifier against the
@@ -125,15 +177,15 @@ bool Transaction::verify() const {
     }
 
     if (is_nft_transition_type(type)) {
-        return verify_nft_transaction(*this);
+        return verify_nft_transaction(*this, require_canonical);
     }
 
     if (type == TransactionType::CADASTRAL_DOC) {
-        return verify_cadastral_transaction(*this);
+        return verify_cadastral_transaction(*this, require_canonical);
     }
 
     if (type == TransactionType::UPDATE_FOUNDATION_ADDRESS) {
-        return verify_foundation_transaction(*this);
+        return verify_foundation_transaction(*this, require_canonical);
     }
 
     if (type == TransactionType::MINT_SIDECHAIN ||
@@ -154,14 +206,14 @@ bool Transaction::verify() const {
         type == TransactionType::ISSUE_SIDECHAIN ||
         type == TransactionType::REGISTER_ACCOUNTING_SIDECHAIN ||
         type == TransactionType::DECOMMISSION_SIDECHAIN) {
-        return verify_sidechain_owner_transaction(*this);
+        return verify_sidechain_owner_transaction(*this, require_canonical);
     }
 
     // Остальные транзакции: проверяем подписи входов.
-    return verify_all_inputs(*this);
+    return verify_all_inputs(*this, require_canonical);
 }
 
-bool Transaction::verify_input(size_t input_index) const {
+bool Transaction::verify_input(size_t input_index, bool require_canonical) const {
     if (unused_payload_field()) return false;
     // Coinbase транзакции не имеют witness и не требуют подписи.
     if (is_coinbase()) {
@@ -209,7 +261,8 @@ bool Transaction::verify_input(size_t input_index) const {
         tx_hash,
         input_index,
         w.public_key,
-        w.signature
+        w.signature,
+        require_canonical
     );
 
     if (!result) {

@@ -215,6 +215,9 @@ void ChainState::persist_witness_pubkey_stats_to_storage(bool force) const {
 }
 
 void ChainState::register_witness_pubkeys_from_tx(const core::Transaction& tx) {
+    if (tx.is_coinbase() || core::is_multisig_family_type(tx.type)) {
+        return;
+    }
     std::set<std::string> seen;
     for (const auto& w : tx.witnesses) {
         if (w.public_key.empty()) {

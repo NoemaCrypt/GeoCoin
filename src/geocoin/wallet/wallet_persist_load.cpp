@@ -523,10 +523,12 @@ WalletLoadResult Wallet::load_from_file_result(const std::string& filename,
         password_salt_.swap(loaded.password_salt);
         password_kdf_iterations_ = loaded.password_kdf_iterations;
         keys_.swap(loaded.keys);
+        clear_expanded_key_cache_locked();
         ++wallet_revision_;
         vault_mode_ = false;
         wrapped_master_key_.clear();
         encrypted_keys_.clear();
+        vault_meta_mac_.clear();
         if (!vault_master_key_.empty()) OPENSSL_cleanse(vault_master_key_.data(), vault_master_key_.size());
         vault_master_key_.clear();
         unlock_until_ = 0;

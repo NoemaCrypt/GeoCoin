@@ -141,7 +141,8 @@ void Node::request_pending_transactions() {
 
 bool Node::request_witness(const Hash256& block_hash) {
     if (!running_ || !peer_manager_ || !blockchain_ ||
-        !blockchain_->has_block_index(block_hash)) {
+        !blockchain_->has_block_index(block_hash) ||
+        (block_storage_ && !block_storage_->has_block(block_hash))) {
         return false;
     }
 
@@ -293,7 +294,10 @@ void Node::handle_peer_message(
                                 "invalid-witness-restore",
                                 block_hash
                             );
-                            peer_manager_->disconnect_peer(peer, "invalid-witness-restore");
+                            peer_manager_->misbehaving_peer(peer, 100, "invalid-witness-restore");
+                            if (peer && peer->is_connected()) {
+                                peer_manager_->disconnect_peer(peer, "invalid-witness-restore");
+                            }
                             break;
                         }
 
@@ -304,7 +308,7 @@ void Node::handle_peer_message(
                                 idx->height,
                                 file,
                                 pos,
-                                true)) {
+                                /*enforce_validation=*/false)) {
                             GEO_METRIC_INC("node.witness_restores_failed_total", 1);
                             break;
                         }
@@ -400,7 +404,10 @@ void Node::handle_peer_message(
                             << ": " << msg.items.size() << " items"
                     );
                     send_reject(network::MessageType::GETDATA, 2, "too-many-items");
-                    peer_manager_->disconnect_peer(peer, "getdata-too-many-items");
+                    peer_manager_->misbehaving_peer(peer, 100, "getdata-too-many-items");
+                    if (peer && peer->is_connected()) {
+                        peer_manager_->disconnect_peer(peer, "getdata-too-many-items");
+                    }
                     break;
                 }
 
@@ -413,7 +420,10 @@ void Node::handle_peer_message(
                 ));
                 if (requested_blocks > kMaxBlockRequestsPerMessage) {
                     send_reject(network::MessageType::GETDATA, 2, "too-many-block-requests");
-                    peer_manager_->disconnect_peer(peer, "getdata-block-amplification");
+                    peer_manager_->misbehaving_peer(peer, 100, "getdata-block-amplification");
+                    if (peer && peer->is_connected()) {
+                        peer_manager_->disconnect_peer(peer, "getdata-block-amplification");
+                    }
                     break;
                 }
 
@@ -530,11 +540,17 @@ void Node::handle_peer_message(
         // The frame-level parser already accepted this message. A deeper
         // failure is a protocol violation; keeping the peer alive would let it
         // repeat parser work until a coarse rate limit eventually triggers.
-        peer_manager_->disconnect_peer(peer, "malformed-node-message");
+        peer_manager_->misbehaving_peer(peer, 100, "malformed-node-message");
+        if (peer && peer->is_connected()) {
+            peer_manager_->disconnect_peer(peer, "malformed-node-message");
+        }
     } catch (...) {
         GEO_LOG_WARN("node", "Unknown message handling error from " << peer->get_address());
         send_reject(type, 1, "malformed-message");
-        peer_manager_->disconnect_peer(peer, "malformed-node-message");
+        peer_manager_->misbehaving_peer(peer, 100, "malformed-node-message");
+        if (peer && peer->is_connected()) {
+            peer_manager_->disconnect_peer(peer, "malformed-node-message");
+        }
     }
 }
 

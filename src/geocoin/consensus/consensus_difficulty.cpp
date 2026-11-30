@@ -274,7 +274,9 @@ uint256 calculate_chainwork(
     }
 
     if (prev_index) {
-        work = work + prev_index->chain_work;
+        const uint256 sum = work + prev_index->chain_work;
+        // Saturate on 256-bit overflow so crafted tiny-target headers cannot wrap chainwork to 0.
+        work = (sum < work) ? max_target : sum;
     }
 
     return work;

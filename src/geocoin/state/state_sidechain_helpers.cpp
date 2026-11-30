@@ -161,7 +161,7 @@ bool verify_committee_signature_set(
     size_t ok = 0;
     for (const auto& sig : signatures) {
         Address signer;
-        if (!crypto::recover_signer_address_from_signed_message(msg32, sig, signer)) {
+        if (!crypto::recover_signer_address_from_signed_message(msg32, sig, signer, strict)) {
             if (strict) {
                 return false;
             }
@@ -441,6 +441,23 @@ bool mint_sidechain_ok(const SidechainReadView& state, const core::Transaction& 
     if (out.deposit.amount < out.fee) {
         return false;
     }
+    if (state.hardening()) {
+        // Under hardening/relay, bound effective issuance capacity by the
+        // remaining L1 collateral (after fees and REDEEM_SIDECHAIN withdrawals)
+        // so redeemed collateral can never be re-minted unbacked.
+        Amount remaining_collateral = 0;
+        Amount collateral_limit = 0;
+        if (!checked_sub_amount(out.deposit.amount, out.fee, remaining_collateral) ||
+            !consensus::financial_issuance_limit_from_deposit(
+                out.entry.multiplier, remaining_collateral, collateral_limit)) {
+            return false;
+        }
+        const Amount effective_limit = std::min(out.entry.issuance_limit, collateral_limit);
+        if (!consensus::mint_fits_issuance_capacity(
+                effective_limit, out.entry.total_issued, tx.sidechain_amount)) {
+            return false;
+        }
+    }
     bytes payload = core::build_sidechain_payload_for_signing(tx);
     return verify_committee_signatures(tx, out.entry, payload, state.hardening());
 }
@@ -514,6 +531,11 @@ bool update_committee_ok(
         entry.committee_n,
         entry.committee_members
     );
+    // Reject no-op committee rotations (C -> C) under hardening/relay so an
+    // active committee cannot flood the mempool or bloat blocks with 0-fee no-ops.
+    if (state.hardening() && tx.sidechain_committee_id == current_committee_id) {
+        return false;
+    }
     return verify_committee_signature_set(
         tx.sidechain_committee_signatures,
         current_committee_id,
@@ -567,6 +589,19 @@ bool batch_item_ok(
         deposit.amount < item.fee ||
         item.checkpoint_height <= deposit.last_sidechain_checkpoint_height) {
         return false;
+    }
+    if (state.hardening() && entry.kind == core::SidechainKind::FINANCIAL) {
+        Amount remaining_collateral = 0;
+        Amount collateral_limit = 0;
+        if (!checked_sub_amount(deposit.amount, item.fee, remaining_collateral) ||
+            !consensus::financial_issuance_limit_from_deposit(
+                entry.multiplier, remaining_collateral, collateral_limit)) {
+            return false;
+        }
+        const Amount effective_limit = std::min(entry.issuance_limit, collateral_limit);
+        if (entry.total_issued > effective_limit) {
+            return false;
+        }
     }
     if (deposit.last_checkpoint_height > 0 &&
         height < deposit.last_checkpoint_height +

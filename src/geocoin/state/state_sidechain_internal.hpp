@@ -4,6 +4,7 @@
 
 #include <map>
 #include <optional>
+#include <set>
 #include <utility>
 #include <vector>
 
@@ -20,16 +21,24 @@ struct SidechainOverlay : SidechainUpdates {
 
 class SidechainReadView {
 public:
-    SidechainReadView(const ChainState& state, const SidechainOverlay* overlay = nullptr)
-        : state_(state), overlay_(overlay) {}
+    SidechainReadView(
+        const ChainState& state,
+        const SidechainOverlay* overlay = nullptr,
+        const std::map<Hash256, const core::Transaction*>* earlier_transactions = nullptr,
+        const std::set<std::pair<Hash256, uint32_t>>* spent_outpoints = nullptr,
+        Height applying_height = 0
+    )
+        : state_(state)
+        , overlay_(overlay)
+        , earlier_transactions_(earlier_transactions)
+        , spent_outpoints_(spent_outpoints)
+        , applying_height_(applying_height) {}
     bool get_sidechain_deposit(const Hash256& id, SidechainDeposit& out) const;
     bool get_sidechain_registry(const Hash256& id, SidechainRegistryEntry& out) const;
     bool has_sidechain_deposit_key(const Hash256& id) const;
     bool has_sidechain_registry_key(const Hash256& id) const;
     bool has_accounting_namespace(const std::string& name) const;
-    bool get_utxo(const Hash256& hash, uint32_t vout, UTXO& out) const {
-        return state_.get_utxo(hash, vout, out);
-    }
+    bool get_utxo(const Hash256& hash, uint32_t vout, UTXO& out) const;
     std::unique_ptr<core::Transaction> get_transaction_for_fraud_proof(const Hash256& hash) const {
         return state_.get_transaction_for_fraud_proof(hash);
     }
@@ -49,6 +58,9 @@ public:
 private:
     const ChainState& state_;
     const SidechainOverlay* overlay_;
+    const std::map<Hash256, const core::Transaction*>* earlier_transactions_ = nullptr;
+    const std::set<std::pair<Hash256, uint32_t>>* spent_outpoints_ = nullptr;
+    Height applying_height_ = 0;
     bool hardening_ = false;
 };
 

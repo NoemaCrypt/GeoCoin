@@ -3,14 +3,16 @@
 
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <openssl/crypto.h>
 
 extern "C" {
+#include <oqs/oqsconfig.h>
 #include <oqs/common.h>
 #include "sig/falcon/pqclean_falcon-512_clean/api.h"
 #include "sig/falcon/pqclean_falcon-512_clean/inner.h"
 
-#if defined(GEOCOIN_FALCON512_AVX2)
+#if defined(GEOCOIN_FALCON512_AVX2) && defined(OQS_ENABLE_SIG_falcon_512_avx2)
 int PQCLEAN_FALCON512_AVX2_crypto_sign_signature(
     uint8_t* sig, size_t* siglen, const uint8_t* m, size_t mlen, const uint8_t* sk);
 int PQCLEAN_FALCON512_AVX2_crypto_sign_verify(
@@ -24,10 +26,19 @@ namespace {
 
 constexpr unsigned kLogN = 9; // Falcon-512
 
+void ensure_oqs_initialized() {
+    static std::once_flag init_flag;
+    std::call_once(init_flag, []() {
+        OQS_init();
+    });
+}
+
 bool falcon_use_avx2() {
-#if defined(GEOCOIN_FALCON512_AVX2)
+#if defined(GEOCOIN_FALCON512_AVX2) && defined(OQS_ENABLE_SIG_falcon_512_avx2)
+    // Explicitly initialize liboqs CPU feature detection before querying AVX2.
     // liboqs checks CPU support and OS XMM/YMM state on every supported
     // toolchain, including ClangCL without a GNU __cpu_model runtime.
+    ensure_oqs_initialized();
     static const bool enabled = OQS_CPU_has_extension(OQS_CPU_EXT_AVX2) != 0;
     return enabled;
 #else
@@ -42,7 +53,7 @@ int falcon_sign_signature(
     size_t message_len,
     const uint8_t* secret_key
 ) {
-#if defined(GEOCOIN_FALCON512_AVX2)
+#if defined(GEOCOIN_FALCON512_AVX2) && defined(OQS_ENABLE_SIG_falcon_512_avx2)
     if (falcon_use_avx2()) {
         return PQCLEAN_FALCON512_AVX2_crypto_sign_signature(
             sig, siglen, message, message_len, secret_key);
@@ -59,7 +70,7 @@ int falcon_verify_signature(
     size_t message_len,
     const uint8_t* public_key
 ) {
-#if defined(GEOCOIN_FALCON512_AVX2)
+#if defined(GEOCOIN_FALCON512_AVX2) && defined(OQS_ENABLE_SIG_falcon_512_avx2)
     if (falcon_use_avx2()) {
         return PQCLEAN_FALCON512_AVX2_crypto_sign_verify(
             signature, signature_len, message, message_len, public_key);
@@ -84,7 +95,9 @@ private:
 
 // Детерминированно выводит Falcon keypair из 32-байтового seed, без
 // обращения к глобальному RNG liboqs (без randombytes/OQS_randombytes_custom_algorithm).
-bool keypair_from_seed32(const bytes& seed32, bytes& out_pk, bytes& out_sk) {
+// Всегда использует CLEAN-реализацию keygen (software-emulated integer fpr)
+// для побитовой идентичности ключей и адресов на всех архитектурах (x86_64/arm64).
+bool keypair_from_seed32(const bytes& seed32, bytes& out_pk, secure_bytes& out_sk) {
     if (seed32.size() != 32) {
         return false;
     }
@@ -173,7 +186,99 @@ bool keypair_from_seed32(const bytes& seed32, bytes& out_pk, bytes& out_sk) {
 
 } // namespace
 
+ExpandedKeyPair::~ExpandedKeyPair() {
+    clear();
+}
+
+bool ExpandedKeyPair::valid() const noexcept {
+    return public_key.size() == PQCLEAN_FALCON512_CLEAN_CRYPTO_PUBLICKEYBYTES &&
+           secret_key.size() == PQCLEAN_FALCON512_CLEAN_CRYPTO_SECRETKEYBYTES &&
+           public_key[0] == static_cast<byte>(0x00 + kLogN) &&
+           secret_key[0] == static_cast<byte>(0x50 + kLogN);
+}
+
+void ExpandedKeyPair::clear() noexcept {
+    if (!secret_key.empty()) {
+        OPENSSL_cleanse(secret_key.data(), secret_key.size());
+        secret_key.clear();
+    }
+    public_key.clear();
+}
+
 bool available() {
+    ensure_oqs_initialized();
+    return true;
+}
+
+bool avx2_enabled() {
+    return falcon_use_avx2();
+}
+
+bool expand_keypair_from_seed32(
+    const bytes& private_key_seed,
+    ExpandedKeyPair& out_keypair
+) {
+    out_keypair.clear();
+    ExpandedKeyPair derived;
+    if (!keypair_from_seed32(private_key_seed, derived.public_key, derived.secret_key) ||
+        !derived.valid()) {
+        return false;
+    }
+    out_keypair = std::move(derived);
+    return true;
+}
+
+bool sign_digest32_with_expanded(
+    const Hash256& msg32,
+    const ExpandedKeyPair& keypair,
+    bytes& out_signature
+) {
+    out_signature.clear();
+    if (!keypair.valid()) {
+        return false;
+    }
+
+    bytes sig(PQCLEAN_FALCON512_CLEAN_CRYPTO_BYTES, 0);
+    size_t siglen = 0;
+    if (falcon_sign_signature(
+            sig.data(), &siglen,
+            msg32.data(), msg32.size(),
+            keypair.secret_key.data()) != 0) {
+        return false;
+    }
+    if (siglen == 0 || siglen > sig.size()) {
+        return false;
+    }
+
+    sig.resize(siglen);
+    out_signature = std::move(sig);
+    return true;
+}
+
+bool sign_digest32_clean(
+    const Hash256& msg32,
+    const ExpandedKeyPair& keypair,
+    bytes& out_signature
+) {
+    out_signature.clear();
+    if (!keypair.valid()) {
+        return false;
+    }
+
+    bytes sig(PQCLEAN_FALCON512_CLEAN_CRYPTO_BYTES, 0);
+    size_t siglen = 0;
+    if (PQCLEAN_FALCON512_CLEAN_crypto_sign_signature(
+            sig.data(), &siglen,
+            msg32.data(), msg32.size(),
+            keypair.secret_key.data()) != 0) {
+        return false;
+    }
+    if (siglen == 0 || siglen > sig.size()) {
+        return false;
+    }
+
+    sig.resize(siglen);
+    out_signature = std::move(sig);
     return true;
 }
 
@@ -186,27 +291,17 @@ bool sign_digest32(
     out_public_key.clear();
     out_signature.clear();
 
-    bytes pk;
-    bytes sk;
-    utils::ScopedContainerCleanser<bytes> cleanse_sk(sk);
-    if (!keypair_from_seed32(private_key_seed, pk, sk)) {
+    ExpandedKeyPair keypair;
+    if (!expand_keypair_from_seed32(private_key_seed, keypair)) {
         return false;
     }
 
-    bytes sig(PQCLEAN_FALCON512_CLEAN_CRYPTO_BYTES, 0);
-    size_t siglen = 0;
-    if (falcon_sign_signature(
-            sig.data(), &siglen,
-            msg32.data(), msg32.size(),
-            sk.data()) != 0) {
-        return false;
-    }
-    if (siglen == 0 || siglen > sig.size()) {
+    bytes sig;
+    if (!sign_digest32_with_expanded(msg32, keypair, sig)) {
         return false;
     }
 
-    sig.resize(siglen);
-    out_public_key = std::move(pk);
+    out_public_key = std::move(keypair.public_key);
     out_signature = std::move(sig);
     return true;
 }
@@ -217,21 +312,20 @@ bool public_key_from_seed32(
 ) {
     out_public_key.clear();
 
-    bytes pk;
-    bytes sk;
-    utils::ScopedContainerCleanser<bytes> cleanse_sk(sk);
-    if (!keypair_from_seed32(private_key_seed, pk, sk)) {
+    ExpandedKeyPair keypair;
+    if (!expand_keypair_from_seed32(private_key_seed, keypair)) {
         return false;
     }
 
-    out_public_key = std::move(pk);
+    out_public_key = std::move(keypair.public_key);
     return true;
 }
 
 bool verify_digest32(
     const Hash256& msg32,
     const bytes& public_key,
-    const bytes& signature
+    const bytes& signature,
+    bool require_canonical
 ) {
     if (public_key.size() != PQCLEAN_FALCON512_CLEAN_CRYPTO_PUBLICKEYBYTES) {
         return false;
@@ -239,7 +333,31 @@ bool verify_digest32(
     if (signature.empty() || signature.size() > PQCLEAN_FALCON512_CLEAN_CRYPTO_BYTES) {
         return false;
     }
+    if (require_canonical && !is_canonical_signature_encoding(signature)) {
+        return false;
+    }
     return falcon_verify_signature(
+               signature.data(), signature.size(),
+               msg32.data(), msg32.size(),
+               public_key.data()) == 0;
+}
+
+bool verify_digest32_clean(
+    const Hash256& msg32,
+    const bytes& public_key,
+    const bytes& signature,
+    bool require_canonical
+) {
+    if (public_key.size() != PQCLEAN_FALCON512_CLEAN_CRYPTO_PUBLICKEYBYTES) {
+        return false;
+    }
+    if (signature.empty() || signature.size() > PQCLEAN_FALCON512_CLEAN_CRYPTO_BYTES) {
+        return false;
+    }
+    if (require_canonical && !is_canonical_signature_encoding(signature)) {
+        return false;
+    }
+    return PQCLEAN_FALCON512_CLEAN_crypto_sign_verify(
                signature.data(), signature.size(),
                msg32.data(), msg32.size(),
                public_key.data()) == 0;

@@ -4,9 +4,21 @@
 #include <cctype>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#endif
 
 namespace geocoin::utils {
 
@@ -30,19 +42,72 @@ inline std::string trim_ascii_copy(std::string value) {
     return std::string(first, last);
 }
 
+inline std::string unwrap_ip_literal(std::string_view host) {
+    std::string trimmed = trim_ascii_copy(std::string(host));
+    if (trimmed.size() >= 2 && trimmed.front() == '[' && trimmed.back() == ']') {
+        trimmed = trimmed.substr(1, trimmed.size() - 2);
+    }
+    const auto zone = trimmed.find('%');
+    if (zone != std::string::npos) {
+        trimmed.resize(zone);
+    }
+    return trimmed;
+}
+
+inline bool is_valid_ipv6_literal(std::string_view host) {
+    const std::string literal = unwrap_ip_literal(host);
+    if (literal.empty() || literal.find(':') == std::string::npos) {
+        return false;
+    }
+    in6_addr ipv6{};
+    return ::inet_pton(AF_INET6, literal.c_str(), &ipv6) == 1;
+}
+
 inline bool is_loopback_rpc_bind_host(std::string_view host) {
-    return host == "127.0.0.1" ||
-           host == "localhost" ||
-           host == "::1" ||
-           host == "[::1]";
+    if (host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]") {
+        return true;
+    }
+    const std::string literal = unwrap_ip_literal(host);
+    in6_addr ipv6{};
+    if (!literal.empty() && ::inet_pton(AF_INET6, literal.c_str(), &ipv6) == 1) {
+        const bool is_v6_loopback =
+            std::all_of(ipv6.s6_addr, ipv6.s6_addr + 15, [](unsigned char b) { return b == 0; }) &&
+            ipv6.s6_addr[15] == 1;
+        if (is_v6_loopback) {
+            return true;
+        }
+    }
+    return false;
 }
 
 inline bool is_wildcard_rpc_bind_host(std::string_view host) {
-    return host.empty() ||
-           host == "0.0.0.0" ||
-           host == "*" ||
-           host == "::" ||
-           host == "[::]";
+    if (host.empty() || host == "0.0.0.0" || host == "*" || host == "::" || host == "[::]") {
+        return true;
+    }
+    const std::string literal = unwrap_ip_literal(host);
+    if (literal.empty() || literal == "*") {
+        return true;
+    }
+
+    in_addr ipv4{};
+    if (::inet_pton(AF_INET, literal.c_str(), &ipv4) == 1) {
+        return ipv4.s_addr == 0;
+    }
+
+    in6_addr ipv6{};
+    if (::inet_pton(AF_INET6, literal.c_str(), &ipv6) == 1) {
+        const bool all_zero = std::all_of(
+            ipv6.s6_addr, ipv6.s6_addr + 16, [](unsigned char b) { return b == 0; });
+        if (all_zero) {
+            return true;
+        }
+        const bool v4_mapped_any =
+            std::all_of(ipv6.s6_addr, ipv6.s6_addr + 10, [](unsigned char b) { return b == 0; }) &&
+            ipv6.s6_addr[10] == 0xff && ipv6.s6_addr[11] == 0xff &&
+            std::all_of(ipv6.s6_addr + 12, ipv6.s6_addr + 16, [](unsigned char b) { return b == 0; });
+        return v4_mapped_any;
+    }
+    return false;
 }
 
 inline bool allow_public_rpc_bind_from_env() {
@@ -99,7 +164,7 @@ inline bool host_header_matches_candidate(
     if (matches(cand)) {
         return true;
     }
-    if (cand.front() != '[' && cand.find(':') != std::string::npos) {
+    if (cand.front() != '[' && is_valid_ipv6_literal(cand)) {
         const std::string bracketed = "[" + cand + "]";
         if (matches(bracketed)) {
             return true;

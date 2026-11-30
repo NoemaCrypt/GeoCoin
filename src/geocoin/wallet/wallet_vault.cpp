@@ -10,6 +10,8 @@
 #include <set>
 #include <stdexcept>
 #include <type_traits>
+#include <openssl/evp.h>
+#include <openssl/hmac.h>
 #include <openssl/rand.h>
 
 namespace geocoin::wallet {
@@ -52,17 +54,97 @@ Hash256 hash(const json& value) {
     return result;
 }
 
+bool compute_vault_meta_mac(
+    const byte* master_data,
+    size_t master_len,
+    const Address& primary,
+    const std::map<Address, KeyInfo>& keys,
+    const bytes& wrapped_master,
+    const bytes& encrypted_keys,
+    bytes& out_mac
+) {
+    if (!master_data || master_len != 32) {
+        return false;
+    }
+    static constexpr char kDomain[] = "geocoin-vault-meta-mac-v1";
+    bytes key_material;
+    SensitiveBytesGuard key_material_guard{key_material};
+    key_material.reserve(sizeof(kDomain) - 1 + master_len);
+    key_material.insert(key_material.end(), kDomain, kDomain + sizeof(kDomain) - 1);
+    key_material.insert(key_material.end(), master_data, master_data + master_len);
+    Hash256 mac_key = crypto::sha256(key_material);
+    struct HashCleanser {
+        Hash256& value;
+        ~HashCleanser() { OPENSSL_cleanse(value.data(), value.size()); }
+    } mac_key_guard{mac_key};
+
+    bytes msg;
+    const auto append_blob = [&](const byte* data, size_t len) {
+        append_u32_le(msg, static_cast<uint32_t>(len));
+        msg.insert(msg.end(), data, data + len);
+    };
+    const auto append_str = [&](const std::string& s) {
+        append_u32_le(msg, static_cast<uint32_t>(s.size()));
+        msg.insert(msg.end(), s.begin(), s.end());
+    };
+    append_str(primary.str());
+    append_u32_le(msg, static_cast<uint32_t>(keys.size()));
+    for (const auto& [address, info] : keys) {
+        (void)info;
+        append_str(address.str());
+    }
+    append_blob(wrapped_master.data(), wrapped_master.size());
+    append_blob(encrypted_keys.data(), encrypted_keys.size());
+
+    out_mac.assign(32, 0);
+    unsigned int mac_len = 0;
+    if (!HMAC(EVP_sha256(),
+              mac_key.data(),
+              static_cast<int>(mac_key.size()),
+              msg.data(),
+              msg.size(),
+              out_mac.data(),
+              &mac_len) ||
+        mac_len != 32) {
+        out_mac.clear();
+        return false;
+    }
+    return true;
+}
+
 // The outer document contains public wallet metadata and ciphertext only.
-// The checksum detects corruption; private keys are authenticated with AES-GCM.
+// The checksum detects corruption; critical metadata and private keys are authenticated under master key.
 bool commit_document(const std::string& filename, const bytes& body, bool backup, bool replace) {
+    std::error_code ec;
+    const auto dest_status = std::filesystem::symlink_status(wallet_path(filename), ec);
+    const bool dest_present = !ec && dest_status.type() != std::filesystem::file_type::not_found;
+    if (ec && dest_status.type() != std::filesystem::file_type::not_found) {
+        return false;
+    }
+    if (dest_present && dest_status.type() == std::filesystem::file_type::symlink) {
+        return false;
+    }
+    if (!replace && dest_present) {
+        return false;
+    }
+
     std::string temporary;
     const auto fd = open_secure_temp_file(filename, temporary);
     if (fd < 0) return false;
     const bool written = write_all_to_fd(fd, body.data(), body.size());
     const bool synced = written ? sync_and_close_fd(fd) : (close_fd_without_sync(fd), false);
-    std::error_code ec;
     if (!synced) { std::filesystem::remove(wallet_path(temporary), ec); return false; }
-    if (std::filesystem::exists(wallet_path(filename), ec)) {
+
+    if (!replace) {
+        // Atomic non-overwriting publish (POSIX link()+unlink(), Windows MoveFileExW without REPLACE_EXISTING).
+        if (!publish_wallet_file_exclusive(temporary, filename)) {
+            std::filesystem::remove(wallet_path(temporary), ec);
+            return false;
+        }
+        return true;
+    }
+
+    if (dest_present) {
         if (!is_regular_private_file(filename)) { std::filesystem::remove(wallet_path(temporary), ec); return false; }
         if (backup) {
             const std::string previous = filename + ".bak";
@@ -72,7 +154,7 @@ bool commit_document(const std::string& filename, const bytes& body, bool backup
             }
         }
     }
-    if (!rename_file_durably(temporary, filename, replace, ec)) {
+    if (!rename_file_durably(temporary, filename, true, ec)) {
         if (backup && !std::filesystem::exists(wallet_path(filename))) {
             std::error_code restore;
             (void)rename_file_durably(filename + ".bak", filename, false, restore);
@@ -102,8 +184,31 @@ bool Wallet::verify_vault_password_locked(const std::string& password) const {
     return !password.empty() && crypto::decrypt_aes256(wrapped_master_key_, password, master) && master.size() == 32;
 }
 
+bool Wallet::refresh_vault_meta_mac_locked(const byte* master_data, size_t master_len) {
+    if (!vault_mode_) return true;
+    bytes mac;
+    if (!compute_vault_meta_mac(
+            master_data,
+            master_len,
+            primary_address_,
+            keys_,
+            wrapped_master_key_,
+            encrypted_keys_,
+            mac)) {
+        return false;
+    }
+    vault_meta_mac_.swap(mac);
+    return true;
+}
+
 bool Wallet::refresh_vault_keys_locked() {
-    if (!vault_mode_ || !vault_keys_dirty_) return true;
+    if (!vault_mode_) return true;
+    if (!vault_keys_dirty_) {
+        if (!vault_master_key_.empty() && vault_meta_mac_.empty()) {
+            return refresh_vault_meta_mac_locked(vault_master_key_.data(), vault_master_key_.size());
+        }
+        return true;
+    }
     if (vault_master_key_.empty()) return false;
     bytes material;
     SensitiveBytesGuard guard{material};
@@ -120,13 +225,28 @@ bool Wallet::refresh_vault_keys_locked() {
     // One iteration is appropriate here: the secret is a random 256-bit master
     // key. The user password wrapper uses the standard 600,000-iteration KDF.
     if (!crypto::encrypt_aes256(material, secret, replacement, 1)) return false;
+    bytes mac;
+    if (!compute_vault_meta_mac(
+            vault_master_key_.data(),
+            vault_master_key_.size(),
+            primary_address_,
+            keys_,
+            wrapped_master_key_,
+            replacement,
+            mac)) {
+        return false;
+    }
     encrypted_keys_.swap(replacement);
+    vault_meta_mac_.swap(mac);
     vault_keys_dirty_ = false;
     return true;
 }
 
 void Wallet::lock_keys_locked() {
-    if (vault_mode_ && !refresh_vault_keys_locked()) throw std::runtime_error("Cannot seal wallet keys");
+    const bool sealed = !vault_mode_ || refresh_vault_keys_locked();
+    // Always cleanse plaintext key material and expire the unlock state even if
+    // sealing failed, so secret keys are never left resident in RAM after lock().
+    clear_expanded_key_cache_locked();
     for (auto& [address, info] : keys_) {
         (void)address;
         if (!info.private_key.empty()) OPENSSL_cleanse(info.private_key.data(), info.private_key.size());
@@ -136,6 +256,9 @@ void Wallet::lock_keys_locked() {
     vault_master_key_.clear();
     unlock_until_ = 0;
     unlock_deadline_ = {};
+    if (!sealed) {
+        throw std::runtime_error("Cannot seal wallet keys");
+    }
 }
 
 void Wallet::lock() {
@@ -154,6 +277,21 @@ bool Wallet::unlock(const std::string& password, uint32_t timeout_seconds) {
     bytes master, material;
     SensitiveBytesGuard master_guard{master}, material_guard{material};
     if (!crypto::decrypt_aes256(wrapped_master_key_, password, master) || master.size() != 32) return false;
+    if (!vault_meta_mac_.empty()) {
+        bytes expected_mac;
+        if (!compute_vault_meta_mac(
+                master.data(),
+                master.size(),
+                primary_address_,
+                keys_,
+                wrapped_master_key_,
+                encrypted_keys_,
+                expected_mac) ||
+            expected_mac.size() != vault_meta_mac_.size() ||
+            CRYPTO_memcmp(expected_mac.data(), vault_meta_mac_.data(), expected_mac.size()) != 0) {
+            return false;
+        }
+    }
     std::string secret(master.begin(), master.end());
     utils::ScopedContainerCleanser secret_guard(secret);
     if (!crypto::decrypt_aes256(encrypted_keys_, secret, material, 1)) return false;
@@ -186,6 +324,9 @@ bool Wallet::unlock(const std::string& password, uint32_t timeout_seconds) {
     for (auto& [address, key] : restored) keys_.at(address).private_key = std::move(key);
     vault_keys_dirty_ = false;
     vault_master_key_.assign(master.begin(), master.end());
+    if (vault_meta_mac_.empty()) {
+        (void)refresh_vault_meta_mac_locked(vault_master_key_.data(), vault_master_key_.size());
+    }
     unlock_deadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(timeout_seconds);
     unlock_until_ = unix_time() + timeout_seconds;
     if (!vault_timer_.joinable()) {
@@ -251,10 +392,18 @@ bool Wallet::save_vault_locked(const std::string& filename, bool preserve_backup
         last_save_status_ = SaveStatus::DURABLE; return true;
     }
     if (!self->refresh_vault_keys_locked()) return false;
+    if (!vault_master_key_.empty()) {
+        if (!self->refresh_vault_meta_mac_locked(vault_master_key_.data(), vault_master_key_.size())) {
+            return false;
+        }
+    }
     json document{{"format", 1}, {"primary", primary_address_.str()},
         {"wrapped_master", utils::bytes_to_hex(wrapped_master_key_)}, {"key_vault", utils::bytes_to_hex(encrypted_keys_)},
         {"scanned_height", last_scanned_height_}, {"scanned_hash", utils::hash256_to_hex(last_scanned_block_hash_)},
         {"keys", json::array()}, {"transactions", json::array()}, {"multisig", json::array()}};
+    if (!vault_meta_mac_.empty()) {
+        document["meta_mac"] = utils::bytes_to_hex(vault_meta_mac_);
+    }
     for (const auto& [address, info] : keys_) document["keys"].push_back({{"address", address.str()},
         {"label", info.label}, {"created", info.created_at}, {"used", info.used}});
     for (const auto& tx : transactions_) {
@@ -371,11 +520,32 @@ bool Wallet::load_vault_locked(const std::string& filename, const std::string& p
         auto wrapped = decode(document.at("wrapped_master"));
         auto encrypted = decode(document.at("key_vault"));
         if (wrapped.size() != 76 || encrypted.size() < 48) return false;
+        bytes parsed_meta_mac;
+        if (document.contains("meta_mac")) {
+            parsed_meta_mac = decode(document.at("meta_mac"));
+            if (parsed_meta_mac.size() != 32) return false;
+        }
         if (!password.empty()) {
             bytes master, material;
             SensitiveBytesGuard guard{master}, material_guard{material};
             if (!crypto::decrypt_aes256(wrapped, password, master) || master.size() != 32) {
                 result.error = WalletLoadError::AUTHENTICATION_FAILED; return false;
+            }
+            if (!parsed_meta_mac.empty()) {
+                bytes expected_mac;
+                if (!compute_vault_meta_mac(
+                        master.data(),
+                        master.size(),
+                        loaded.primary_address,
+                        loaded.keys,
+                        wrapped,
+                        encrypted,
+                        expected_mac) ||
+                    expected_mac.size() != parsed_meta_mac.size() ||
+                    CRYPTO_memcmp(expected_mac.data(), parsed_meta_mac.data(), expected_mac.size()) != 0) {
+                    result.error = WalletLoadError::AUTHENTICATION_FAILED;
+                    return false;
+                }
             }
             std::string secret(master.begin(), master.end());
             utils::ScopedContainerCleanser secret_guard(secret);
@@ -410,8 +580,10 @@ bool Wallet::load_vault_locked(const std::string& filename, const std::string& p
         const auto scanned_hash = hash(document.at("scanned_hash"));
         auto selected_path = absolute_wallet_path(filename);
         keys_.swap(loaded.keys); transactions_.swap(loaded.transactions); tx_index_.swap(loaded.tx_index);
+        clear_expanded_key_cache_locked();
         multisig_addresses_.swap(loaded.multisig_addresses); std::swap(primary_address_, loaded.primary_address);
         wrapped_master_key_.swap(wrapped); encrypted_keys_.swap(encrypted);
+        vault_meta_mac_.swap(parsed_meta_mac);
         if (!vault_master_key_.empty()) OPENSSL_cleanse(vault_master_key_.data(), vault_master_key_.size());
         vault_master_key_.clear();
         vault_mode_ = true; vault_keys_dirty_ = false; vault_saved_checksum_ = checksum;
@@ -433,10 +605,22 @@ bool Wallet::load_vault_locked(const std::string& filename, const std::string& p
 
 bool Wallet::backup(const std::string& destination) const {
     std::lock_guard<std::mutex> guard(mutex_);
+    if (!vault_mode_ || destination.empty() || destination.find('\0') != std::string::npos) {
+        return false;
+    }
+    const auto dest_path = wallet_path(destination);
+    for (const auto& part : dest_path) {
+        if (part == "..") {
+            return false;
+        }
+    }
     std::error_code error;
-    const bool exists = std::filesystem::exists(wallet_path(destination), error);
-    if (!vault_mode_ || exists || error ||
-        absolute_wallet_path(destination) == absolute_wallet_path(file_path_)) return false;
+    const auto status = std::filesystem::symlink_status(dest_path, error);
+    const bool present = !error && status.type() != std::filesystem::file_type::not_found;
+    if (present || (error && status.type() != std::filesystem::file_type::not_found) ||
+        absolute_wallet_path(destination) == absolute_wallet_path(file_path_)) {
+        return false;
+    }
     // Serialize the current public history and sealed key vault, including when locked.
     return save_vault_locked(destination, false);
 }

@@ -108,10 +108,15 @@ bool Wallet::create_nft_create(
 
     const bytes unsigned_payload = p.serialize_for_signing();
     const Hash256 msg32 = crypto::sha256(unsigned_payload);
-    p.signature = crypto::sign_recoverable_message(msg32, owner_key);
-    tx.nft_create = p;
-
-    tx.sign(owner_key);
+    if (auto expanded = get_expanded_keypair(creator)) {
+        p.signature = crypto::sign_recoverable_message(msg32, *expanded);
+        tx.nft_create = p;
+        tx.sign(*expanded);
+    } else {
+        p.signature = crypto::sign_recoverable_message(msg32, owner_key);
+        tx.nft_create = p;
+        tx.sign(owner_key);
+    }
 
     WalletTransaction wtx;
     wtx.tx = tx;
@@ -209,10 +214,15 @@ bool Wallet::create_nft_transfer(
 
     const bytes unsigned_payload = p.serialize_for_signing();
     const Hash256 msg32 = crypto::sha256(unsigned_payload);
-    p.signature = crypto::sign_recoverable_message(msg32, owner_key);
-    tx.nft_transfer = p;
-
-    tx.sign(owner_key);
+    if (auto expanded = get_expanded_keypair(owner)) {
+        p.signature = crypto::sign_recoverable_message(msg32, *expanded);
+        tx.nft_transfer = p;
+        tx.sign(*expanded);
+    } else {
+        p.signature = crypto::sign_recoverable_message(msg32, owner_key);
+        tx.nft_transfer = p;
+        tx.sign(owner_key);
+    }
 
     WalletTransaction wtx;
     wtx.tx = tx;
@@ -307,10 +317,15 @@ bool Wallet::create_nft_burn(
 
     const bytes unsigned_payload = p.serialize_for_signing();
     const Hash256 msg32 = crypto::sha256(unsigned_payload);
-    p.signature = crypto::sign_recoverable_message(msg32, owner_key);
-    tx.nft_burn = p;
-
-    tx.sign(owner_key);
+    if (auto expanded = get_expanded_keypair(owner)) {
+        p.signature = crypto::sign_recoverable_message(msg32, *expanded);
+        tx.nft_burn = p;
+        tx.sign(*expanded);
+    } else {
+        p.signature = crypto::sign_recoverable_message(msg32, owner_key);
+        tx.nft_burn = p;
+        tx.sign(owner_key);
+    }
 
     WalletTransaction wtx;
     wtx.tx = tx;

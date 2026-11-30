@@ -2145,8 +2145,8 @@ void test_sidechain_state_flow_with_batch() {
     update_committee.sidechain_committee_members = committee_old_members;
     update_committee.sidechain_committee_id = committee_old_id;
     add_committee_signatures_for_committee_update_payload(update_committee, committee_old, 2);
-    check(st.validate_transaction(update_committee), "flow: update committee validate (same committee)");
-    check(st.apply_transaction(update_committee, spend_height_base + 6, false), "flow: update committee apply (same committee)");
+    check(!st.validate_transaction(update_committee), "flow: relay rejects no-op update committee (same committee)");
+    check(st.apply_transaction(update_committee, spend_height_base + 6, false), "flow: pre-activation block still applies no-op update committee (same committee)");
 
     // Продвигаем высоту до 9 обычной транзакцией, чтобы batch checkpoint прошел интервал.
     core::Transaction tick9;

@@ -1,6 +1,7 @@
 #include "geocoin/nft/geodesy.hpp"
 #include "geocoin/geography/wgs84.hpp"
 #include "geodesy_internal.hpp"
+#include <GeographicLib/Geocentric.hpp>
 #include <GeographicLib/Geodesic.hpp>
 #include <GeographicLib/GeodesicLine.hpp>
 #include <GeographicLib/Intersect.hpp>
@@ -18,6 +19,7 @@ namespace geocoin::nft::coordinates {
 namespace {
 using detail::NearestRounding;
 using Line = GeographicLib::GeodesicLine;
+using GeographicLib::Geocentric;
 using GeographicLib::Geodesic;
 using GeographicLib::Intersect;
 using GeographicLib::Math;
@@ -26,6 +28,72 @@ using GeographicLib::Math;
 // the ~0.11 mm coordinate step at the equator. This is not a survey tolerance.
 constexpr double kSolverToleranceM = 0.00001;
 constexpr double kScale = geography::kNanodegreesPerDegree;
+// By Crofton's formula on the WGS84 ellipsoid, any simple closed curve of area
+// < EllipsoidArea/2 that encloses an antipodal pair {X, -X} must have perimeter
+// >= 2 * pi * b (~40,007,862 m). Below 30,000,000 m, azimuthal winding cannot
+// suffer antipodal cancellation.
+constexpr double kAntipodalWindingPerimeterThresholdM = 30'000'000.0;
+
+struct BoundingSphere {
+    double x = 0.0;
+    double y = 0.0;
+    double z = 0.0;
+    double r = 0.0;
+    bool valid = false;
+};
+
+BoundingSphere sphere_for_line(const Line& line) {
+    const double len = line.Distance();
+    if (!std::isfinite(len) || len < 0.0) return {};
+    double mid_lat = 0.0, mid_lon = 0.0;
+    line.Position(len * 0.5, mid_lat, mid_lon);
+    if (!std::isfinite(mid_lat) || !std::isfinite(mid_lon)) return {};
+    double x = 0.0, y = 0.0, z = 0.0;
+    Geocentric::WGS84().Forward(mid_lat, mid_lon, 0.0, x, y, z);
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) return {};
+    // Euclidean chord <= geodesic arc, so every point on the geodesic segment
+    // lies within len/2 of the midpoint. Add 1.0 m conservative margin.
+    return {x, y, z, len * 0.5 + 1.0, true};
+}
+
+std::vector<BoundingSphere> spheres_for_lines(const std::vector<Line>& lines) {
+    std::vector<BoundingSphere> out;
+    out.reserve(lines.size());
+    for (const auto& line : lines) out.push_back(sphere_for_line(line));
+    return out;
+}
+
+BoundingSphere sphere_for_ring(const std::vector<BoundingSphere>& line_spheres) {
+    if (line_spheres.empty()) return {};
+    double cx = 0.0, cy = 0.0, cz = 0.0;
+    for (const auto& s : line_spheres) {
+        if (!s.valid) return {};
+        cx += s.x;
+        cy += s.y;
+        cz += s.z;
+    }
+    const double inv = 1.0 / static_cast<double>(line_spheres.size());
+    cx *= inv;
+    cy *= inv;
+    cz *= inv;
+    double max_r = 0.0;
+    for (const auto& s : line_spheres) {
+        const double dx = s.x - cx, dy = s.y - cy, dz = s.z - cz;
+        const double d = std::sqrt(dx * dx + dy * dy + dz * dz) + s.r;
+        if (!std::isfinite(d)) return {};
+        max_r = std::max(max_r, d);
+    }
+    return {cx, cy, cz, max_r + 1.0, true};
+}
+
+bool spheres_disjoint(const BoundingSphere& a, const BoundingSphere& b) {
+    if (!a.valid || !b.valid) return false;
+    const double dx = a.x - b.x;
+    const double dy = a.y - b.y;
+    const double dz = a.z - b.z;
+    const double sum = a.r + b.r + kSolverToleranceM;
+    return dx * dx + dy * dy + dz * dz > sum * sum;
+}
 
 bool valid(const Point& p) {
     return geography::Wgs84Point{p.lat_ndeg, p.lon_ndeg}.is_valid();
@@ -73,6 +141,22 @@ double coincident_overlap(const Line& a, const Line& b, const Hit& hit) {
         std::max(0.0, std::min(b_start, b_end));
 }
 
+void add_coincident_cuts(
+    const Line& target,
+    const Line& other,
+    double target_x,
+    double other_y,
+    int coincidence,
+    std::vector<double>& cuts
+) {
+    const double other_start = target_x - coincidence * other_y;
+    const double other_end = other_start + coincidence * other.Distance();
+    const double lo = std::clamp(std::min(other_start, other_end), 0.0, target.Distance());
+    const double hi = std::clamp(std::max(other_start, other_end), 0.0, target.Distance());
+    cuts.push_back(lo);
+    cuts.push_back(hi);
+}
+
 std::vector<Line> edges(std::span<const Point> polygon) {
     std::vector<Line> result;
     result.reserve(polygon.size());
@@ -81,10 +165,151 @@ std::vector<Line> edges(std::span<const Point> polygon) {
     return result;
 }
 
+bool point_on_ring_boundary(
+    std::span<const Point> polygon,
+    const std::vector<Line>& lines,
+    double lat,
+    double lon
+) {
+    for (size_t i = 0; i < polygon.size(); ++i) {
+        const auto& p = polygon[i];
+        double distance = 0.0;
+        Geodesic::WGS84().Inverse(lat, lon, p.lat_ndeg / kScale, p.lon_ndeg / kScale, distance);
+        if (distance <= kSolverToleranceM) return true;
+        double along = 0.0;
+        Geodesic::WGS84().Inverse(p.lat_ndeg / kScale, p.lon_ndeg / kScale, lat, lon, along);
+        if (along <= lines[i].Distance() + kSolverToleranceM) {
+            double edge_lat = 0.0, edge_lon = 0.0, separation = 0.0;
+            lines[i].Position(std::min(along, lines[i].Distance()), edge_lat, edge_lon);
+            Geodesic::WGS84().Inverse(lat, lon, edge_lat, edge_lon, separation);
+            if (separation <= kSolverToleranceM) return true;
+        }
+    }
+    return false;
+}
+
+bool count_transverse_crossings(
+    double lat1,
+    double lon1,
+    double lat2,
+    double lon2,
+    const std::vector<Line>& lines,
+    size_t& out_crossings
+) {
+    out_crossings = 0;
+    const Line seg = Geodesic::WGS84().InverseLine(lat1, lon1, lat2, lon2, Intersect::LineCaps);
+    const double seg_len = seg.Distance();
+    if (!std::isfinite(seg_len) || seg.Arc() >= 179.9) {
+        return false;
+    }
+    if (seg_len <= kSolverToleranceM) {
+        return true;
+    }
+    constexpr double kVertexMarginM = 10.0 * kSolverToleranceM;
+    const BoundingSphere seg_sphere = sphere_for_line(seg);
+    for (const auto& line : lines) {
+        const BoundingSphere line_sphere = sphere_for_line(line);
+        if (spheres_disjoint(seg_sphere, line_sphere)) {
+            continue;
+        }
+        const auto hit = intersect(seg, line);
+        if (!hit.valid) return false;
+        if (!hit.intersects) continue;
+        if (hit.coincidence != 0) return false;
+        if (hit.x <= kVertexMarginM || hit.x >= seg_len - kVertexMarginM ||
+            hit.y <= kVertexMarginM || hit.y >= line.Distance() - kVertexMarginM) {
+            return false;
+        }
+        ++out_crossings;
+    }
+    return true;
+}
+
+bool find_strictly_exterior_point(
+    std::span<const Point> polygon,
+    const std::vector<Line>& lines,
+    double signed_area,
+    double& out_lat,
+    double& out_lon
+) {
+    // In GeographicLib::PolygonArea, signed_area > 0 is CCW (interior on the left,
+    // exterior on the right at azi + 90); signed_area < 0 is CW (exterior at azi - 90).
+    const double outward_turn = signed_area > 0.0 ? 90.0 : -90.0;
+    for (size_t i = 0; i < lines.size(); ++i) {
+        const double len = lines[i].Distance();
+        if (!std::isfinite(len) || len <= 10.0 * kSolverToleranceM) continue;
+        double m_lat = 0.0, m_lon = 0.0, m_azi = 0.0;
+        lines[i].Position(len * 0.5, m_lat, m_lon, m_azi);
+        const double out_azi = Math::AngNormalize(m_azi + outward_turn);
+        double step = std::min(10.0, len * 0.25);
+        for (int attempt = 0; attempt < 6 && step >= 100.0 * kSolverToleranceM; ++attempt, step *= 0.1) {
+            double r_lat = 0.0, r_lon = 0.0;
+            Geodesic::WGS84().Direct(m_lat, m_lon, out_azi, step, r_lat, r_lon);
+            if (!std::isfinite(r_lat) || !std::isfinite(r_lon)) continue;
+            if (point_on_ring_boundary(polygon, lines, r_lat, r_lon)) continue;
+            const Line probe = Geodesic::WGS84().InverseLine(
+                m_lat, m_lon, r_lat, r_lon, Intersect::LineCaps);
+            if (!std::isfinite(probe.Distance()) || probe.Distance() <= kSolverToleranceM) continue;
+            bool clear = true;
+            for (size_t j = 0; j < lines.size(); ++j) {
+                if (j == i) continue;
+                const auto hit = intersect(probe, lines[j]);
+                if (!hit.valid || hit.intersects) {
+                    clear = false;
+                    break;
+                }
+            }
+            if (clear) {
+                out_lat = r_lat;
+                out_lon = r_lon;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Exact Jordan-curve crossing-parity fallback for long-perimeter polygons
+// where azimuthal winding can cancel identically to 0 when both X and -X lie inside.
+PointLocation locate_by_crossing_parity(
+    std::span<const Point> polygon,
+    const std::vector<Line>& lines,
+    double lat,
+    double lon,
+    double signed_area
+) {
+    double ref_lat = 0.0, ref_lon = 0.0;
+    if (!find_strictly_exterior_point(polygon, lines, signed_area, ref_lat, ref_lon)) {
+        return PointLocation::outside;
+    }
+
+    size_t crossings = 0;
+    if (count_transverse_crossings(ref_lat, ref_lon, lat, lon, lines, crossings)) {
+        return (crossings % 2 == 1) ? PointLocation::inside : PointLocation::outside;
+    }
+
+    // Fallback: two-segment path R -> W -> X over 96 deterministic Fibonacci-sphere waypoints.
+    constexpr size_t kWaypoints = 96;
+    constexpr double kGoldenAngleDeg = 137.50776405003785;
+    for (size_t k = 0; k < kWaypoints; ++k) {
+        const double z = 1.0 - (2.0 * (static_cast<double>(k) + 0.5)) / static_cast<double>(kWaypoints);
+        const double w_lat = std::asin(std::clamp(z, -1.0, 1.0)) * (180.0 / 3.14159265358979323846);
+        const double w_lon = Math::AngNormalize(static_cast<double>(k) * kGoldenAngleDeg);
+        if (point_on_ring_boundary(polygon, lines, w_lat, w_lon)) continue;
+        size_t c1 = 0, c2 = 0;
+        if (count_transverse_crossings(ref_lat, ref_lon, w_lat, w_lon, lines, c1) &&
+            count_transverse_crossings(w_lat, w_lon, lat, lon, lines, c2)) {
+            return ((c1 + c2) % 2 == 1) ? PointLocation::inside : PointLocation::outside;
+        }
+    }
+    return PointLocation::outside;
+}
+
 // Work in degrees without rounding derived edge positions back onto the
 // nanodegree grid: that would move a point off its own geodesic boundary.
 PointLocation locate(std::span<const Point> polygon, double lat, double lon,
-                     double signed_area, const std::vector<Line>* prepared = nullptr) {
+                     double signed_area, double perimeter_m,
+                     const std::vector<Line>* prepared = nullptr) {
     if (polygon.size() < kMinRingVertices || signed_area == 0) return PointLocation::outside;
     double winding = 0;
     double previous_azimuth = 0, first_azimuth = 0;
@@ -113,8 +338,17 @@ PointLocation locate(std::span<const Point> polygon, double lat, double lon,
     winding += Math::AngDiff(previous_azimuth, first_azimuth);
     // Azimuth increases clockwise. The sign also distinguishes the smaller
     // polygon from its antipodal winding, and is independent of ring order.
-    return std::abs(winding) > 180 && winding * signed_area < 0 ?
-        PointLocation::inside : PointLocation::outside;
+    if (std::abs(winding) > 180.0) {
+        return winding * signed_area < 0 ? PointLocation::inside : PointLocation::outside;
+    }
+    if (perimeter_m < kAntipodalWindingPerimeterThresholdM) {
+        return PointLocation::outside;
+    }
+    if (prepared) {
+        return locate_by_crossing_parity(polygon, *prepared, lat, lon, signed_area);
+    }
+    const auto lines = edges(polygon);
+    return locate_by_crossing_parity(polygon, lines, lat, lon, signed_area);
 }
 } // namespace
 
@@ -179,6 +413,7 @@ std::optional<GeometryIssue> ring_issue(std::span<const Point> polygon) {
             return fail("duplicate_position", "Two vertices represent the same physical position", i);
     }
     const auto lines = edges(polygon);
+    const auto line_spheres = spheres_for_lines(lines);
     for (size_t i = 0; i < lines.size(); ++i) {
         if (lines[i].Distance() <= kSolverToleranceM)
             return fail("short_edge", "Edge shorter than the numerical resolution", {}, i);
@@ -187,10 +422,13 @@ std::optional<GeometryIssue> ring_issue(std::span<const Point> polygon) {
     }
     for (size_t i = 0; i < lines.size(); ++i) {
         for (size_t j = i + 1; j < lines.size(); ++j) {
+            const bool adjacent = j == i + 1 || (i == 0 && j + 1 == lines.size());
+            if (!adjacent && spheres_disjoint(line_spheres[i], line_spheres[j])) {
+                continue;
+            }
             const auto hit = intersect(lines[i], lines[j]);
             if (!hit.valid) return fail("solver_failure", "Geodesic intersection did not converge", {}, i, j);
             if (!hit.intersects) continue;
-            const bool adjacent = j == i + 1 || (i == 0 && j + 1 == lines.size());
             if (!adjacent || (hit.coincidence &&
                 coincident_overlap(lines[i], lines[j], hit) > kSolverToleranceM))
                 return fail("self_intersection", "Ring edges intersect or touch", {}, i, j);
@@ -216,7 +454,7 @@ PointLocation locate_point(std::span<const Point> polygon, const Point& point) {
     const auto metrics = measure_polygon(polygon);
     if (!metrics) return PointLocation::outside;
     return locate(polygon, point.lat_ndeg / kScale, point.lon_ndeg / kScale,
-        metrics->signed_area_sqm);
+        metrics->signed_area_sqm, metrics->perimeter_m);
 }
 
 bool polygon_interiors_overlap(std::span<const Point> a, std::span<const Point> b) {
@@ -224,45 +462,67 @@ bool polygon_interiors_overlap(std::span<const Point> a, std::span<const Point> 
     const auto am = measure_polygon(a), bm = measure_polygon(b);
     if (!am || !bm || am->area_sqm() == 0 || bm->area_sqm() == 0) return false;
     const auto ae = edges(a), be = edges(b);
-    std::vector<std::vector<double>> cuts(ae.size());
-    for (size_t i = 0; i < ae.size(); ++i) {
-        cuts[i] = {0, ae[i].Distance()};
-        for (size_t j = 0; j < be.size(); ++j) {
-            const auto hit = intersect(ae[i], be[j]);
-            if (!hit.valid) return true;
-            if (!hit.intersects) continue;
-            if (hit.coincidence) {
-                // Coincident boundaries overlap only when both polygon
-                // interiors are on the same side of the shared geodesic.
-                if (coincident_overlap(ae[i], be[j], hit) > kSolverToleranceM &&
-                    am->signed_area_sqm * bm->signed_area_sqm * hit.coincidence > 0)
-                    return true;
-            } else {
-                const bool a_interior = hit.x > kSolverToleranceM &&
-                    hit.x < ae[i].Distance() - kSolverToleranceM;
-                const bool b_interior = hit.y > kSolverToleranceM &&
-                    hit.y < be[j].Distance() - kSolverToleranceM;
-                if (a_interior && b_interior) return true;
-                cuts[i].push_back(std::clamp(hit.x, 0.0, ae[i].Distance()));
+    const auto asph = spheres_for_lines(ae), bsph = spheres_for_lines(be);
+    const auto aring_sph = sphere_for_ring(asph), bring_sph = sphere_for_ring(bsph);
+    std::vector<std::vector<double>> cuts_a(ae.size());
+    std::vector<std::vector<double>> cuts_b(be.size());
+    for (size_t i = 0; i < ae.size(); ++i) cuts_a[i] = {0.0, ae[i].Distance()};
+    for (size_t j = 0; j < be.size(); ++j) cuts_b[j] = {0.0, be[j].Distance()};
+    if (!spheres_disjoint(aring_sph, bring_sph)) {
+        for (size_t i = 0; i < ae.size(); ++i) {
+            if (spheres_disjoint(asph[i], bring_sph)) continue;
+            for (size_t j = 0; j < be.size(); ++j) {
+                if (spheres_disjoint(asph[i], bsph[j])) continue;
+                const auto hit = intersect(ae[i], be[j]);
+                if (!hit.valid) return true;
+                if (!hit.intersects) continue;
+                if (hit.coincidence) {
+                    // Coincident boundaries overlap only when both polygon
+                    // interiors are on the same side of the shared geodesic.
+                    if (coincident_overlap(ae[i], be[j], hit) > kSolverToleranceM &&
+                        am->signed_area_sqm * bm->signed_area_sqm * hit.coincidence > 0)
+                        return true;
+                    add_coincident_cuts(ae[i], be[j], hit.x, hit.y, hit.coincidence, cuts_a[i]);
+                    add_coincident_cuts(be[j], ae[i], hit.y, hit.x, hit.coincidence, cuts_b[j]);
+                } else {
+                    const bool a_interior = hit.x > kSolverToleranceM &&
+                        hit.x < ae[i].Distance() - kSolverToleranceM;
+                    const bool b_interior = hit.y > kSolverToleranceM &&
+                        hit.y < be[j].Distance() - kSolverToleranceM;
+                    if (a_interior && b_interior) return true;
+                    cuts_a[i].push_back(std::clamp(hit.x, 0.0, ae[i].Distance()));
+                    cuts_b[j].push_back(std::clamp(hit.y, 0.0, be[j].Distance()));
+                }
             }
         }
     }
     for (const auto& p : a)
-        if (locate(b, p.lat_ndeg / kScale, p.lon_ndeg / kScale, bm->signed_area_sqm) == PointLocation::inside)
+        if (locate(b, p.lat_ndeg / kScale, p.lon_ndeg / kScale, bm->signed_area_sqm, bm->perimeter_m, &be) == PointLocation::inside)
             return true;
     for (const auto& p : b)
-        if (locate(a, p.lat_ndeg / kScale, p.lon_ndeg / kScale, am->signed_area_sqm) == PointLocation::inside)
+        if (locate(a, p.lat_ndeg / kScale, p.lon_ndeg / kScale, am->signed_area_sqm, am->perimeter_m, &ae) == PointLocation::inside)
             return true;
     // Crossings at vertices can put an edge interior inside the other parcel
-    // while all serialized vertices remain on its boundary.
+    // while all serialized vertices remain on its boundary. Test BOTH polygons'
+    // cut sub-segments symmetrically so wrapping polygons cannot bypass overlap detection.
     for (size_t i = 0; i < ae.size(); ++i) {
-        auto& positions = cuts[i];
+        auto& positions = cuts_a[i];
         std::sort(positions.begin(), positions.end());
         for (size_t j = 1; j < positions.size(); ++j) {
             if (positions[j] - positions[j - 1] <= kSolverToleranceM) continue;
             double lat, lon;
             ae[i].Position((positions[j] + positions[j - 1]) / 2, lat, lon);
-            if (locate(b, lat, lon, bm->signed_area_sqm) == PointLocation::inside) return true;
+            if (locate(b, lat, lon, bm->signed_area_sqm, bm->perimeter_m, &be) == PointLocation::inside) return true;
+        }
+    }
+    for (size_t i = 0; i < be.size(); ++i) {
+        auto& positions = cuts_b[i];
+        std::sort(positions.begin(), positions.end());
+        for (size_t j = 1; j < positions.size(); ++j) {
+            if (positions[j] - positions[j - 1] <= kSolverToleranceM) continue;
+            double lat, lon;
+            be[i].Position((positions[j] + positions[j - 1]) / 2, lat, lon);
+            if (locate(a, lat, lon, am->signed_area_sqm, am->perimeter_m, &ae) == PointLocation::inside) return true;
         }
     }
     return false;
@@ -289,9 +549,16 @@ std::vector<const Ring*> rings(const Polygon& polygon) {
 }
 bool rings_touch(const Ring& a, const Ring& b) {
     const auto ae = edges(a), be = edges(b);
-    for (const auto& x : ae) for (const auto& y : be) {
-        const auto hit = intersect(x, y);
-        if (!hit.valid || hit.intersects) return true;
+    const auto asph = spheres_for_lines(ae), bsph = spheres_for_lines(be);
+    const auto aring_sph = sphere_for_ring(asph), bring_sph = sphere_for_ring(bsph);
+    if (spheres_disjoint(aring_sph, bring_sph)) return false;
+    for (size_t i = 0; i < ae.size(); ++i) {
+        if (spheres_disjoint(asph[i], bring_sph)) continue;
+        for (size_t j = 0; j < be.size(); ++j) {
+            if (spheres_disjoint(asph[i], bsph[j])) continue;
+            const auto hit = intersect(ae[i], be[j]);
+            if (!hit.valid || hit.intersects) return true;
+        }
     }
     return false;
 }
@@ -371,7 +638,14 @@ std::optional<uint64_t> area_square_centimetres(const Geometry& geometry) {
 }
 
 struct PreparedGeometry::Impl {
-    struct PreparedRing { const Ring* points; std::vector<Line> lines; double area; };
+    struct PreparedRing {
+        const Ring* points;
+        std::vector<Line> lines;
+        std::vector<BoundingSphere> line_spheres;
+        BoundingSphere ring_sphere;
+        double area;
+        double perimeter;
+    };
     Geometry geometry;
     PolygonMetrics metrics{};
     std::vector<std::vector<PreparedRing>> parts;
@@ -379,7 +653,8 @@ struct PreparedGeometry::Impl {
     PointLocation locate(double latitude, double longitude) const {
         for (const auto& part : parts) {
             const auto location = [&](const PreparedRing& ring) {
-                return coordinates::locate(*ring.points, latitude, longitude, ring.area, &ring.lines);
+                return coordinates::locate(
+                    *ring.points, latitude, longitude, ring.area, ring.perimeter, &ring.lines);
             };
             const auto outer = location(part.front());
             if (outer == PointLocation::boundary) return outer;
@@ -406,8 +681,17 @@ PreparedGeometry::PreparedGeometry(const Geometry& geometry) : impl_(std::make_u
             const auto metrics = measure_polygon(*ring);
             if (metrics) accumulate_metrics(total, *metrics, !prepared.empty());
             else measurable = false;
-            prepared.push_back({ring, metrics ? edges(*ring) : std::vector<Line>{},
-                metrics ? metrics->signed_area_sqm : 0});
+            auto ring_lines = metrics ? edges(*ring) : std::vector<Line>{};
+            auto ring_line_spheres = spheres_for_lines(ring_lines);
+            const auto ring_sphere = sphere_for_ring(ring_line_spheres);
+            prepared.push_back({
+                ring,
+                std::move(ring_lines),
+                std::move(ring_line_spheres),
+                ring_sphere,
+                metrics ? metrics->signed_area_sqm : 0.0,
+                metrics ? metrics->perimeter_m : 0.0
+            });
         }
         impl_->parts.push_back(std::move(prepared));
     }
@@ -419,7 +703,9 @@ const PolygonMetrics& PreparedGeometry::metrics() const { return impl_->metrics;
 size_t PreparedGeometry::memory_bytes() const {
     size_t result = sizeof(*this) + sizeof(Impl);
     for (const auto& part : impl_->parts) for (const auto& ring : part)
-        result += sizeof(ring) + ring.points->capacity() * sizeof(Point) + ring.lines.capacity() * sizeof(Line);
+        result += sizeof(ring) + ring.points->capacity() * sizeof(Point) +
+            ring.lines.capacity() * sizeof(Line) +
+            ring.line_spheres.capacity() * sizeof(BoundingSphere);
     return result;
 }
 PointLocation PreparedGeometry::locate(const Point& point) const {
@@ -442,36 +728,82 @@ bool PreparedGeometry::overlaps(const PreparedGeometry& other) const {
     const NearestRounding rounding;
     const auto& a = impl_->parts;
     const auto& b = other.impl_->parts;
+
+    // Flatten edges alongside their conservative bounding spheres so we can collect
+    // cuts symmetrically on BOTH geometries in one pass.
+    struct EdgeRef {
+        const Line* line;
+        const BoundingSphere* sphere;
+        const BoundingSphere* ring_sphere;
+    };
+    std::vector<EdgeRef> a_edges, b_edges;
     for (const auto& apart : a) for (const auto& aring : apart) {
         for (const auto& point : *aring.points)
             if (other.locate(point) == PointLocation::inside) return true;
-        for (const auto& line : aring.lines) {
-            std::vector<double> cuts{0, line.Distance()};
-            for (const auto& bpart : b) for (const auto& bring : bpart) for (const auto& bl : bring.lines) {
-                const auto hit = intersect(line, bl);
-                if (!hit.valid) return true;
-                if (!hit.intersects) continue;
-                if (hit.coincidence) {
-                    if (hit.coincidence > 0 && coincident_overlap(line, bl, hit) > kSolverToleranceM) return true;
-                } else {
-                    if (hit.x > kSolverToleranceM && hit.x < line.Distance() - kSolverToleranceM &&
-                        hit.y > kSolverToleranceM && hit.y < bl.Distance() - kSolverToleranceM) return true;
-                    cuts.push_back(std::clamp(hit.x, 0.0, line.Distance()));
-                }
+        for (size_t i = 0; i < aring.lines.size(); ++i) {
+            a_edges.push_back({&aring.lines[i], &aring.line_spheres[i], &aring.ring_sphere});
+        }
+    }
+    for (const auto& bpart : b) for (const auto& bring : bpart) {
+        for (const auto& point : *bring.points)
+            if (locate(point) == PointLocation::inside) return true;
+        for (size_t j = 0; j < bring.lines.size(); ++j) {
+            b_edges.push_back({&bring.lines[j], &bring.line_spheres[j], &bring.ring_sphere});
+        }
+    }
+
+    std::vector<std::vector<double>> cuts_a(a_edges.size());
+    std::vector<std::vector<double>> cuts_b(b_edges.size());
+    for (size_t i = 0; i < a_edges.size(); ++i) cuts_a[i] = {0.0, a_edges[i].line->Distance()};
+    for (size_t j = 0; j < b_edges.size(); ++j) cuts_b[j] = {0.0, b_edges[j].line->Distance()};
+
+    for (size_t i = 0; i < a_edges.size(); ++i) {
+        const auto& ae = a_edges[i];
+        for (size_t j = 0; j < b_edges.size(); ++j) {
+            const auto& be = b_edges[j];
+            if (spheres_disjoint(*ae.ring_sphere, *be.ring_sphere) ||
+                spheres_disjoint(*ae.sphere, *be.sphere)) {
+                continue;
             }
-            std::sort(cuts.begin(), cuts.end());
-            for (size_t i = 1; i < cuts.size(); ++i) {
-                if (cuts[i] - cuts[i - 1] <= kSolverToleranceM) continue;
-                double lat, lon;
-                line.Position((cuts[i] + cuts[i - 1]) / 2, lat, lon);
-                // Keep the midpoint off the integer input grid during the
-                // boundary test, as for the single-ring solver above.
-                if (other.impl_->locate(lat, lon) == PointLocation::inside) return true;
+            const auto hit = intersect(*ae.line, *be.line);
+            if (!hit.valid) return true;
+            if (!hit.intersects) continue;
+            if (hit.coincidence) {
+                if (hit.coincidence > 0 &&
+                    coincident_overlap(*ae.line, *be.line, hit) > kSolverToleranceM) return true;
+                add_coincident_cuts(*ae.line, *be.line, hit.x, hit.y, hit.coincidence, cuts_a[i]);
+                add_coincident_cuts(*be.line, *ae.line, hit.y, hit.x, hit.coincidence, cuts_b[j]);
+            } else {
+                if (hit.x > kSolverToleranceM && hit.x < ae.line->Distance() - kSolverToleranceM &&
+                    hit.y > kSolverToleranceM && hit.y < be.line->Distance() - kSolverToleranceM) return true;
+                cuts_a[i].push_back(std::clamp(hit.x, 0.0, ae.line->Distance()));
+                cuts_b[j].push_back(std::clamp(hit.y, 0.0, be.line->Distance()));
             }
         }
     }
-    for (const auto& part : b) for (const auto& ring : part) for (const auto& point : *ring.points)
-        if (locate(point) == PointLocation::inside) return true;
+
+    const auto any_midpoint_inside = [](
+        const std::vector<EdgeRef>& edge_refs,
+        std::vector<std::vector<double>>& cuts,
+        const Impl& target
+    ) -> bool {
+        for (size_t i = 0; i < edge_refs.size(); ++i) {
+            auto& positions = cuts[i];
+            std::sort(positions.begin(), positions.end());
+            for (size_t k = 1; k < positions.size(); ++k) {
+                if (positions[k] - positions[k - 1] <= kSolverToleranceM) continue;
+                double lat = 0.0, lon = 0.0;
+                edge_refs[i].line->Position((positions[k] + positions[k - 1]) / 2.0, lat, lon);
+                // Keep the midpoint off the integer input grid during the
+                // boundary test, as for the single-ring solver above.
+                if (target.locate(lat, lon) == PointLocation::inside) return true;
+            }
+        }
+        return false;
+    };
+
+    if (any_midpoint_inside(a_edges, cuts_a, *other.impl_)) return true;
+    if (any_midpoint_inside(b_edges, cuts_b, *impl_)) return true;
     return false;
 }
 bool geometry_interiors_overlap(const Geometry& a, const Geometry& b) {

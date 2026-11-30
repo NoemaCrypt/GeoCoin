@@ -19,15 +19,22 @@ uint64_t now_unix_seconds() {
 }
 
 Amount optional_fee_from_rpc(const json& object) {
+    constexpr Amount kMaxSafeRpcFee = 10 * COIN;
     if (!object.is_object()) {
         return consensus::params::MIN_TX_FEE;
     }
     if (object.contains("fee_angles") && !object["fee_angles"].is_null()) {
         Amount fee = rpc_angles_to_positive_amount(object["fee_angles"], "fee_angles must be a positive integer");
+        if (fee > kMaxSafeRpcFee) {
+            throw RPCException(RPC_INVALID_PARAMETER, "fee_angles exceeds safe maximum (10 GC)");
+        }
         return std::max<Amount>(fee, consensus::params::MIN_TX_FEE);
     }
     if (object.contains("fee") && !object["fee"].is_null()) {
         Amount fee = rpc_coins_to_positive_amount(object["fee"], "fee must be a positive GC amount");
+        if (fee > kMaxSafeRpcFee) {
+            throw RPCException(RPC_INVALID_PARAMETER, "fee exceeds safe maximum (10 GC); verify GC vs angles units");
+        }
         return std::max<Amount>(fee, consensus::params::MIN_TX_FEE);
     }
     return consensus::params::MIN_TX_FEE;

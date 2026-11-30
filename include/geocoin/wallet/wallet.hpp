@@ -3,6 +3,7 @@
 #include "geocoin/types.hpp"
 #include "geocoin/core/block.hpp"
 #include "geocoin/core/transaction.hpp"
+#include "geocoin/crypto/falcon512.hpp"
 #include "geocoin/state/state.hpp"
 #include "geocoin/nft/nft_types.hpp"
 #include "geocoin/wallet/multisig.hpp"  // Для MultisigConfig
@@ -668,6 +669,7 @@ private:
     mutable uint64_t vault_saved_revision_ = (std::numeric_limits<uint64_t>::max)();
     bytes wrapped_master_key_;
     bytes encrypted_keys_;
+    bytes vault_meta_mac_;
     secure_bytes vault_master_key_;
     std::chrono::steady_clock::time_point unlock_deadline_{};
     uint64_t unlock_until_ = 0;
@@ -678,6 +680,7 @@ private:
     bool vault_locked_locked() const;
     bool verify_vault_password_locked(const std::string& password) const;
     bool refresh_vault_keys_locked();
+    bool refresh_vault_meta_mac_locked(const byte* master_data, size_t master_len);
     bool save_vault_locked(const std::string& filename, bool preserve_backup) const;
     bool load_vault_locked(const std::string& filename, const std::string& password,
         WalletLoadResult& result);
@@ -696,6 +699,16 @@ private:
 
     // Ключи: address -> KeyInfo
     std::map<Address, KeyInfo> keys_;
+    // Кэш расширенных Falcon-512 ключей только в оперативной памяти (никогда не пишется на диск).
+    // Иммутабельные объекты затираются деструктором ~ExpandedKeyPair() при освобождении всех ссылок.
+    mutable std::map<Address, std::shared_ptr<const crypto::falcon512::ExpandedKeyPair>> expanded_key_cache_;
+    std::shared_ptr<const crypto::falcon512::ExpandedKeyPair> get_expanded_keypair_locked(
+        const Address& address
+    ) const;
+    std::shared_ptr<const crypto::falcon512::ExpandedKeyPair> get_expanded_keypair(
+        const Address& address
+    ) const;
+    void clear_expanded_key_cache_locked() const noexcept;
     // Адрес createwallet / initialize; не меняется при import/getnewaddress.
     Address primary_address_;
 

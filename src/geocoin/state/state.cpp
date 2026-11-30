@@ -457,32 +457,36 @@ bool ChainState::validate_transaction_impl(
     // Transaction::verify() alone cannot perform the latter check because it has
     // no access to the UTXO set.
 
+    const bool relay_hardening = !applying_height.has_value();
+    const bool require_canonical =
+        relay_hardening || consensus::is_transaction_hardening_active(evaluation_height);
+
     if (tx.type == core::TransactionType::ANGLE_COMMITMENT) {
-        return validate_angle_commitment_(tx);
+        return validate_angle_commitment_(tx, require_canonical);
     }
     if (tx.type == core::TransactionType::DELEGATION_PROOF) {
-        return validate_delegation_proof_(tx);
+        return validate_delegation_proof_(tx, evaluation_height, require_canonical);
     }
     if (tx.type == core::TransactionType::REVOKE_DELEGATION) {
-        return validate_revoke_delegation_(tx);
+        return validate_revoke_delegation_(tx, evaluation_height, require_canonical);
     }
     if (core::is_nft_transition_type(tx.type)) {
-        return validate_nft_transaction_(tx);
+        return validate_nft_transaction_(tx, evaluation_height, require_canonical);
     }
     if (core::is_card_transition_type(tx.type)) {
-        return validate_card_transaction_(tx);
+        return validate_card_transaction_(tx, evaluation_height, require_canonical);
     }
     if (tx.type == core::TransactionType::UPDATE_FOUNDATION_ADDRESS) {
-        return validate_foundation_transaction_(tx, evaluation_height, !applying_height.has_value());
+        return validate_foundation_transaction_(tx, evaluation_height, relay_hardening);
     }
     if (tx.type == core::TransactionType::INTEREST_DISTRIBUTION) {
         return validate_interest_distribution_(tx);
     }
     if (core::is_sidechain_transition_type(tx.type)) {
-        return validate_sidechain_transaction_(tx, !applying_height.has_value());
+        return validate_sidechain_transaction_(tx, relay_hardening, evaluation_height);
     }
     if (tx.type == core::TransactionType::MULTISIG_SPEND) {
-        return validate_multisig_spend_(tx);
+        return validate_multisig_spend_(tx, evaluation_height, require_canonical);
     }
 
     if (tx.type == core::TransactionType::CADASTRAL_DOC) {
@@ -499,7 +503,7 @@ bool ChainState::validate_transaction_impl(
         if (!owner_authorized) return false;
     }
     // === STANDARD / CADASTRAL_DOC and other ordinary UTXO transactions ===
-    return verify_owned_utxo_inputs_(tx);
+    return verify_owned_utxo_inputs_(tx, nullptr, evaluation_height, require_canonical);
 }
 
 } // namespace geocoin::state

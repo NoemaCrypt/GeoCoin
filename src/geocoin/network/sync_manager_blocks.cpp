@@ -1032,6 +1032,14 @@ std::shared_ptr<Peer> SyncManager::find_best_peer_impl(
             return entry.first != avoid_address && supplied_header_path(entry.second);
         });
 
+    size_t ready_peer_count = 0;
+    for (const auto& [addr, info] : sync_peers_) {
+        (void)addr;
+        if (info.peer && info.peer->is_connected() && info.peer->get_state() == PeerState::READY) {
+            ++ready_peer_count;
+        }
+    }
+
     for (auto& [addr, info] : sync_peers_) {
         if (!info.peer || !info.peer->is_connected()) {
             continue;
@@ -1058,7 +1066,7 @@ std::shared_ptr<Peer> SyncManager::find_best_peer_impl(
             continue;
         }
 
-        if (!avoid_address.empty() && addr == avoid_address && sync_peers_.size() > 1) {
+        if (!avoid_address.empty() && addr == avoid_address && ready_peer_count > 1) {
             continue;
         }
 
@@ -1097,27 +1105,38 @@ std::shared_ptr<Peer> SyncManager::find_best_peer_impl(
 
 void SyncManager::check_timeouts() {
     const uint64_t now_ms = SteadyNowMs();
-    std::vector<std::pair<Hash256, BlockDownloadInfo>> timed_out;
+    struct TimedOutEntry {
+        Hash256 hash{};
+        BlockDownloadInfo info;
+        bool live_timeout{false};
+    };
+    std::vector<TimedOutEntry> timed_out;
+    std::vector<std::shared_ptr<Peer>> stalled_peers;
 
     {
         std::lock_guard<std::mutex> queue_lock(queue_mutex_);
         std::lock_guard<std::mutex> peers_lock(peers_mutex_);
         for (const auto& [hash, info] : downloading_blocks_) {
             bool expired = false;
+            bool live_timeout = false;
             if (!info.peer || !info.peer->is_connected() || info.peer->get_state() != PeerState::READY) {
                 expired = true;
             } else {
                 const uint64_t elapsed_ms =
                     (now_ms > info.requested_ms) ? (now_ms - info.requested_ms) : 0;
                 expired = elapsed_ms > block_download_timeout_ms_;
+                live_timeout = expired;
             }
 
             if (expired) {
-                timed_out.emplace_back(hash, info);
+                timed_out.push_back(TimedOutEntry{hash, info, live_timeout});
             }
         }
 
-        for (const auto& [hash, info] : timed_out) {
+        std::set<std::string> live_timed_out_peers;
+        for (const auto& entry : timed_out) {
+            const auto& hash = entry.hash;
+            const auto& info = entry.info;
             downloading_blocks_.erase(hash);
             if (!info.peer_address.empty()) {
                 auto peer_it = sync_peers_.find(info.peer_address);
@@ -1126,6 +1145,9 @@ void SyncManager::check_timeouts() {
                     peer_it->second.timed_out_blocks += 1;
                     if (peer_it->second.timeout_score < std::numeric_limits<uint32_t>::max()) {
                         peer_it->second.timeout_score += 1;
+                    }
+                    if (entry.live_timeout) {
+                        live_timed_out_peers.insert(info.peer_address);
                     }
                 }
             }
@@ -1144,10 +1166,37 @@ void SyncManager::check_timeouts() {
                 forget_download_retry_locked(hash);
             }
         }
+
+        constexpr uint32_t kMaxConsecutiveBlockStalls = 3;
+        for (const auto& peer_addr : live_timed_out_peers) {
+            auto peer_it = sync_peers_.find(peer_addr);
+            if (peer_it == sync_peers_.end()) continue;
+            if (peer_it->second.consecutive_block_timeouts < std::numeric_limits<uint32_t>::max()) {
+                peer_it->second.consecutive_block_timeouts += 1;
+            }
+            if (peer_it->second.consecutive_block_timeouts >= kMaxConsecutiveBlockStalls &&
+                peer_it->second.peer && peer_it->second.peer->is_connected()) {
+                stalled_peers.push_back(peer_it->second.peer);
+            }
+        }
+
+        // Prune disconnected peer records so sync_peers_ does not grow unboundedly.
+        for (auto it = sync_peers_.begin(); it != sync_peers_.end();) {
+            if ((!it->second.peer || !it->second.peer->is_connected()) &&
+                it->second.requested_blocks.empty()) {
+                it = sync_peers_.erase(it);
+            } else {
+                ++it;
+            }
+        }
     }
     if (!timed_out.empty()) {
         GEO_METRIC_INC("sync.download_timeouts_total", static_cast<int64_t>(timed_out.size()));
         GEO_METRIC_SET("sync.download_timeouts_last_batch", static_cast<int64_t>(timed_out.size()));
+    }
+    for (const auto& peer : stalled_peers) {
+        GEO_LOG_WARN("sync", "Disconnecting stalled sync peer (block download timeouts): " << peer->get_address());
+        disconnect_peer(peer, "sync-download-stall");
     }
 }
 
@@ -1163,6 +1212,7 @@ void SyncManager::record_block_download_success(const BlockDownloadInfo& info, u
     }
 
     it->second.completed_blocks += 1;
+    it->second.consecutive_block_timeouts = 0;
     if (it->second.timeout_score > 0) {
         it->second.timeout_score -= 1;
     }

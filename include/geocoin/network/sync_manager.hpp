@@ -71,6 +71,8 @@ struct PeerSyncInfo {
     std::chrono::steady_clock::time_point last_request;
     uint32_t bad_headers_score{0};
     uint32_t timeout_score{0};
+    uint32_t consecutive_block_timeouts{0};
+    uint32_t consecutive_header_timeouts{0};
     uint32_t invalid_block_score{0};
     uint64_t completed_blocks{0};
     uint64_t timed_out_blocks{0};

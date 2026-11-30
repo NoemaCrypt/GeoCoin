@@ -47,6 +47,7 @@ void Wallet::clear() {
     }
 
     keys_.clear();
+    clear_expanded_key_cache_locked();
     multisig_addresses_.clear();
     file_path_.clear();
     loaded_format_ = WalletFileFormat::UNKNOWN;
@@ -58,6 +59,7 @@ void Wallet::clear() {
     vault_saved_checksum_ = {};
     wrapped_master_key_.clear();
     encrypted_keys_.clear();
+    vault_meta_mac_.clear();
     lock_keys_locked();
     primary_address_ = Address();
     transactions_.clear();

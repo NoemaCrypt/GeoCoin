@@ -32,10 +32,51 @@ bool Wallet::initialize(const bytes& private_key) {
     info.used = false;
 
     keys_[info.address] = info;
+    expanded_key_cache_.erase(info.address);
     vault_keys_dirty_ = true;
     ++wallet_revision_;
     primary_address_ = info.address;
     return true;
+}
+
+void Wallet::clear_expanded_key_cache_locked() const noexcept {
+    // Do not mutate cached ExpandedKeyPair instances in place: concurrent
+    // signing callers may still hold a shared_ptr<const ExpandedKeyPair> after
+    // releasing mutex_. ~ExpandedKeyPair() cleanses secret_key via OPENSSL_cleanse
+    // as soon as the last reference drops.
+    expanded_key_cache_.clear();
+}
+
+std::shared_ptr<const crypto::falcon512::ExpandedKeyPair> Wallet::get_expanded_keypair_locked(
+    const Address& address
+) const {
+    if (vault_locked_locked()) {
+        return nullptr;
+    }
+    const auto key_it = keys_.find(address);
+    if (key_it == keys_.end() || key_it->second.private_key.size() != 32) {
+        return nullptr;
+    }
+    const auto cache_it = expanded_key_cache_.find(address);
+    if (cache_it != expanded_key_cache_.end() && cache_it->second && cache_it->second->valid()) {
+        return cache_it->second;
+    }
+
+    bytes seed(key_it->second.private_key.begin(), key_it->second.private_key.end());
+    utils::ScopedContainerCleanser<bytes> seed_cleanser(seed);
+    auto expanded = std::make_shared<crypto::falcon512::ExpandedKeyPair>();
+    if (!crypto::falcon512::expand_keypair_from_seed32(seed, *expanded)) {
+        return nullptr;
+    }
+    expanded_key_cache_[address] = expanded;
+    return expanded;
+}
+
+std::shared_ptr<const crypto::falcon512::ExpandedKeyPair> Wallet::get_expanded_keypair(
+    const Address& address
+) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return get_expanded_keypair_locked(address);
 }
 
 

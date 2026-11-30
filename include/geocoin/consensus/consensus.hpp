@@ -324,7 +324,8 @@ bool transaction_requires_basic_signature(const core::Transaction& tx);
 // State updates stay with the caller and must remain in block order.
 void verify_basic_signatures(
     const std::vector<core::Transaction>& transactions,
-    std::vector<uint8_t>& verified
+    std::vector<uint8_t>& verified,
+    bool require_canonical = true
 );
 
 bool check_block(

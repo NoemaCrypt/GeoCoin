@@ -353,7 +353,7 @@ void RPCServer::register_wallet_multisig_delegation_methods() {
 
             if (p.contains("private_key")) {
                 if (!p["private_key"].is_string() ||
-                    !hex_to_bytes_checked(p["private_key"].get<std::string>(), private_key) ||
+                    !hex_to_bytes_checked(p["private_key"].get_ref<const std::string&>(), private_key) ||
                     private_key.size() != 32) {
                     throw RPCException(RPC_INVALID_PARAMETER, "private_key должен быть 32-байт hex");
                 }

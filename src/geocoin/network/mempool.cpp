@@ -1,6 +1,7 @@
 #include "geocoin/network/mempool.hpp"
 #include "geocoin/network/mempool_policy.hpp"
 #include "geocoin/consensus/consensus.hpp"
+#include "geocoin/consensus/sidechain_fee.hpp"
 #include "geocoin/state/sidechain_projection.hpp"
 #include "geocoin/state/card_projection.hpp"
 #include "geocoin/state/nft_projection.hpp"
@@ -29,6 +30,67 @@ bool consumes_angle_commitments(const core::Transaction& tx) {
     return tx.type == core::TransactionType::MULTISIG_SPEND ||
            tx.type == core::TransactionType::DELEGATION_PROOF ||
            tx.type == core::TransactionType::REVOKE_DELEGATION;
+}
+
+std::vector<Hash256> collect_sidechain_ids(const core::Transaction& tx) {
+    std::vector<Hash256> ids;
+    if (!core::is_sidechain_transition_type(tx.type)) {
+        return ids;
+    }
+    if (tx.type == core::TransactionType::BATCH_SIDECHAIN_CHECKPOINT) {
+        std::set<Hash256> unique_ids;
+        for (const auto& item : tx.sidechain_batch_checkpoints) {
+            if (unique_ids.insert(item.sidechain_id).second) {
+                ids.push_back(item.sidechain_id);
+            }
+        }
+        return ids;
+    }
+    ids.push_back(tx.sidechain_id);
+    return ids;
+}
+
+std::vector<std::pair<Hash256, Amount>> collect_sidechain_deposit_fees(
+    const core::Transaction& tx,
+    const state::ChainState* chain_state
+) {
+    std::vector<std::pair<Hash256, Amount>> fees;
+    auto add_fee = [&](const Hash256& sid, Amount amount) {
+        if (amount <= 0) {
+            return;
+        }
+        for (auto& existing : fees) {
+            if (existing.first == sid) {
+                Amount sum = 0;
+                if (checked_add_amount(existing.second, amount, sum)) {
+                    existing.second = sum;
+                } else {
+                    existing.second = (std::numeric_limits<Amount>::max)();
+                }
+                return;
+            }
+        }
+        fees.emplace_back(sid, amount);
+    };
+
+    if (tx.type == core::TransactionType::ISSUE_SIDECHAIN) {
+        add_fee(tx.sidechain_id, consensus::calc_sidechain_fee(0, tx.sidechain_fee_bps));
+    } else if (tx.type == core::TransactionType::REGISTER_ACCOUNTING_SIDECHAIN) {
+        add_fee(tx.sidechain_id, consensus::calc_sidechain_fee(0, 0));
+    } else if (tx.type == core::TransactionType::MINT_SIDECHAIN ||
+               tx.type == core::TransactionType::REDEEM_SIDECHAIN) {
+        state::SidechainRegistryEntry entry;
+        if (chain_state && chain_state->get_sidechain_registry(tx.sidechain_id, entry)) {
+            add_fee(tx.sidechain_id, consensus::calc_sidechain_fee(tx.sidechain_amount, entry.fee_bps));
+        }
+    } else if (tx.type == core::TransactionType::SIDECHAIN_CHECKPOINT) {
+        add_fee(tx.sidechain_id, tx.sidechain_amount);
+    } else if (tx.type == core::TransactionType::BATCH_SIDECHAIN_CHECKPOINT) {
+        for (const auto& item : tx.sidechain_batch_checkpoints) {
+            add_fee(item.sidechain_id, item.fee);
+        }
+    }
+    return fees;
 }
 
 bool occupancy_at_least(size_t used, size_t capacity, uint64_t percent) {
@@ -145,6 +207,8 @@ bool Mempool::add_transaction(const core::Transaction& tx) {
         return false;
     }
 
+    const auto sidechain_ids = collect_sidechain_ids(tx);
+
     // The global commitment count is enforced by eviction at insertion, after
     // verification, so an invalid commitment can never displace a valid one.
     auto protocol_capacity_available_locked = [&](bool enforce_global_angle_cap) -> bool {
@@ -163,9 +227,36 @@ bool Mempool::add_transaction(const core::Transaction& tx) {
                    delegation_proof_keys_.size() >= kMaxPendingDelegationProofs) {
             reject_policy_["delegation-proof-capacity"]++;
             return false;
+        } else if (core::is_sidechain_transition_type(tx.type)) {
+            if (pending_sidechain_tx_count_ >= kMaxPendingSidechainTxs) {
+                reject_policy_["sidechain-tx-capacity"]++;
+                return false;
+            }
+            for (const auto& sid : sidechain_ids) {
+                const auto it = pending_sidechain_txs_by_id_.find(sid);
+                if (it != pending_sidechain_txs_by_id_.end() &&
+                    it->second >= kMaxPendingSidechainTxsPerSidechain) {
+                    reject_policy_["sidechain-per-id-capacity"]++;
+                    return false;
+                }
+            }
+            if (tx.type == core::TransactionType::UPDATE_SIDECHAIN_COMMITTEE) {
+                const auto it = pending_committee_updates_by_id_.find(tx.sidechain_id);
+                if (it != pending_committee_updates_by_id_.end() &&
+                    it->second >= kMaxPendingCommitteeUpdatesPerSidechain) {
+                    reject_policy_["sidechain-committee-update-capacity"]++;
+                    return false;
+                }
+            }
         }
         if (consumes_angle_commitments(tx)) {
             for (const auto& hash : tx.angle_commitment_hashes) {
+                const auto dep_it = transactions_.find(hash);
+                if (dep_it == transactions_.end() ||
+                    dep_it->second.tx.type != core::TransactionType::ANGLE_COMMITMENT) {
+                    reject_policy_["incomplete-or-claimed-angle-package"]++;
+                    return false;
+                }
                 if (claimed_angle_commitments_.count(hash) > 0) {
                     reject_policy_["angle-commitment-already-claimed"]++;
                     return false;
@@ -201,6 +292,7 @@ bool Mempool::add_transaction(const core::Transaction& tx) {
 
     // Вычисляем комиссию/размер без блокировки.
     const uint64_t fee = calculate_fee(tx);
+    const auto sidechain_deposit_fees = collect_sidechain_deposit_fees(tx, chain_state_.get());
     size_t tx_size = 0;
     try {
         tx_size = tx.serialize().size();
@@ -208,7 +300,7 @@ bool Mempool::add_transaction(const core::Transaction& tx) {
         record_reject(false, "malformed-serialization");
         return false;
     }
-    const uint64_t fee_per_byte = tx_size > 0 ? fee / tx_size : 0;
+    uint64_t fee_per_byte = tx_size > 0 ? fee / tx_size : 0;
 
     std::lock_guard<std::mutex> lock(mutex_);
 
@@ -229,46 +321,27 @@ bool Mempool::add_transaction(const core::Transaction& tx) {
     if (!protocol_capacity_available_locked(false)) {
         return false;
     }
-    if (tx.type == core::TransactionType::ANGLE_COMMITMENT &&
-        (angle_commitment_keys_.size() >= kMaxPendingAngleCommitments ||
-         unclaimed_angle_commitment_count_locked() >= kMaxUnclaimedAngleCommitments) &&
-        !evict_oldest_unclaimed_angle_commitment_locked()) {
-        reject_policy_["angle-commitment-capacity"]++;
-        return false;
-    }
-    if (!protocol_capacity_available_locked(true)) {
-        return false;
-    }
 
-    // Проверяем размер mempool
-    const bool exceeds_limit = tx_size > max_size_ || current_size_ > max_size_ ||
-        current_size_ > max_size_ - tx_size;
-    if (exceeds_limit) {
-        // A lower/equal-fee transaction must never evict a more valuable one;
-        // this also prevents zero-fee protocol messages from flushing a full
-        // payment mempool.
-        if (tx_size > max_size_ || fee_index_.empty() ||
-            fee_per_byte <= std::prev(fee_index_.end())->first) {
-            return false;
+    // Compute package-level fee rate for angle-consuming roots under the lock
+    // so multi-commitment packages cannot outbid higher-rate standard txs on
+    // root-only byte size.
+    if (consumes_angle_commitments(tx)) {
+        size_t package_size = tx_size;
+        for (const auto& commitment_hash : tx.angle_commitment_hashes) {
+            const auto dep_it = transactions_.find(commitment_hash);
+            if (dep_it == transactions_.end() ||
+                dep_it->second.tx.type != core::TransactionType::ANGLE_COMMITMENT ||
+                dep_it->second.size > (std::numeric_limits<size_t>::max)() - package_size) {
+                reject_policy_["incomplete-or-claimed-angle-package"]++;
+                return false;
+            }
+            package_size += dep_it->second.size;
         }
-
-        // Пытаемся вытеснить транзакции с низкими комиссиями
-        const size_t target_current_size = max_size_ - tx_size;
-        const size_t bytes_needed = current_size_ - target_current_size;
-        const std::set<Hash256> required_commitments(
-            tx.angle_commitment_hashes.begin(), tx.angle_commitment_hashes.end());
-        if (!evict_low_fee_transactions(bytes_needed, fee_per_byte, required_commitments)) {
-            return false;
-        }
-
-        if (tx_size > max_size_ || current_size_ > max_size_ - tx_size) {
-            return false;
-        }
+        fee_per_byte = package_size > 0 ? fee / package_size : 0;
     }
 
-    // Recheck and reserve hierarchical delegation totals under the mempool
-    // mutex. The earlier cryptographic/state validation runs unlocked, so two
-    // concurrent spends must not both pass using the same pending snapshot.
+    // Recheck hierarchical delegation totals BEFORE any mempool/commitment eviction
+    // so a rejected transaction can never displace a valid existing entry.
     std::string hierarchical_dp_key;
     Amount hierarchical_debit = 0;
     Amount hierarchical_pending_total = 0;
@@ -306,6 +379,106 @@ bool Mempool::add_transaction(const core::Transaction& tx) {
         reserve_hierarchical_total = true;
     }
 
+    // Determine whether an unclaimed ANGLE_COMMITMENT must be rotated out,
+    // without mutating state until we know this transaction fits in max_size_.
+    const bool needs_angle_eviction =
+        tx.type == core::TransactionType::ANGLE_COMMITMENT &&
+        (angle_commitment_keys_.size() >= kMaxPendingAngleCommitments ||
+         unclaimed_angle_commitment_count_locked() >= kMaxUnclaimedAngleCommitments);
+    std::optional<Hash256> angle_eviction_victim;
+    size_t freed_by_angle_eviction = 0;
+    if (needs_angle_eviction) {
+        angle_eviction_victim = oldest_unclaimed_angle_commitment_locked();
+        if (!angle_eviction_victim) {
+            reject_policy_["angle-commitment-capacity"]++;
+            return false;
+        }
+        const auto victim_it = transactions_.find(*angle_eviction_victim);
+        if (victim_it != transactions_.end()) {
+            freed_by_angle_eviction = victim_it->second.size;
+        }
+    }
+
+    const size_t effective_current_size =
+        current_size_ >= freed_by_angle_eviction ? current_size_ - freed_by_angle_eviction : 0;
+
+    // Проверяем размер mempool
+    const bool exceeds_limit = tx_size > max_size_ || effective_current_size > max_size_ ||
+        effective_current_size > max_size_ - tx_size;
+    if (exceeds_limit) {
+        // A sidechain transaction whose fee relies on deposit funds already
+        // pledged to other pending transactions must not evict paying
+        // transactions from a full mempool.
+        if (!sidechain_deposit_fees.empty() && chain_state_) {
+            for (const auto& [sid, tx_dep_fee] : sidechain_deposit_fees) {
+                state::SidechainDeposit deposit;
+                if (!chain_state_->get_sidechain_deposit(sid, deposit) || deposit.amount < 0) {
+                    reject_policy_["sidechain-deposit-fee-conflict"]++;
+                    return false;
+                }
+                const auto pending_it = pending_sidechain_fees_by_id_.find(sid);
+                const Amount already_pending =
+                    pending_it == pending_sidechain_fees_by_id_.end() ? 0 : pending_it->second;
+                Amount combined_fee = 0;
+                if (already_pending < 0 || tx_dep_fee < 0 ||
+                    !checked_add_amount(already_pending, tx_dep_fee, combined_fee) ||
+                    combined_fee > deposit.amount) {
+                    reject_policy_["sidechain-deposit-fee-conflict"]++;
+                    return false;
+                }
+            }
+        }
+
+        // A lower/equal-fee transaction must never evict a more valuable one;
+        // this also prevents zero-fee protocol messages from flushing a full
+        // payment mempool.
+        if (tx_size > max_size_ || fee_index_.empty() ||
+            fee_per_byte <= std::prev(fee_index_.end())->first) {
+            return false;
+        }
+
+        const size_t target_current_size = max_size_ - tx_size;
+        const size_t bytes_needed = effective_current_size - target_current_size;
+        std::set<Hash256> required_commitments(
+            tx.angle_commitment_hashes.begin(), tx.angle_commitment_hashes.end());
+        if (angle_eviction_victim) {
+            required_commitments.insert(*angle_eviction_victim);
+        }
+        if (plan_eviction_locked(bytes_needed, fee_per_byte, required_commitments).empty()) {
+            return false;
+        }
+
+        if (angle_eviction_victim) {
+            if (!remove_transaction_locked(*angle_eviction_victim)) {
+                reject_policy_["angle-commitment-capacity"]++;
+                return false;
+            }
+            ++transactions_updated_;
+            angle_eviction_victim.reset();
+        }
+
+        // Пытаемся вытеснить транзакции с низкими комиссиями
+        if (current_size_ > target_current_size &&
+            !evict_low_fee_transactions(current_size_ - target_current_size, fee_per_byte, required_commitments)) {
+            return false;
+        }
+
+        if (tx_size > max_size_ || current_size_ > max_size_ - tx_size) {
+            return false;
+        }
+    } else if (angle_eviction_victim) {
+        if (!remove_transaction_locked(*angle_eviction_victim)) {
+            reject_policy_["angle-commitment-capacity"]++;
+            return false;
+        }
+        ++transactions_updated_;
+        angle_eviction_victim.reset();
+    }
+
+    if (!protocol_capacity_available_locked(true)) {
+        return false;
+    }
+
     // Создаем entry
     MempoolEntry entry;
     entry.tx = tx;
@@ -314,6 +487,8 @@ bool Mempool::add_transaction(const core::Transaction& tx) {
     entry.added_at = std::chrono::steady_clock::now();
     entry.size = tx_size;
     entry.delegation_debit = hierarchical_debit;
+    entry.sidechain_ids = sidechain_ids;
+    entry.sidechain_deposit_fees = sidechain_deposit_fees;
 
     // Добавляем в mempool
     transactions_[tx_hash] = entry;
@@ -321,6 +496,25 @@ bool Mempool::add_transaction(const core::Transaction& tx) {
     fee_index_.insert({fee_per_byte, tx_hash});
     if (const auto authorization = tx.get_protocol_authorization_hash()) {
         protocol_authorization_keys_.insert(*authorization);
+    }
+
+    if (core::is_sidechain_transition_type(tx.type)) {
+        ++pending_sidechain_tx_count_;
+        for (const auto& sid : sidechain_ids) {
+            ++pending_sidechain_txs_by_id_[sid];
+        }
+        if (tx.type == core::TransactionType::UPDATE_SIDECHAIN_COMMITTEE) {
+            ++pending_committee_updates_by_id_[tx.sidechain_id];
+        }
+        for (const auto& [sid, tx_dep_fee] : sidechain_deposit_fees) {
+            Amount& pending_fee = pending_sidechain_fees_by_id_[sid];
+            Amount next_fee = 0;
+            if (checked_add_amount(pending_fee, tx_dep_fee, next_fee)) {
+                pending_fee = next_fee;
+            } else {
+                pending_fee = (std::numeric_limits<Amount>::max)();
+            }
+        }
     }
 
     // Обновляем anti-replay индексы mempool
@@ -399,6 +593,7 @@ bool Mempool::test_accept_transaction(const core::Transaction& tx, std::string* 
         return reject("malformed-serialization");
     }
 
+    const auto sidechain_ids = collect_sidechain_ids(tx);
     auto protocol_capacity_available_locked = [&]() -> bool {
         if (tx.type == core::TransactionType::ANGLE_COMMITMENT) {
             const auto per_spend = pending_angle_commitments_by_spend_.find(tx.spending_tx_hash);
@@ -414,10 +609,31 @@ bool Mempool::test_accept_transaction(const core::Transaction& tx, std::string* 
         } else if (tx.type == core::TransactionType::DELEGATION_PROOF &&
                    delegation_proof_keys_.size() >= kMaxPendingDelegationProofs) {
             return false;
+        } else if (core::is_sidechain_transition_type(tx.type)) {
+            if (pending_sidechain_tx_count_ >= kMaxPendingSidechainTxs) {
+                return false;
+            }
+            for (const auto& sid : sidechain_ids) {
+                const auto it = pending_sidechain_txs_by_id_.find(sid);
+                if (it != pending_sidechain_txs_by_id_.end() &&
+                    it->second >= kMaxPendingSidechainTxsPerSidechain) {
+                    return false;
+                }
+            }
+            if (tx.type == core::TransactionType::UPDATE_SIDECHAIN_COMMITTEE) {
+                const auto it = pending_committee_updates_by_id_.find(tx.sidechain_id);
+                if (it != pending_committee_updates_by_id_.end() &&
+                    it->second >= kMaxPendingCommitteeUpdatesPerSidechain) {
+                    return false;
+                }
+            }
         }
         if (consumes_angle_commitments(tx)) {
             for (const auto& hash : tx.angle_commitment_hashes) {
-                if (claimed_angle_commitments_.count(hash) > 0) {
+                const auto dep_it = transactions_.find(hash);
+                if (dep_it == transactions_.end() ||
+                    dep_it->second.tx.type != core::TransactionType::ANGLE_COMMITMENT ||
+                    claimed_angle_commitments_.count(hash) > 0) {
                     return false;
                 }
             }
@@ -443,7 +659,8 @@ bool Mempool::test_accept_transaction(const core::Transaction& tx, std::string* 
         return reject("mempool-policy-or-consensus-reject");
     }
     const uint64_t fee = calculate_fee(tx);
-    const uint64_t fee_per_byte = tx_size > 0 ? fee / tx_size : 0;
+    const auto sidechain_deposit_fees = collect_sidechain_deposit_fees(tx, chain_state_.get());
+    uint64_t fee_per_byte = tx_size > 0 ? fee / tx_size : 0;
 
     std::lock_guard<std::mutex> lock(mutex_);
     if (chain_state_ && chain_state_->get_tip_hash_snapshot() != validated_tip) {
@@ -459,9 +676,40 @@ bool Mempool::test_accept_transaction(const core::Transaction& tx, std::string* 
         return reject("mempool-protocol-capacity");
     }
 
+    if (consumes_angle_commitments(tx)) {
+        size_t package_size = tx_size;
+        for (const auto& commitment_hash : tx.angle_commitment_hashes) {
+            const auto dep_it = transactions_.find(commitment_hash);
+            if (dep_it == transactions_.end() ||
+                dep_it->second.tx.type != core::TransactionType::ANGLE_COMMITMENT ||
+                dep_it->second.size > (std::numeric_limits<size_t>::max)() - package_size) {
+                return reject("mempool-protocol-capacity");
+            }
+            package_size += dep_it->second.size;
+        }
+        fee_per_byte = package_size > 0 ? fee / package_size : 0;
+    }
+
     const bool exceeds_limit = tx_size > max_size_ || current_size_ > max_size_ ||
         current_size_ > max_size_ - tx_size;
     if (exceeds_limit) {
+        if (!sidechain_deposit_fees.empty() && chain_state_) {
+            for (const auto& [sid, tx_dep_fee] : sidechain_deposit_fees) {
+                state::SidechainDeposit deposit;
+                if (!chain_state_->get_sidechain_deposit(sid, deposit) || deposit.amount < 0) {
+                    return reject("sidechain-deposit-fee-conflict");
+                }
+                const auto pending_it = pending_sidechain_fees_by_id_.find(sid);
+                const Amount already_pending =
+                    pending_it == pending_sidechain_fees_by_id_.end() ? 0 : pending_it->second;
+                Amount combined_fee = 0;
+                if (already_pending < 0 || tx_dep_fee < 0 ||
+                    !checked_add_amount(already_pending, tx_dep_fee, combined_fee) ||
+                    combined_fee > deposit.amount) {
+                    return reject("sidechain-deposit-fee-conflict");
+                }
+            }
+        }
         if (tx_size > max_size_ || fee_index_.empty() ||
             fee_per_byte <= std::prev(fee_index_.end())->first) {
             return reject("mempool-full");
@@ -526,6 +774,44 @@ bool Mempool::remove_transaction_locked(const Hash256& tx_hash) {
 
     if (const auto authorization = entry.tx.get_protocol_authorization_hash()) {
         protocol_authorization_keys_.erase(*authorization);
+    }
+
+    if (core::is_sidechain_transition_type(entry.tx.type)) {
+        if (pending_sidechain_tx_count_ > 0) {
+            --pending_sidechain_tx_count_;
+        }
+        for (const auto& sid : entry.sidechain_ids) {
+            auto count_it = pending_sidechain_txs_by_id_.find(sid);
+            if (count_it != pending_sidechain_txs_by_id_.end()) {
+                if (count_it->second <= 1) {
+                    pending_sidechain_txs_by_id_.erase(count_it);
+                } else {
+                    --count_it->second;
+                }
+            }
+        }
+        if (entry.tx.type == core::TransactionType::UPDATE_SIDECHAIN_COMMITTEE) {
+            auto cu_it = pending_committee_updates_by_id_.find(entry.tx.sidechain_id);
+            if (cu_it != pending_committee_updates_by_id_.end()) {
+                if (cu_it->second <= 1) {
+                    pending_committee_updates_by_id_.erase(cu_it);
+                } else {
+                    --cu_it->second;
+                }
+            }
+        }
+        for (const auto& [sid, tx_dep_fee] : entry.sidechain_deposit_fees) {
+            auto fee_it = pending_sidechain_fees_by_id_.find(sid);
+            if (fee_it != pending_sidechain_fees_by_id_.end()) {
+                Amount remaining = 0;
+                if (fee_it->second > tx_dep_fee && tx_dep_fee >= 0 &&
+                    checked_sub_amount(fee_it->second, tx_dep_fee, remaining)) {
+                    fee_it->second = remaining;
+                } else {
+                    pending_sidechain_fees_by_id_.erase(fee_it);
+                }
+            }
+        }
     }
 
     if (consumes_angle_commitments(entry.tx)) {
@@ -1276,6 +1562,10 @@ void Mempool::clear() {
     revoke_delegation_keys_.clear();
     nft_id_keys_.clear();
     mempool_delegation_spent_.clear();
+    pending_sidechain_tx_count_ = 0;
+    pending_sidechain_txs_by_id_.clear();
+    pending_committee_updates_by_id_.clear();
+    pending_sidechain_fees_by_id_.clear();
     current_size_ = 0;
     {
         std::lock_guard<std::mutex> relay_lock(relay_mutex_);
@@ -1656,14 +1946,22 @@ bool Mempool::has_conflicts(const core::Transaction& tx) const {
             return true;
         }
     }
+    if (tx.type == core::TransactionType::NFT_CREATE && tx.nft_create.has_value() &&
+        nft_id_keys_.count(tx.nft_create->nft_id) > 0) {
+        return true;
+    }
     // ANGLE_COMMITMENT has no UTXO input. Every transaction that pays a
     // protocol package fee participates in the normal spent-output index.
     if (!has_real_utxo_inputs(tx)) {
         return false;
     }
 
-    // Проверяем, не использованы ли уже выходы
+    // Проверяем, не использованы ли уже выходы (в том числе дубликаты внутри самой tx).
+    std::set<std::pair<Hash256, uint32_t>> seen_inputs;
     for (const auto& input : tx.inputs) {
+        if (!seen_inputs.emplace(input.prev_tx_hash, input.vout).second) {
+            return true;
+        }
         auto it_spent = spent_outputs_.find(input.prev_tx_hash);
         if (it_spent != spent_outputs_.end() &&
             it_spent->second.find(input.vout) != it_spent->second.end()) {

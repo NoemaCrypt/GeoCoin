@@ -693,6 +693,15 @@ public:
     void set_undo_retention_depth(Height depth);
 
     /**
+     * Defer per-block expired undo pruning during multi-block reorganizations
+     * so rollback undo records are never destroyed before the new branch commits.
+     */
+    void set_defer_undo_pruning(bool defer);
+
+    /** Prune expired persistent undo records beyond undo_retention_depth_. */
+    bool prune_expired_undo_history();
+
+    /**
      * @brief Получить хранилище angle commitments
      */
     std::shared_ptr<multisig::AngleCommitmentStore> get_angle_store() const {
@@ -908,6 +917,7 @@ private:
     bool transition_persistence_ok_{true};
     bool transition_in_progress_{false};
     Height undo_retention_depth_{0};
+    bool defer_undo_pruning_{false};
     // Operator-controlled, local-only policy used by validate_transaction().
     // apply_block()/apply_transaction() deliberately bypass this gate while
     // retaining every deterministic transaction and state validation rule.
@@ -984,13 +994,25 @@ private:
         Amount* spent_input_total = nullptr
     );
     bool apply_nft_transaction_(const core::Transaction& tx, Height height);
-    bool validate_nft_transaction_(const core::Transaction& tx) const;
+    bool validate_nft_transaction_(
+        const core::Transaction& tx,
+        std::optional<Height> evaluation_height = std::nullopt,
+        bool require_canonical = true
+    ) const;
     bool apply_sidechain_transaction_(const core::Transaction& tx, Height height);
     // relay_hardening enables the hardening soft-fork rules before their
     // activation height; relay validation always enforces them.
-    bool validate_sidechain_transaction_(const core::Transaction& tx, bool relay_hardening = false) const;
+    bool validate_sidechain_transaction_(
+        const core::Transaction& tx,
+        bool relay_hardening = false,
+        std::optional<Height> evaluation_height = std::nullopt
+    ) const;
     bool apply_card_transaction_(const core::Transaction& tx, Height height);
-    bool validate_card_transaction_(const core::Transaction& tx) const;
+    bool validate_card_transaction_(
+        const core::Transaction& tx,
+        std::optional<Height> evaluation_height = std::nullopt,
+        bool require_canonical = true
+    ) const;
     void cache_card_instance_(const CardInstanceEntry& card);
     void erase_card_instance_(const Hash256& uid);
     void prepare_nft_undo_(const core::Transaction& tx, TxUndo& tx_undo) const;
@@ -1016,10 +1038,25 @@ private:
     bool apply_delegation_proof_(const core::Transaction& tx, Height height);
     bool apply_revoke_delegation_(const core::Transaction& tx, Height height);
     bool apply_multisig_spend_effects_(const core::Transaction& tx, Amount total_input);
-    bool validate_angle_commitment_(const core::Transaction& tx) const;
-    bool validate_delegation_proof_(const core::Transaction& tx) const;
-    bool validate_revoke_delegation_(const core::Transaction& tx) const;
-    bool validate_multisig_spend_(const core::Transaction& tx) const;
+    bool validate_angle_commitment_(
+        const core::Transaction& tx,
+        bool require_canonical = true
+    ) const;
+    bool validate_delegation_proof_(
+        const core::Transaction& tx,
+        std::optional<Height> evaluation_height = std::nullopt,
+        bool require_canonical = true
+    ) const;
+    bool validate_revoke_delegation_(
+        const core::Transaction& tx,
+        std::optional<Height> evaluation_height = std::nullopt,
+        bool require_canonical = true
+    ) const;
+    bool validate_multisig_spend_(
+        const core::Transaction& tx,
+        std::optional<Height> evaluation_height = std::nullopt,
+        bool require_canonical = true
+    ) const;
     bool revert_delegation_nonce_(const core::Transaction& tx);
     bool revert_multisig_indexes_(const core::Transaction& tx, const TxUndo& tx_undo);
     bool revert_multisig_hierarchical_spent_(const core::Transaction& tx, const TxUndo& undo);
@@ -1030,7 +1067,9 @@ private:
     ) const;
     bool verify_owned_utxo_inputs_(
         const core::Transaction& tx,
-        Amount* actual_fee = nullptr
+        Amount* actual_fee = nullptr,
+        std::optional<Height> evaluation_height = std::nullopt,
+        bool require_canonical = true
     ) const;
     bool collect_spendable_inputs_(
         const core::Transaction& tx,

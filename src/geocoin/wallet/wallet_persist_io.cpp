@@ -160,10 +160,25 @@ int open_secure_input_file(const std::string& path, uint64_t& file_size) {
     }
 
     struct stat st {};
-    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != ::geteuid() || st.st_size < 0 ||
-        ((st.st_mode & (S_IRWXG | S_IRWXO)) != 0 && ::fchmod(fd, S_IRUSR | S_IWUSR) != 0)) {
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != ::geteuid() || st.st_size < 0) {
         (void)::close(fd);
         return -1;
+    }
+    if ((st.st_mode & (S_IRWXG | S_IRWXO)) != 0) {
+        // Only tighten permissions on files carrying a GeoCoin wallet magic
+        // header so an arbitrary path passed to restorewallet cannot trigger
+        // an unintended chmod 0600 on unrelated user files.
+        std::array<byte, 4> magic{};
+        const ssize_t magic_len = ::pread(fd, magic.data(), magic.size(), 0);
+        const bool recognized_wallet_magic =
+            magic_len == 4 &&
+            ((magic[0] == 'G' && magic[1] == 'E' && magic[2] == 'O' &&
+              (magic[3] == 'V' || magic[3] == 'C')) ||
+             (magic[0] == 'C' && magic[1] == 'O' && magic[2] == 'E' && magic[3] == 'G'));
+        if (recognized_wallet_magic && ::fchmod(fd, S_IRUSR | S_IWUSR) != 0) {
+            (void)::close(fd);
+            return -1;
+        }
     }
     file_size = static_cast<uint64_t>(st.st_size);
     return fd;

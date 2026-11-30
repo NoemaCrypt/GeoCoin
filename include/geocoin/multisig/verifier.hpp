@@ -18,18 +18,30 @@ public:
 
     bool verify_multisig_spend(
         const core::Transaction& tx,
-        const MultisigConfig& multisig_config
+        const MultisigConfig& multisig_config,
+        bool require_canonical = true
     ) const;
-    bool verify_multisig_spend(const core::Transaction& tx) const;
-    bool verify_angle_commitment(const core::Transaction& tx) const;
-    bool verify_delegation_proof(const core::Transaction& tx) const;
+    bool verify_multisig_spend(
+        const core::Transaction& tx,
+        bool require_canonical = true
+    ) const;
+    bool verify_angle_commitment(
+        const core::Transaction& tx,
+        bool require_canonical = true
+    ) const;
+    bool verify_delegation_proof(
+        const core::Transaction& tx,
+        bool require_canonical = true
+    ) const;
     bool verify_revoke_delegation(
         const core::Transaction& tx,
-        const core::Transaction& delegation_proof_tx
+        const core::Transaction& delegation_proof_tx,
+        bool require_canonical = true
     ) const;
     bool verify_hierarchical_spend(
         const core::Transaction& tx,
-        const core::Transaction& delegation_proof_tx
+        const core::Transaction& delegation_proof_tx,
+        bool require_canonical = true
     ) const;
 
 private:

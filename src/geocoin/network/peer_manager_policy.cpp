@@ -332,6 +332,17 @@ bool PeerManager::try_evict_inbound_peer_unlocked(
     int worst_score = std::numeric_limits<int>::min();
     const auto now = std::chrono::steady_clock::now();
 
+    std::unordered_map<std::string, size_t> group_counts;
+    for (const auto& [addr, ctx] : peers_) {
+        if (!ctx.is_inbound || !ctx.peer || !ctx.peer->is_connected()) {
+            continue;
+        }
+        const std::string group = peer_group_key_from_ip(detail::extract_ip(addr));
+        if (!group.empty()) {
+            ++group_counts[group];
+        }
+    }
+
     for (auto it = peers_.begin(); it != peers_.end(); ++it) {
         PeerContext& ctx = it->second;
         if (!ctx.is_inbound || !ctx.peer || !ctx.peer->is_connected()) {
@@ -339,18 +350,25 @@ bool PeerManager::try_evict_inbound_peer_unlocked(
         }
 
         const std::string ip = detail::extract_ip(it->first);
-        const bool same_group = !incoming_group.empty() && peer_group_key_from_ip(ip) == incoming_group;
+        const std::string group = peer_group_key_from_ip(ip);
+        const bool same_group = !incoming_group.empty() && group == incoming_group;
+        const size_t group_count = group.empty() ? 0 : group_counts[group];
         const bool authenticated = ctx.peer->get_state() == PeerState::READY;
         const uint64_t idle_ms = steady_age_ms(now, ctx.last_useful_message_at);
 
         int score = static_cast<int>(ctx.policy_score);
         if (!authenticated) {
-            score += 100;
+            score += 200;
+        }
+        if (group_count > 2) {
+            score += 100 + static_cast<int>(std::min<size_t>(group_count, 32));
         }
         if (same_group) {
             score += 20;
         }
         if (idle_ms > 5 * 60 * 1000ULL) {
+            score += 100;
+        } else if (idle_ms > 60 * 1000ULL) {
             score += 10;
         }
 
@@ -501,6 +519,20 @@ bool PeerManager::consume_rate_token_unlocked(
             return false;
         }
         ctx.recent_getdata_msgs.push_back(now);
+    } else if (type == MessageType::GETHEADERS) {
+        prune_window(ctx.recent_getheaders_msgs);
+        if (ctx.recent_getheaders_msgs.size() >= detail::kPolicyMaxGetHeadersMsgsPerWindow) {
+            reject_reason = "getheaders-rate-limit";
+            return false;
+        }
+        ctx.recent_getheaders_msgs.push_back(now);
+    } else if (type == MessageType::GETBLOCKS) {
+        prune_window(ctx.recent_getblocks_msgs);
+        if (ctx.recent_getblocks_msgs.size() >= detail::kPolicyMaxGetBlocksMsgsPerWindow) {
+            reject_reason = "getblocks-rate-limit";
+            return false;
+        }
+        ctx.recent_getblocks_msgs.push_back(now);
     } else if (type == MessageType::ADDR) {
         prune_window(ctx.recent_addr_msgs);
         if (ctx.recent_addr_msgs.size() >= detail::kPolicyMaxAddrMsgsPerWindow) {

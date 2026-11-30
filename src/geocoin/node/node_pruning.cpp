@@ -1,8 +1,11 @@
 #include "geocoin/node/node.hpp"
 
+#include "geocoin/consensus/chainparams.hpp"
+#include "geocoin/consensus/consensus.hpp"
 #include "geocoin/utils/logger.hpp"
 #include "geocoin/utils/logging.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <sstream>
 
@@ -65,10 +68,26 @@ void Node::prune_old_block_bodies_if_needed() {
     }
 
     uint64_t pruned_count = 0, pruned_index_count = 0;
-    if (!blockchain_->prune_history(info.retention, config_.pruned_delete_old_indexes,
-                                    &pruned_count, &pruned_index_count)) {
+    if (!blockchain_->prune_history(info.retention, false, &pruned_count, nullptr)) {
         GEO_LOG_WARN("node", "History maintenance did not complete; source data retained where archival failed");
         return;
+    }
+    if (config_.pruned_delete_old_indexes) {
+        // Dynamic-difficulty networks (mainnet/testnet) require at least
+        // DIFFICULTY_DAA_WINDOW + MEDIAN_TIME_SPAN ancestors below the tip so
+        // LWMA and MTP remain identical after restarting a pruned node.
+        Height index_retention = info.retention;
+        if (!consensus::Params().fixed_difficulty()) {
+            const Height min_daa_retention =
+                consensus::params::DIFFICULTY_DAA_WINDOW +
+                consensus::params::MEDIAN_TIME_SPAN;
+            index_retention = std::max(index_retention, min_daa_retention);
+        }
+        uint64_t extra_bodies = 0;
+        if (!blockchain_->prune_history(index_retention, true, &extra_bodies, &pruned_index_count)) {
+            GEO_LOG_WARN("node", "Block index pruning did not complete; retaining existing indexes");
+        }
+        pruned_count += extra_bodies;
     }
     if (pruned_count || pruned_index_count) {
         LogPrintf("Pruned %llu block bodies and %llu index records (retention=%llu)\n",

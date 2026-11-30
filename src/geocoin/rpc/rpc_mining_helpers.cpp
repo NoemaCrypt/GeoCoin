@@ -11,14 +11,19 @@
 #include "geocoin/consensus/proof_of_work.hpp"
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <utility>
 #include <vector>
 
 namespace geocoin::rpc {
 
 double bits_to_difficulty(uint32_t bits) {
-    int nShift = (bits >> 24) & 0xff;
-    double dDiff = static_cast<double>(0x0000ffff) / static_cast<double>(bits & 0x00ffffff);
+    const uint32_t mantissa = bits & 0x00ffffffU;
+    if (mantissa == 0 || (mantissa & 0x00800000U) != 0) {
+        return 0.0;
+    }
+    int nShift = static_cast<int>((bits >> 24) & 0xffU);
+    double dDiff = static_cast<double>(0x0000ffff) / static_cast<double>(mantissa);
 
     while (nShift < 29) {
         dDiff *= 256.0;
@@ -29,7 +34,7 @@ double bits_to_difficulty(uint32_t bits) {
         nShift--;
     }
 
-    return dDiff;
+    return std::isfinite(dDiff) ? dDiff : 0.0;
 }
 
 void require_height_available_for_mining_rpc(

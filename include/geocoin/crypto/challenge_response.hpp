@@ -1,5 +1,6 @@
 #pragma once
 
+#include "geocoin/crypto/falcon512.hpp"
 #include "geocoin/types.hpp"
 #include <vector>
 
@@ -41,6 +42,11 @@ ChallengeData create_challenge(const Hash256& channel_binding = {});
  */
 ChallengeResponse respond_to_challenge(
     const bytes& private_key,
+    const ChallengeData& challenge
+);
+
+ChallengeResponse respond_to_challenge(
+    const falcon512::ExpandedKeyPair& keypair,
     const ChallengeData& challenge
 );
 

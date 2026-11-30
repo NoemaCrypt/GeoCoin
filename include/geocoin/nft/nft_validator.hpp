@@ -30,7 +30,8 @@ public:
      */
     static bool validate_nft_creation(
         const NFTCreationTransaction& nft_tx,
-        const NFTRegistryView& registry
+        const NFTRegistryView& registry,
+        bool require_canonical = true
     );
 
     /**
@@ -43,7 +44,8 @@ public:
      */
     static bool validate_nft_transfer(
         const NFTTransferTransaction& tx,
-        const NFTRegistryView& registry
+        const NFTRegistryView& registry,
+        bool require_canonical = true
     );
 
     /**
@@ -56,7 +58,8 @@ public:
      */
     static bool validate_nft_burn(
         const NFTBurnTransaction& tx,
-        const NFTRegistryView& registry
+        const NFTRegistryView& registry,
+        bool require_canonical = true
     );
 
     // State-dependent rules for already validated payloads. Shared by full

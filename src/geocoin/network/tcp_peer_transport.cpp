@@ -6,8 +6,11 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
+#include <deque>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <utility>
 
 #ifdef _WIN32
@@ -194,8 +197,28 @@ public:
         );
 
         int last_error = 0;
-        for (const addrinfo* candidate = resolved.get(); candidate != nullptr;
-             candidate = candidate->ai_next) {
+        const auto overall_deadline = std::chrono::steady_clock::now() + timeout;
+        constexpr size_t kMaxConnectCandidates = 8;
+        size_t candidate_count = 0;
+        for (const addrinfo* candidate = resolved.get();
+             candidate != nullptr && candidate_count < kMaxConnectCandidates;
+             candidate = candidate->ai_next, ++candidate_count) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= overall_deadline) {
+#ifdef _WIN32
+                last_error = WSAETIMEDOUT;
+#else
+                last_error = ETIMEDOUT;
+#endif
+                break;
+            }
+            const auto remaining_timeout = std::chrono::duration_cast<std::chrono::milliseconds>(
+                overall_deadline - now
+            );
+            const auto candidate_timeout = remaining_timeout.count() > 0
+                ? remaining_timeout
+                : std::chrono::milliseconds(1);
+
             const SocketHandle fd = static_cast<SocketHandle>(::socket(
                 candidate->ai_family,
                 candidate->ai_socktype,
@@ -224,7 +247,7 @@ public:
                     continue;
                 }
 
-                result = wait_writable(fd, timeout);
+                result = wait_writable(fd, candidate_timeout);
                 if (result <= 0) {
 #ifdef _WIN32
                     last_error = result == 0 ? WSAETIMEDOUT : last_socket_error();
@@ -276,6 +299,11 @@ public:
     }
 
     void close() noexcept override {
+        std::lock_guard<std::mutex> lock(send_mutex_);
+        outbound_chunks_.clear();
+        outbound_offset_ = 0;
+        outbound_queued_bytes_ = 0;
+        outbound_stalled_ = false;
         socket_.reset();
     }
 
@@ -284,69 +312,90 @@ public:
     }
 
     std::ptrdiff_t send(const bytes& data) override {
+        std::lock_guard<std::mutex> lock(send_mutex_);
         if (!is_open()) {
+            return -1;
+        }
+        if (!drain_outbound_locked()) {
+            close_locked();
             return -1;
         }
 
         size_t total_sent = 0;
-        int retries = 0;
-        constexpr int kMaxRetries = 4;
-        while (total_sent < data.size()) {
-            const size_t chunk_size = std::min(data.size() - total_sent, max_socket_io_size());
-#ifdef _WIN32
-            const int sent = ::send(
-                socket_.get(),
-                reinterpret_cast<const char*>(data.data() + total_sent),
-                static_cast<int>(chunk_size),
-                0
-            );
-#else
-            int flags = 0;
-#ifdef MSG_NOSIGNAL
-            flags |= MSG_NOSIGNAL;
-#endif
-            const ssize_t sent = ::send(
-                socket_.get(),
-                data.data() + total_sent,
-                chunk_size,
-                flags
-            );
-#endif
-            if (sent > 0) {
-                total_sent += static_cast<size_t>(sent);
-                continue;
-            }
-            if (sent == 0) {
-                break;
-            }
-
-            const int error = last_socket_error();
-            if (is_interrupted(error)) {
-                continue;
-            }
-            if (is_would_block(error)) {
-                const int ready = wait_writable(socket_.get(), std::chrono::milliseconds(250));
-                if (ready > 0 && ++retries <= kMaxRetries) {
+        if (outbound_chunks_.empty()) {
+            const auto wait_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(80);
+            while (total_sent < data.size()) {
+                const size_t chunk_size = std::min(data.size() - total_sent, max_socket_io_size());
+                const std::ptrdiff_t sent = send_nonblocking_once(
+                    data.data() + total_sent,
+                    chunk_size
+                );
+                if (sent > 0) {
+                    total_sent += static_cast<size_t>(sent);
+                    outbound_stalled_ = false;
                     continue;
                 }
+                if (sent == kWouldBlock) {
+                    // Allow a live peer's small kernel buffer a brief bounded budget (<=80ms total)
+                    // to drain; once stalled, subsequent sends spend 0ms waiting so slow-read
+                    // peers cannot freeze the P2P event loop.
+                    if (!outbound_stalled_) {
+                        const auto now = std::chrono::steady_clock::now();
+                        if (now < wait_deadline) {
+                            const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                wait_deadline - now
+                            );
+                            if (rem.count() > 0 && wait_writable(socket_.get(), rem) > 0) {
+                                continue;
+                            }
+                        }
+                    }
+                    break;
+                }
+                GEO_LOG_WARN("network", "Peer transport send failed (error=" << last_socket_error() << ")");
+                close_locked();
+                return -1;
             }
-
-            GEO_LOG_WARN("network", "Peer transport send failed (error=" << error << ")");
-            break;
         }
 
-        if (total_sent != data.size()) {
-            GEO_LOG_WARN("network", "Peer transport send incomplete: " << total_sent
-                << " of " << data.size() << " bytes");
-            close();
+        const size_t remaining = data.size() - total_sent;
+        if (remaining > 0) {
+            constexpr size_t kMaxOutboundQueueBytes = 16 * 1024 * 1024;
+            if (remaining > kMaxOutboundQueueBytes ||
+                outbound_queued_bytes_ > kMaxOutboundQueueBytes - remaining) {
+                GEO_LOG_WARN(
+                    "network",
+                    "Peer outbound queue exceeded limit (" << kMaxOutboundQueueBytes
+                        << " bytes); closing slow peer " << address_
+                );
+                close_locked();
+                return -1;
+            }
+            outbound_chunks_.emplace_back(data.begin() + static_cast<std::ptrdiff_t>(total_sent), data.end());
+            outbound_queued_bytes_ += remaining;
+            if (!outbound_stalled_) {
+                outbound_stalled_ = true;
+                outbound_stall_since_ = std::chrono::steady_clock::now();
+            }
         }
+
         const auto max_result = static_cast<size_t>(
             (std::numeric_limits<std::ptrdiff_t>::max)()
         );
-        return static_cast<std::ptrdiff_t>(std::min(total_sent, max_result));
+        return static_cast<std::ptrdiff_t>(std::min(data.size(), max_result));
     }
 
     std::ptrdiff_t receive(bytes& buffer, size_t max_size) override {
+        {
+            std::lock_guard<std::mutex> lock(send_mutex_);
+            if (!is_open()) {
+                return -1;
+            }
+            if (!drain_outbound_locked()) {
+                close_locked();
+                return -1;
+            }
+        }
         if (!is_open()) {
             return -1;
         }
@@ -395,8 +444,100 @@ public:
     }
 
 private:
+    static constexpr std::ptrdiff_t kWouldBlock = -2;
+
+    void close_locked() noexcept {
+        outbound_chunks_.clear();
+        outbound_offset_ = 0;
+        outbound_queued_bytes_ = 0;
+        outbound_stalled_ = false;
+        socket_.reset();
+    }
+
+    std::ptrdiff_t send_nonblocking_once(const byte* ptr, size_t len) const {
+        while (true) {
+#ifdef _WIN32
+            const int sent = ::send(
+                socket_.get(),
+                reinterpret_cast<const char*>(ptr),
+                static_cast<int>(len),
+                0
+            );
+            if (sent == SOCKET_ERROR) {
+#else
+            int flags = 0;
+#ifdef MSG_NOSIGNAL
+            flags |= MSG_NOSIGNAL;
+#endif
+#ifdef MSG_DONTWAIT
+            flags |= MSG_DONTWAIT;
+#endif
+            const ssize_t sent = ::send(socket_.get(), ptr, len, flags);
+            if (sent < 0) {
+#endif
+                const int error = last_socket_error();
+                if (is_interrupted(error)) {
+                    continue;
+                }
+                if (is_would_block(error)) {
+                    return kWouldBlock;
+                }
+                return -1;
+            }
+            if (sent == 0) {
+                return -1;
+            }
+            return static_cast<std::ptrdiff_t>(sent);
+        }
+    }
+
+    bool drain_outbound_locked() {
+        while (!outbound_chunks_.empty()) {
+            const bytes& front = outbound_chunks_.front();
+            const size_t avail = front.size() - outbound_offset_;
+            const size_t chunk_size = std::min(avail, max_socket_io_size());
+            const std::ptrdiff_t sent = send_nonblocking_once(
+                front.data() + outbound_offset_,
+                chunk_size
+            );
+            if (sent > 0) {
+                const size_t advanced = static_cast<size_t>(sent);
+                outbound_offset_ += advanced;
+                outbound_queued_bytes_ = (advanced >= outbound_queued_bytes_)
+                    ? 0
+                    : (outbound_queued_bytes_ - advanced);
+                outbound_stalled_ = false;
+                if (outbound_offset_ >= front.size()) {
+                    outbound_chunks_.pop_front();
+                    outbound_offset_ = 0;
+                }
+                continue;
+            }
+            if (sent == kWouldBlock) {
+                const auto now = std::chrono::steady_clock::now();
+                if (!outbound_stalled_) {
+                    outbound_stalled_ = true;
+                    outbound_stall_since_ = now;
+                } else if (now - outbound_stall_since_ > std::chrono::seconds(15)) {
+                    GEO_LOG_WARN("network", "Peer outbound send stalled >15s; closing " << address_);
+                    return false;
+                }
+                return true;
+            }
+            return false;
+        }
+        outbound_stalled_ = false;
+        return true;
+    }
+
     std::string address_;
     detail::SocketOwner socket_;
+    mutable std::mutex send_mutex_;
+    std::deque<bytes> outbound_chunks_;
+    size_t outbound_offset_{0};
+    size_t outbound_queued_bytes_{0};
+    bool outbound_stalled_{false};
+    std::chrono::steady_clock::time_point outbound_stall_since_{};
 };
 
 } // namespace

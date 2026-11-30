@@ -2,6 +2,8 @@
 #include "geocoin/network/peer_manager_internal.hpp"
 #include "geocoin/network/network_utils.hpp"
 #include "geocoin/crypto/addresses.hpp"
+#include "geocoin/crypto/falcon512.hpp"
+#include "geocoin/crypto/signatures.hpp"
 #include "geocoin/consensus/chainparams.hpp"
 #include "geocoin/consensus/consensus.hpp"
 #include "geocoin/state/state.hpp"
@@ -182,6 +184,51 @@ PeerManager::~PeerManager() {
     }
     peers_.clear();
     utils::cleanse_container(private_key_);
+    utils::cleanse_container(cached_identity_seed_);
+    cached_identity_keypair_.reset();
+    cached_identity_address_ = Address{};
+}
+
+bool PeerManager::resolve_local_identity_unlocked(
+    const bytes& private_key,
+    std::shared_ptr<const crypto::falcon512::ExpandedKeyPair>& out_keypair,
+    Address& out_address
+) {
+    if (private_key.size() != 32) {
+        return false;
+    }
+
+    if (cached_identity_keypair_ &&
+        cached_identity_keypair_->valid() &&
+        !cached_identity_address_.empty() &&
+        cached_identity_seed_.size() == private_key.size() &&
+        std::equal(
+            cached_identity_seed_.begin(),
+            cached_identity_seed_.end(),
+            private_key.begin())) {
+        out_keypair = cached_identity_keypair_;
+        out_address = cached_identity_address_;
+        return true;
+    }
+
+    auto expanded = std::make_shared<crypto::falcon512::ExpandedKeyPair>();
+    if (!crypto::falcon512::expand_keypair_from_seed32(private_key, *expanded)) {
+        return false;
+    }
+
+    Address derived;
+    if (!crypto::address_from_public_key(expanded->public_key, derived) || derived.empty()) {
+        return false;
+    }
+
+    utils::cleanse_container(cached_identity_seed_);
+    cached_identity_seed_.assign(private_key.begin(), private_key.end());
+    cached_identity_keypair_ = std::move(expanded);
+    cached_identity_address_ = std::move(derived);
+
+    out_keypair = cached_identity_keypair_;
+    out_address = cached_identity_address_;
+    return true;
 }
 
 void PeerManager::set_message_callback(MessageCallback callback) {
@@ -394,9 +441,7 @@ bool PeerManager::add_inbound_peer(
         GEO_METRIC_INC("peers.connect_inbound_fail_total", 1);
         return false;
     }
-    Address local_auth_address;
-    if (our_private_key.size() != 32 ||
-        !crypto::compute_address_from_private_key(our_private_key, local_auth_address)) {
+    if (our_private_key.size() != 32) {
         GEO_LOG_ERROR("peers", "Rejecting inbound because local authentication key is invalid");
         GEO_METRIC_INC("peers.connect_inbound_fail_total", 1);
         return false;
@@ -421,6 +466,14 @@ bool PeerManager::add_inbound_peer(
 
     if (inbound_diversity_limit_reached_unlocked(address)) {
         GEO_LOG_WARN("peers", "Rejecting inbound peer by diversity limit: " << address);
+        GEO_METRIC_INC("peers.connect_inbound_fail_total", 1);
+        return false;
+    }
+
+    std::shared_ptr<const crypto::falcon512::ExpandedKeyPair> local_expanded_keypair;
+    Address local_auth_address;
+    if (!resolve_local_identity_unlocked(our_private_key, local_expanded_keypair, local_auth_address)) {
+        GEO_LOG_ERROR("peers", "Rejecting inbound because local authentication key expansion failed");
         GEO_METRIC_INC("peers.connect_inbound_fail_total", 1);
         return false;
     }
@@ -453,8 +506,8 @@ bool PeerManager::add_inbound_peer(
     PeerContext ctx;
     ctx.peer = peer;
     ctx.is_inbound = true;
+    ctx.local_expanded_keypair = std::move(local_expanded_keypair);
     ctx.local_auth_address = std::move(local_auth_address);
-    ctx.pending_private_key.assign(our_private_key.begin(), our_private_key.end());
     const auto now = std::chrono::steady_clock::now();
     ctx.connected_at = now;
     ctx.handshake_started_at = now;
@@ -610,17 +663,19 @@ size_t PeerManager::broadcast(
             // Игнорируем ошибки десериализации
         }
     } else if (type == MessageType::BLOCK) {
-        // Десериализуем BLOCK чтобы получить хеш
+        // Block hash depends only on the canonical 124-byte header; avoid
+        // deserializing and re-serializing a full 4 MB block body on broadcast.
         try {
-            network::BlockMessage msg = network::BlockMessage::deserialize(payload);
-            inv_hash = msg.block.get_hash();
-            check_known = true;
-            if (SyncDebugEnabled()) {
+            if (payload.size() >= 124) {
+                bytes header_bytes(payload.begin(), payload.begin() + 124);
+                inv_hash = core::BlockHeader::deserialize(header_bytes).get_hash();
+                check_known = true;
+            }
+            if (check_known && SyncDebugEnabled()) {
                 GEO_LOG_DEBUG("peers", "[PeerManager::broadcast] BLOCK hash: " << std::hex << inv_hash[0] << "..." << std::dec);
             }
         } catch (...) {
-            GEO_LOG_WARN("peers", "[PeerManager::broadcast] Failed to deserialize BLOCK");
-            // Игнорируем ошибки десериализации
+            GEO_LOG_WARN("peers", "[PeerManager::broadcast] Failed to parse BLOCK header");
         }
     }
 
@@ -787,14 +842,15 @@ void PeerManager::update() {
                 peer_addrs.begin() + static_cast<std::ptrdiff_t>(start),
                 peer_addrs.end()
             );
-            next_peer_update_index_ = (start + 1) % peer_addrs.size();
         }
     }
 
     std::vector<std::pair<std::string, std::shared_ptr<Peer>>> to_remove;
     size_t remaining_frame_budget = detail::kMaxFramesPerManagerUpdate;
     size_t remaining_read_budget = detail::kMaxReceiveBytesPerManagerUpdate;
+    size_t peers_processed_with_budget = 0;
     for (const auto& addr : peer_addrs) {
+        const bool had_budget = (remaining_frame_budget != 0 && remaining_read_budget != 0);
         std::unique_lock<std::mutex> lock(mutex_);
         auto it = peers_.find(addr);
         if (it == peers_.end()) {
@@ -832,8 +888,18 @@ void PeerManager::update() {
             continue;
         }
 
-        // Для handshake/auth стадии используем более мягкий auth timeout.
+        // Для handshake/auth стадии ограничиваем суммарное время с момента подключения
+        // (чтобы незавершенный multi-round handshake не занимал inbound-слот минутами).
         if (!is_ready) {
+            const auto connected_for = std::chrono::duration_cast<std::chrono::seconds>(
+                now - ctx.connected_at
+            ).count();
+            if (connected_for > detail::kMaxTotalHandshakeSeconds) {
+                GEO_LOG_WARN("peers", "Peer " << addr << " exceeded total handshake deadline");
+                disconnect_peer_unlocked(ctx, "handshake-deadline");
+                to_remove.emplace_back(addr, ctx.peer);
+                continue;
+            }
             if (ctx.auth_session) {
                 if (authenticator_.is_timeout(ctx.auth_session, kAuthTimeoutSeconds)) {
                     GEO_LOG_WARN("peers", "Peer " << addr << " authentication timed out");
@@ -848,16 +914,11 @@ void PeerManager::update() {
                     to_remove.emplace_back(addr, ctx.peer);
                     continue;
                 }
-            } else {
-                const auto connected_for = std::chrono::duration_cast<std::chrono::seconds>(
-                    now - ctx.connected_at
-                ).count();
-                if (connected_for > kVersionStallSeconds) {
-                    GEO_LOG_WARN("peers", "Peer " << addr << " handshake timed out");
-                    disconnect_peer_unlocked(ctx, "version-stall");
-                    to_remove.emplace_back(addr, ctx.peer);
-                    continue;
-                }
+            } else if (connected_for > kVersionStallSeconds) {
+                GEO_LOG_WARN("peers", "Peer " << addr << " handshake timed out");
+                disconnect_peer_unlocked(ctx, "version-stall");
+                to_remove.emplace_back(addr, ctx.peer);
+                continue;
             }
         }
 
@@ -869,6 +930,9 @@ void PeerManager::update() {
             remaining_frame_budget,
             remaining_read_budget
         );
+        if (had_budget) {
+            ++peers_processed_with_budget;
+        }
 
         if (!ctx.peer || !ctx.peer->is_connected()) {
             record_disconnect_unlocked(ctx, "transport-disconnected");
@@ -908,6 +972,10 @@ void PeerManager::update() {
 
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (!peer_addrs.empty()) {
+            const size_t advance = std::max<size_t>(1, peers_processed_with_budget);
+            next_peer_update_index_ = (next_peer_update_index_ + advance) % peer_addrs.size();
+        }
         // Удаляем отключенных пиров
         for (const auto& [addr, peer] : to_remove) {
             auto it = peers_.find(addr);
@@ -1217,6 +1285,9 @@ void PeerManager::process_peer(
             ctx.receive_buffer.begin(),
             ctx.receive_buffer.begin() + consumed
         );
+        if (ctx.receive_buffer.empty() && ctx.receive_buffer.capacity() > 262144) {
+            bytes{}.swap(ctx.receive_buffer);
+        }
     }
 }
 
@@ -1287,7 +1358,14 @@ void PeerManager::handle_message(
     }
 
     const auto now = std::chrono::steady_clock::now();
-    ctx.last_useful_message_at = now;
+    // Do not let keepalive PING/PONG/VERACK traffic reset idle-eviction tracking
+    // on READY peers; keep advancing it on valid handshake progress messages.
+    if (peer_state != PeerState::READY ||
+        (header.type != MessageType::PING &&
+         header.type != MessageType::PONG &&
+         header.type != MessageType::VERACK)) {
+        ctx.last_useful_message_at = now;
+    }
     const char* rate_reject_reason = nullptr;
     if (!consume_rate_token_unlocked(ctx, header.type, now, rate_reject_reason)) {
         penalize_peer_unlocked(ctx, 20, rate_reject_reason);
@@ -1538,6 +1616,41 @@ bool PeerManager::disconnect_peer(std::shared_ptr<Peer> peer, const std::string&
     disconnect_peer_unlocked(it->second, reason.empty() ? "peer-disconnect" : reason);
     peers_.erase(it);
     GEO_METRIC_INC("peers.disconnect_total", 1);
+    refresh_peer_metrics_unlocked();
+    return true;
+}
+
+bool PeerManager::misbehaving_peer(
+    std::shared_ptr<Peer> peer,
+    uint32_t points,
+    const std::string& reason
+) {
+    if (!peer) {
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    const std::string address = peer->get_address();
+
+    auto it = peers_.find(address);
+    if (it == peers_.end()) {
+        for (auto jt = peers_.begin(); jt != peers_.end(); ++jt) {
+            if (jt->second.peer == peer) {
+                it = jt;
+                break;
+            }
+        }
+    }
+    if (it == peers_.end()) {
+        return false;
+    }
+
+    const std::string effective_reason = reason.empty() ? "misbehaving" : reason;
+    penalize_peer_unlocked(it->second, points, effective_reason.c_str());
+    if (!it->second.peer || !it->second.peer->is_connected()) {
+        peers_.erase(it);
+        GEO_METRIC_INC("peers.disconnect_total", 1);
+    }
     refresh_peer_metrics_unlocked();
     return true;
 }
@@ -1880,11 +1993,20 @@ void PeerManager::set_private_key(const bytes& private_key) {
     std::lock_guard<std::mutex> lock(mutex_);
     utils::cleanse_container(private_key_);
     private_key_ = private_key;
+    if (cached_identity_seed_.size() != private_key.size() ||
+        !std::equal(cached_identity_seed_.begin(), cached_identity_seed_.end(), private_key.begin())) {
+        utils::cleanse_container(cached_identity_seed_);
+        cached_identity_keypair_.reset();
+        cached_identity_address_ = Address{};
+    }
 }
 
 void PeerManager::clear_private_key() {
     std::lock_guard<std::mutex> lock(mutex_);
     utils::cleanse_container(private_key_);
+    utils::cleanse_container(cached_identity_seed_);
+    cached_identity_keypair_.reset();
+    cached_identity_address_ = Address{};
 }
 
 void PeerManager::set_local_port(int port) {

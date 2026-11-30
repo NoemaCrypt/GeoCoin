@@ -64,11 +64,13 @@ bool Blockchain::process_new_block(
     }
 
     std::lock_guard<std::recursive_mutex> lock(mutex_);
-    skip_expensive_block_verify_ = true;
+    const auto previous_preverified = preverified_block_hash_;
+    preverified_block_hash_ = block.get_hash();
     struct VerifyModeGuard {
-        bool& flag;
-        ~VerifyModeGuard() { flag = false; }
-    } guard{skip_expensive_block_verify_};
+        std::optional<Hash256>& slot;
+        std::optional<Hash256> previous;
+        ~VerifyModeGuard() { slot = previous; }
+    } guard{preverified_block_hash_, previous_preverified};
 
     // Этап 2: Принять блок в индекс
     chain::BlockIndex* index = nullptr;
@@ -217,8 +219,11 @@ chain::BlockIndex* Blockchain::add_to_block_index(const Block& block) {
 
 bool Blockchain::save_block_to_disk(const Block& block, chain::BlockIndex* index, Height height) {
     // Для Genesis верификация отключена.
-    // На fast-path после check_block() повторная expensive verify не нужна.
-    bool enforce_validation = (height > 0) && !skip_expensive_block_verify_;
+    // На fast-path после check_block() повторная expensive verify пропускается
+    // только для того самого блока (по точному хешу).
+    const bool already_verified =
+        preverified_block_hash_.has_value() && *preverified_block_hash_ == block.get_hash();
+    bool enforce_validation = (height > 0) && !already_verified;
 
     int32_t file;
     uint32_t pos;

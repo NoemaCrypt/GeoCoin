@@ -2,11 +2,15 @@
 #include "geocoin/utils/secure_memory.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <openssl/crypto.h>
+#include <openssl/hmac.h>
+#include <openssl/rand.h>
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -19,12 +23,46 @@
 namespace geocoin::rpc {
 
 bool secure_string_equals(const std::string& a, const std::string& b) {
+    struct PerProcessHmacKey {
+        std::array<unsigned char, 32> bytes{};
+        bool ready = false;
+        PerProcessHmacKey() {
+            ready = (RAND_bytes(bytes.data(), static_cast<int>(bytes.size())) == 1);
+        }
+        ~PerProcessHmacKey() {
+            OPENSSL_cleanse(bytes.data(), bytes.size());
+        }
+    };
+    static const PerProcessHmacKey kKey;
+
+    if (kKey.ready) {
+        unsigned char mac_a[EVP_MAX_MD_SIZE]{};
+        unsigned char mac_b[EVP_MAX_MD_SIZE]{};
+        unsigned int len_a = 0;
+        unsigned int len_b = 0;
+        static constexpr unsigned char kEmpty = 0;
+        const unsigned char* data_a = a.empty() ? &kEmpty : reinterpret_cast<const unsigned char*>(a.data());
+        const unsigned char* data_b = b.empty() ? &kEmpty : reinterpret_cast<const unsigned char*>(b.data());
+        if (HMAC(EVP_sha256(), kKey.bytes.data(), static_cast<int>(kKey.bytes.size()),
+                 data_a, a.size(), mac_a, &len_a) != nullptr &&
+            HMAC(EVP_sha256(), kKey.bytes.data(), static_cast<int>(kKey.bytes.size()),
+                 data_b, b.size(), mac_b, &len_b) != nullptr &&
+            len_a == 32 && len_b == 32) {
+            const bool equal = (CRYPTO_memcmp(mac_a, mac_b, 32) == 0);
+            OPENSSL_cleanse(mac_a, sizeof(mac_a));
+            OPENSSL_cleanse(mac_b, sizeof(mac_b));
+            return equal;
+        }
+        OPENSSL_cleanse(mac_a, sizeof(mac_a));
+        OPENSSL_cleanse(mac_b, sizeof(mac_b));
+    }
+
     const size_t max_len = std::max(a.size(), b.size());
-    size_t diff = a.size() ^ b.size();
+    volatile size_t diff = a.size() ^ b.size();
     for (size_t i = 0; i < max_len; ++i) {
         const unsigned char ac = (i < a.size()) ? static_cast<unsigned char>(a[i]) : 0;
         const unsigned char bc = (i < b.size()) ? static_cast<unsigned char>(b[i]) : 0;
-        diff |= static_cast<size_t>(ac ^ bc);
+        diff = diff | static_cast<size_t>(ac ^ bc);
     }
     return diff == 0;
 }

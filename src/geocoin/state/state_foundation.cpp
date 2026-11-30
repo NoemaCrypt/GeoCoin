@@ -118,7 +118,7 @@ bool ChainState::validate_foundation_transaction_(
     size_t ok = 0;
     for (const auto& sig : tx.foundation_signatures) {
         Address signer;
-        if (!crypto::recover_signer_address_from_signed_message(msg32, sig, signer)) {
+        if (!crypto::recover_signer_address_from_signed_message(msg32, sig, signer, strict)) {
             return false;
         }
         const std::string s = signer.str();

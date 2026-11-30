@@ -51,7 +51,8 @@ bool address_matches_multisig_config(
 
 bool MultisigVerifier::verify_multisig_spend(
     const core::Transaction& tx,
-    const MultisigConfig& multisig_config
+    const MultisigConfig& multisig_config,
+    bool require_canonical
 ) const {
     if (SyncDebugEnabled()) {
         GEO_LOG_DEBUG("multisig", "Verifying MULTISIG_SPEND transaction");
@@ -153,7 +154,7 @@ bool MultisigVerifier::verify_multisig_spend(
         }
 
         // Проверяем подпись commitment
-        if (!verify_angle_commitment(*commitment)) {
+        if (!verify_angle_commitment(*commitment, require_canonical)) {
             GEO_LOG_ERROR("multisig", "Commitment " << i << " has invalid signature");
             return false;
         }
@@ -197,7 +198,10 @@ bool MultisigVerifier::verify_multisig_spend(
     return true;
 }
 
-bool MultisigVerifier::verify_angle_commitment(const core::Transaction& tx) const {
+bool MultisigVerifier::verify_angle_commitment(
+    const core::Transaction& tx,
+    bool require_canonical
+) const {
     // 1. Проверяем тип
     if (tx.type != core::TransactionType::ANGLE_COMMITMENT) {
         return false;
@@ -229,7 +233,8 @@ bool MultisigVerifier::verify_angle_commitment(const core::Transaction& tx) cons
     if (!geocoin::crypto::recover_signer_address_from_angle_commitment(
             intent_hash,
             input.signature,
-            expected_signer)) {
+            expected_signer,
+            require_canonical)) {
         GEO_LOG_ERROR("multisig", "Failed to recover signer from ANGLE_COMMITMENT signature");
         return false;
     }
@@ -274,7 +279,10 @@ bool MultisigVerifier::is_participant(
     return false;
 }
 
-bool MultisigVerifier::verify_multisig_spend(const core::Transaction& tx) const {
+bool MultisigVerifier::verify_multisig_spend(
+    const core::Transaction& tx,
+    bool require_canonical
+) const {
     // Получаем multisig адрес из первого angle commitment
     if (tx.angle_commitment_hashes.empty()) {
         GEO_LOG_ERROR("multisig", "No angle commitments in MULTISIG_SPEND");
@@ -322,10 +330,13 @@ bool MultisigVerifier::verify_multisig_spend(const core::Transaction& tx) const 
         cfg.participants.emplace_back(a);
     }
 
-    return verify_multisig_spend(tx, cfg);
+    return verify_multisig_spend(tx, cfg, require_canonical);
 }
 
-bool MultisigVerifier::verify_delegation_proof(const core::Transaction& tx) const {
+bool MultisigVerifier::verify_delegation_proof(
+    const core::Transaction& tx,
+    bool require_canonical
+) const {
     if (SyncDebugEnabled()) {
         GEO_LOG_DEBUG("multisig", "Verifying DELEGATION_PROOF transaction");
     }
@@ -456,7 +467,7 @@ bool MultisigVerifier::verify_delegation_proof(const core::Transaction& tx) cons
         }
 
         // Проверяем подпись Falcon-512
-        if (!verify_angle_commitment(*commitment)) {
+        if (!verify_angle_commitment(*commitment, require_canonical)) {
             GEO_LOG_ERROR("multisig", "Commitment " << i << " has invalid signature");
             return false;
         }
@@ -510,7 +521,8 @@ bool MultisigVerifier::verify_delegation_proof(const core::Transaction& tx) cons
 
 bool MultisigVerifier::verify_revoke_delegation(
     const core::Transaction& tx,
-    const core::Transaction& delegation_proof_tx
+    const core::Transaction& delegation_proof_tx,
+    bool require_canonical
 ) const {
     if (SyncDebugEnabled()) {
         GEO_LOG_DEBUG("multisig", "Verifying REVOKE_DELEGATION transaction");
@@ -534,7 +546,9 @@ bool MultisigVerifier::verify_revoke_delegation(
     }
 
     // Прод: делегация, которую отзываем, должна быть валидна по бездоверенным правилам.
-    if (!verify_delegation_proof(delegation_proof_tx)) {
+    // Исторически подтверждённый delegation proof мог использовать pre-hardening кодировку,
+    // поэтому при его повторной проверке передаём require_canonical = false.
+    if (!verify_delegation_proof(delegation_proof_tx, false)) {
         GEO_LOG_ERROR("multisig", "Revoked delegation proof is invalid");
         return false;
     }
@@ -626,7 +640,7 @@ bool MultisigVerifier::verify_revoke_delegation(
         }
 
         // Проверяем подпись Falcon-512
-        if (!verify_angle_commitment(*commitment)) {
+        if (!verify_angle_commitment(*commitment, require_canonical)) {
             GEO_LOG_ERROR("multisig", "Commitment " << i << " has invalid signature");
             return false;
         }
@@ -681,7 +695,8 @@ bool MultisigVerifier::verify_revoke_delegation(
 
 bool MultisigVerifier::verify_hierarchical_spend(
     const core::Transaction& tx,
-    const core::Transaction& delegation_proof_tx
+    const core::Transaction& delegation_proof_tx,
+    bool require_canonical
 ) const {
     if (SyncDebugEnabled()) {
         GEO_LOG_DEBUG("multisig", "Verifying HIERARCHICAL_SPEND transaction");
@@ -723,8 +738,8 @@ bool MultisigVerifier::verify_hierarchical_spend(
         return false;
     }
 
-    // 3. Верифицируем delegation proof
-    if (!verify_delegation_proof(delegation_proof_tx)) {
+    // 3. Верифицируем delegation proof (исторически подтверждённый proof мог использовать pre-hardening кодировку)
+    if (!verify_delegation_proof(delegation_proof_tx, false)) {
         GEO_LOG_ERROR("multisig", "Delegation proof verification failed");
         return false;
     }
@@ -814,7 +829,7 @@ bool MultisigVerifier::verify_hierarchical_spend(
         }
 
         // Проверяем подпись Falcon-512
-        if (!verify_angle_commitment(*commitment)) {
+        if (!verify_angle_commitment(*commitment, require_canonical)) {
             GEO_LOG_ERROR("multisig", "Commitment " << i << " has invalid signature");
             return false;
         }

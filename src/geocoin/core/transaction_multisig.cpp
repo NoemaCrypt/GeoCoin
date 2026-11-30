@@ -316,14 +316,15 @@ void read_multisig_payload(Transaction& tx, const bytes& data, size_t& offset) {
 
 namespace geocoin::core {
 
-bool verify_angle_commitment_transaction(const Transaction& tx) {
+bool verify_angle_commitment_transaction(const Transaction& tx, bool require_canonical) {
     if (tx.inputs.size() < 1) {
         return false;
     }
     const auto& input = tx.inputs[0];
     return crypto::verify_angle_commitment_signature(
         tx.get_angle_commitment_message_hash(),
-        input.signature
+        input.signature,
+        require_canonical
     );
 }
 

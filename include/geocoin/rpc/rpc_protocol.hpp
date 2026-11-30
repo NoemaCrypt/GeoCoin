@@ -3,6 +3,7 @@
 #include "geocoin/rpc/rpc_types.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -62,6 +63,51 @@ void finish_http_exchange(
     HTTPRequest& request,
     HTTPResponse response);
 
+enum class HTTPReadStepResult {
+    NeedMoreData,
+    Dispatched,
+    Closed
+};
+
+/**
+ * Non-blocking per-connection HTTP/1.1 request reader driven by poll()/WSAPoll().
+ * Multiplexing all accepted sockets in one I/O loop prevents Slowloris clients
+ * from exhausting handler threads before headers or authentication complete.
+ */
+class HTTPClientReader {
+public:
+    HTTPClientReader(std::intptr_t socket_fd, std::string remote_addr);
+    ~HTTPClientReader();
+    HTTPClientReader(const HTTPClientReader&) = delete;
+    HTTPClientReader& operator=(const HTTPClientReader&) = delete;
+    HTTPClientReader(HTTPClientReader&& other) noexcept;
+    HTTPClientReader& operator=(HTTPClientReader&& other) noexcept;
+
+    std::intptr_t fd() const noexcept { return socket_fd_; }
+    std::chrono::steady_clock::time_point deadline() const noexcept { return deadline_; }
+
+    HTTPReadStepResult advance(
+        const std::shared_ptr<HTTPRequestGate>& request_gate,
+        const HTTPPreflightHandler& preflight_handler,
+        const HTTPDispatchHandler& dispatch);
+
+    void on_timeout();
+
+private:
+    void cleanse_secrets() noexcept;
+    void send_and_shutdown(const HTTPResponse& response);
+
+    std::intptr_t socket_fd_{-1};
+    std::string remote_addr_;
+    std::string raw_;
+    size_t header_scan_offset_{0};
+    bool headers_parsed_{false};
+    bool has_length_{false};
+    size_t content_length_{0};
+    HTTPRequest request_;
+    std::chrono::steady_clock::time_point deadline_{};
+};
+
 /**
  * @brief HTTP Server
  *
@@ -113,21 +159,24 @@ private:
     };
 
     void accept_loop();
-    void worker_loop(
+    void io_loop(
         std::function<HTTPResponse(const HTTPRequest&)> handler,
         HTTPPreflightHandler preflight_handler);
     void handler_loop();
     bool enqueue_handler(HandlerJob job);
     void release_connection_for_ip(const std::string& remote_ip);
+    void wake_io_loop() noexcept;
+    void close_wake_pipe() noexcept;
     void cleanup_locked();
 
     std::string host_;
     uint16_t port_;
     std::atomic<bool> running_{false};
     std::atomic<std::intptr_t> listen_fd_{-1};
+    int wake_pipe_[2]{-1, -1};
 
     std::thread accept_thread_;
-    std::vector<std::thread> worker_threads_;
+    std::thread io_thread_;
     std::vector<std::thread> handler_threads_;
     std::mutex queue_mutex_;
     std::condition_variable queue_cv_;

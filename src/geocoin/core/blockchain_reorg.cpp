@@ -183,7 +183,9 @@ bool Blockchain::connect_block(
     if (!chain_state_) {
         return state.error("chainstate is null");
     }
-    return chain_state_->apply_block(block, state, skip_expensive_block_verify_);
+    const bool already_verified =
+        preverified_block_hash_.has_value() && *preverified_block_hash_ == block.get_hash();
+    return chain_state_->apply_block(block, state, already_verified);
 }
 
 bool Blockchain::disconnect_block(
@@ -354,107 +356,134 @@ bool Blockchain::activate_best_chain(consensus::ValidationState& state, const Bl
 }
 
 bool Blockchain::transition_to_tip(chain::BlockIndex* best_tip, consensus::ValidationState& state) {
+    if (!best_tip) {
+        return state.error("target tip is null");
+    }
     const auto reorg_start = std::chrono::steady_clock::now();
     chain::BlockIndex* old_tip = chain_active_.tip();
     // best_tip уже прошел check_chain_transition() при policy-aware выборе.
     const chain::BlockIndex* fork = chain_active_.find_fork(best_tip);
     const Height fork_height = fork ? fork->height : 0;
-    const Height old_height = chain_active_.height();
+    const Height old_height = old_tip ? old_tip->height : 0;
     const Height new_height = best_tip->height;
-    const Height reorg_depth = old_height - fork_height;
+    const Height reorg_depth = (old_tip && fork) ? (old_height - fork->height) : 0;
+
+    // Откладываем удаление устаревших undo-записей на время всего перехода ветки,
+    // чтобы при сбое в середине глубокой ветки откат назад к old_tip всегда был возможен.
+    struct DeferUndoPruningGuard {
+        std::shared_ptr<state::ChainState> cs;
+        explicit DeferUndoPruningGuard(std::shared_ptr<state::ChainState> s) : cs(std::move(s)) {
+            if (cs) cs->set_defer_undo_pruning(true);
+        }
+        ~DeferUndoPruningGuard() {
+            if (cs) cs->set_defer_undo_pruning(false);
+        }
+    };
 
     // Запоминаем старую ветку от tip до форка (исключая форк), чтобы уметь восстановиться.
     std::vector<chain::BlockIndex*> old_branch;
-    for (chain::BlockIndex* p = old_tip; p && p->height > fork_height; p = p->prev) {
+    for (chain::BlockIndex* p = old_tip; p && p != fork; p = p->prev) {
         old_branch.push_back(p);
     }
 
     const auto restore_old_branch = [&]() {
         consensus::ValidationState rollback_state;
         for (auto it = old_branch.rbegin(); it != old_branch.rend(); ++it) {
-            if ((*it)->height <= chain_active_.height()) continue;
+            const chain::BlockIndex* cur = chain_active_.tip();
+            if (cur && (*it)->height <= cur->height) continue;
             if (!connect_tip(rollback_state, *it)) return false;
         }
         return chain_active_.tip() == old_tip;
     };
 
-    while (chain_active_.height() > fork_height) {
-        if (!disconnect_tip(state)) {
-            if (!restore_old_branch()) {
-                return state.error("reorg disconnect failed and old chain recovery failed");
+    {
+        DeferUndoPruningGuard undo_guard(chain_state_);
+
+        while (chain_active_.tip() && chain_active_.tip() != fork) {
+            if (!disconnect_tip(state)) {
+                if (!restore_old_branch()) {
+                    return state.error("reorg disconnect failed and old chain recovery failed");
+                }
+                return false;
             }
-            return false;
         }
-    }
 
-    // Строим список блоков для подключения в правильном порядке.
-    std::vector<chain::BlockIndex*> to_connect;
-    for (chain::BlockIndex* p = best_tip; p && p->height > fork_height; p = p->prev) {
-        to_connect.push_back(p);
-    }
-    std::reverse(to_connect.begin(), to_connect.end());
+        // Строим список блоков для подключения в правильном порядке.
+        std::vector<chain::BlockIndex*> to_connect;
+        for (chain::BlockIndex* p = best_tip; p && p != fork; p = p->prev) {
+            to_connect.push_back(p);
+        }
+        std::reverse(to_connect.begin(), to_connect.end());
 
-    // Подключаем новую ветку; при ошибке восстанавливаем старую.
-    for (chain::BlockIndex* idx : to_connect) {
-        if (!connect_tip(state, idx)) {
+        // Подключаем новую ветку; при ошибке восстанавливаем старую.
+        for (chain::BlockIndex* idx : to_connect) {
+            if (!connect_tip(state, idx)) {
+                const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - reorg_start
+                ).count();
+                const Height connected_before_fail =
+                    (idx && idx->height > fork_height) ? (idx->height - fork_height - 1) : 0;
+                GEO_LOG_WARN(
+                    "blockchain",
+                    "Reorg failed: old_height=" << old_height
+                    << ", candidate_height=" << new_height
+                    << ", fork_height=" << fork_height
+                    << ", disconnected=" << old_branch.size()
+                    << ", connected_before_fail=" << connected_before_fail
+                    << ", elapsed_ms=" << elapsed_ms
+                    << ", reason=" << state.get_reject_reason()
+                );
+                // A disk/read/commit failure says nothing about consensus validity.
+                // Keep the candidate retryable after the local failure is repaired.
+                if (state.is_invalid()) {
+                    record_permanent_failure(idx);
+                }
+
+                // Откатываем всё, что успели подключить по новой ветке.
+                consensus::ValidationState rollback_state;
+                while (chain_active_.tip() && chain_active_.tip() != fork) {
+                    if (!disconnect_tip(rollback_state)) {
+                        return state.error("reorg failed and rollback to fork failed");
+                    }
+                }
+
+                if (!restore_old_branch()) {
+                    return state.error("reorg failed and rollback to old chain failed");
+                }
+
+                return false;
+            }
+        }
+
+        // connect_tip/disconnect_tip durably update only the changed heights.
+        // Startup checks repair an inconsistent index; rewriting it here makes
+        // ordinary synchronization quadratic in chain height.
+
+        if (old_height != new_height || old_tip != best_tip) {
             const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - reorg_start
             ).count();
-            GEO_LOG_WARN(
+            if (reorg_depth > 0) {
+                GEO_METRIC_INC("blockchain.reorg_applied_total", 1);
+                GEO_METRIC_SET("blockchain.reorg_depth", static_cast<int64_t>(reorg_depth));
+            }
+            GEO_LOG_INFO(
                 "blockchain",
-                "Reorg failed: old_height=" << old_height
-                << ", candidate_height=" << new_height
+                "Reorg applied: old_height=" << old_height
+                << ", new_height=" << new_height
                 << ", fork_height=" << fork_height
                 << ", disconnected=" << old_branch.size()
-                << ", connected_before_fail=" << (idx ? (idx->height - fork_height - 1) : 0)
+                << ", connected=" << to_connect.size()
+                << ", old_chainwork=" << (old_tip ? Uint256ToHex(old_tip->chain_work) : std::string("0"))
+                << ", new_chainwork=" << Uint256ToHex(best_tip->chain_work)
                 << ", elapsed_ms=" << elapsed_ms
-                << ", reason=" << state.get_reject_reason()
             );
-            // A disk/read/commit failure says nothing about consensus validity.
-            // Keep the candidate retryable after the local failure is repaired.
-            if (state.is_invalid()) {
-                record_permanent_failure(idx);
-            }
-
-            // Откатываем всё, что успели подключить по новой ветке.
-            consensus::ValidationState rollback_state;
-            while (chain_active_.height() > fork_height) {
-                if (!disconnect_tip(rollback_state)) {
-                    return state.error("reorg failed and rollback to fork failed");
-                }
-            }
-
-            if (!restore_old_branch()) {
-                return state.error("reorg failed and rollback to old chain failed");
-            }
-
-            return false;
         }
     }
 
-    // connect_tip/disconnect_tip durably update only the changed heights.
-    // Startup checks repair an inconsistent index; rewriting it here makes
-    // ordinary synchronization quadratic in chain height.
-
-    if (old_height != new_height || old_tip != best_tip) {
-        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - reorg_start
-        ).count();
-        if (reorg_depth > 0) {
-            GEO_METRIC_INC("blockchain.reorg_applied_total", 1);
-            GEO_METRIC_SET("blockchain.reorg_depth", static_cast<int64_t>(reorg_depth));
-        }
-        GEO_LOG_INFO(
-            "blockchain",
-            "Reorg applied: old_height=" << old_height
-            << ", new_height=" << new_height
-            << ", fork_height=" << fork_height
-            << ", disconnected=" << old_branch.size()
-            << ", connected=" << to_connect.size()
-            << ", old_chainwork=" << (old_tip ? Uint256ToHex(old_tip->chain_work) : std::string("0"))
-            << ", new_chainwork=" << Uint256ToHex(best_tip->chain_work)
-            << ", elapsed_ms=" << elapsed_ms
-        );
+    // Удаляем устаревшие undo-записи только после полного и успешного перехода на best_tip.
+    if (chain_state_) {
+        (void)chain_state_->prune_expired_undo_history();
     }
 
     maybe_update_policy_checkpoint();

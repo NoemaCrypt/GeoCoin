@@ -409,8 +409,11 @@ bool ChainState::apply_standard_utxo_effects_(
 
 bool ChainState::verify_owned_utxo_inputs_(
     const core::Transaction& tx,
-    Amount* actual_fee
+    Amount* actual_fee,
+    std::optional<Height> evaluation_height,
+    bool require_canonical
 ) const {
+    (void)evaluation_height;
     if (tx.inputs.empty() || tx.witnesses.size() != tx.inputs.size()) {
         return false;
     }
@@ -448,15 +451,17 @@ bool ChainState::verify_owned_utxo_inputs_(
         }
     }
 
-    if (!tx_for_verify.verify()) {
+    Amount total_output = 0;
+    if (!checked_sum_outputs(tx.outputs, total_output) || total_input < total_output) {
+        return false;
+    }
+
+    if (!tx_for_verify.verify(require_canonical)) {
         return false;
     }
 
     if (actual_fee != nullptr) {
-        Amount total_output = 0;
-        if (!checked_sum_outputs(tx.outputs, total_output) ||
-            total_input < total_output ||
-            !checked_sub_amount(total_input, total_output, *actual_fee)) {
+        if (!checked_sub_amount(total_input, total_output, *actual_fee)) {
             return false;
         }
     }

@@ -159,7 +159,8 @@ bool NFTValidator::validate_burn_state(const NFTBurnTransaction& tx, const NFTRe
 
 bool NFTValidator::validate_nft_creation(
     const NFTCreationTransaction& nft_tx,
-    const NFTRegistryView& registry
+    const NFTRegistryView& registry,
+    bool require_canonical
 ) {
     if (!crypto::verify_address(nft_tx.creator_address)) {
         GEO_LOG_ERROR("nft", "NFT creator address is invalid");
@@ -223,7 +224,8 @@ bool NFTValidator::validate_nft_creation(
     const bytes payload = nft_tx.serialize_for_signing();
     const Hash256 msg32 = crypto::sha256(payload);
     Address signer;
-    if (!crypto::recover_signer_address_from_signed_message(msg32, nft_tx.signature, signer)) {
+    if (!crypto::recover_signer_address_from_signed_message(
+            msg32, nft_tx.signature, signer, require_canonical)) {
         GEO_LOG_ERROR("nft", "Invalid NFT creation signature");
         return false;
     }
@@ -238,7 +240,8 @@ bool NFTValidator::validate_nft_creation(
 
 bool NFTValidator::validate_nft_transfer(
     const NFTTransferTransaction& tx,
-    const NFTRegistryView& registry
+    const NFTRegistryView& registry,
+    bool require_canonical
 ) {
     if (tx.fee < 0 || !crypto::verify_address(tx.from) ||
         !crypto::verify_address(tx.to)) {
@@ -253,7 +256,8 @@ bool NFTValidator::validate_nft_transfer(
 
     const Hash256 msg32 = crypto::sha256(tx.serialize_for_signing());
     Address signer;
-    if (!crypto::recover_signer_address_from_signed_message(msg32, tx.signature, signer) ||
+    if (!crypto::recover_signer_address_from_signed_message(
+            msg32, tx.signature, signer, require_canonical) ||
         signer != tx.from) {
         GEO_LOG_ERROR("nft", "Invalid NFT transfer signature");
         return false;
@@ -265,7 +269,8 @@ bool NFTValidator::validate_nft_transfer(
 
 bool NFTValidator::validate_nft_burn(
     const NFTBurnTransaction& tx,
-    const NFTRegistryView& registry
+    const NFTRegistryView& registry,
+    bool require_canonical
 ) {
     if (tx.fee < 0 || !crypto::verify_address(tx.owner)) {
         GEO_LOG_ERROR("nft", "NFT burn contains an invalid fee or owner address");
@@ -279,7 +284,8 @@ bool NFTValidator::validate_nft_burn(
 
     const Hash256 msg32 = crypto::sha256(tx.serialize_for_signing());
     Address signer;
-    if (!crypto::recover_signer_address_from_signed_message(msg32, tx.signature, signer) ||
+    if (!crypto::recover_signer_address_from_signed_message(
+            msg32, tx.signature, signer, require_canonical) ||
         signer != tx.owner) {
         GEO_LOG_ERROR("nft", "Invalid NFT burn signature");
         return false;

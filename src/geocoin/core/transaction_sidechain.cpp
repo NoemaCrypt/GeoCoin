@@ -540,12 +540,14 @@ namespace {
 bool verify_sidechain_signature(
     const bytes& unsigned_payload,
     const Signature& signature,
-    const Address& expected_signer
+    const Address& expected_signer,
+    bool require_canonical
 ) {
     Hash256 msg32 = crypto::sha256(unsigned_payload);
 
     Address recovered;
-    if (!crypto::recover_signer_address_from_signed_message(msg32, signature, recovered)) {
+    if (!crypto::recover_signer_address_from_signed_message(
+            msg32, signature, recovered, require_canonical)) {
         return false;
     }
 
@@ -557,14 +559,15 @@ bool verify_sidechain_signature(
 
 } // namespace
 
-bool verify_sidechain_owner_transaction(const Transaction& tx) {
+bool verify_sidechain_owner_transaction(const Transaction& tx, bool require_canonical) {
     const bytes unsigned_payload = build_sidechain_payload_for_signing(tx);
-    if (!verify_sidechain_signature(unsigned_payload, tx.sidechain_signature, tx.sidechain_owner)) {
+    if (!verify_sidechain_signature(
+            unsigned_payload, tx.sidechain_signature, tx.sidechain_owner, require_canonical)) {
         return false;
     }
     if (tx.type == TransactionType::LOCK_DEPOSIT ||
         tx.type == TransactionType::TOP_UP_SIDECHAIN_DEPOSIT) {
-        return verify_all_inputs(tx);
+        return verify_all_inputs(tx, require_canonical);
     }
     return true;
 }

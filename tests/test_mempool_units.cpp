@@ -1449,7 +1449,9 @@ void test_mempool_policy_reasons()
                "payment carries a compressed witness signature");
         padded.witnesses[0].signature.resize(666, 0);
         padded.inputs[0].signature_hash = geocoin::crypto::sha256(padded.witnesses[0].signature);
-        expect(padded.verify(), "zero-padded signature still verifies cryptographically");
+        expect(!padded.verify(), "default verify rejects a zero-padded signature");
+        expect(padded.verify(/*require_canonical=*/false),
+               "pre-activation legacy verification still accepts a zero-padded signature");
         expect(padded.get_hash() != valid_tx.get_hash(), "padding changes the txid");
         reason.clear();
         expect(!geocoin::network::MempoolPolicy::check(

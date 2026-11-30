@@ -102,6 +102,14 @@ bool MempoolPolicy::check(const core::Transaction& tx,
         if (reason) *reason = "revoke-delegation-dust-change";
         return false;
     }
+    if (core::is_multisig_family_type(tx.type)) {
+        for (const auto& w : tx.witnesses) {
+            if (!w.public_key.empty() || !w.signature.empty() || w.public_key_hash != Hash256{}) {
+                if (reason) *reason = "unexpected-witness";
+                return false;
+            }
+        }
+    }
 
     if (is_policy_exempt(tx)) {
         return true;

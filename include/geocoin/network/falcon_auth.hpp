@@ -48,6 +48,7 @@ struct AuthSession {
 
     // Для Prover
     bytes private_key;                          // Приватный ключ (32 байта)
+    std::shared_ptr<const crypto::falcon512::ExpandedKeyPair> expanded_keypair;
 };
 
 /**
@@ -85,6 +86,12 @@ public:
      */
     bool start_as_prover(
         const bytes& private_key,
+        const Hash256& channel_binding,
+        std::shared_ptr<AuthSession>& session
+    );
+
+    bool start_as_prover(
+        std::shared_ptr<const crypto::falcon512::ExpandedKeyPair> expanded_keypair,
         const Hash256& channel_binding,
         std::shared_ptr<AuthSession>& session
     );

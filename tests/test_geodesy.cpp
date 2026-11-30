@@ -359,12 +359,89 @@ Json fingerprint(const std::string& platform) {
     return {{"platform",platform},{"rules_version",1},{"library_version",g::kGeodesyVersion},{"cases",cases},
         {"sha256",geocoin::utils::hash256_to_hex(geocoin::crypto::sha256(bytes))}};
 }
+void security_audit_geodesy_regressions() {
+    // CRIT-4: Asymmetric edge-cut midpoint check — an 8-gon wrapping a 4-gon
+    // sharing all 4 corners must report overlap symmetrically in both orders
+    // and fail MultiPolygon validation with parts_overlap.
+    const Geometry inner_sq = shape({p(0, 0), p(0, 1), p(1, 1), p(1, 0)});
+    const Geometry outer_oct = shape({
+        p(0, 0), p(-0.5, 0.5), p(0, 1), p(0.5, 1.5),
+        p(1, 1), p(1.5, 0.5), p(1, 0), p(0.5, -0.5)
+    });
+    check(bool(g::validate_geometry(inner_sq)) && bool(g::validate_geometry(outer_oct)),
+          "CRIT-4 fixture polygons are individually valid");
+    check(g::geometry_interiors_overlap(inner_sq, outer_oct),
+          "CRIT-4 overlap(inner, outer) is true");
+    check(g::geometry_interiors_overlap(outer_oct, inner_sq),
+          "CRIT-4 overlap(outer, inner) is symmetrically true");
+    check(g::PreparedGeometry(inner_sq).overlaps(g::PreparedGeometry(outer_oct)),
+          "CRIT-4 PreparedGeometry(inner).overlaps(outer) is true");
+    check(g::PreparedGeometry(outer_oct).overlaps(g::PreparedGeometry(inner_sq)),
+          "CRIT-4 PreparedGeometry(outer).overlaps(inner) is true");
+
+    Geometry multi_ba;
+    multi_ba.polygons = {outer_oct.polygons[0], inner_sq.polygons[0]};
+    const auto multi_diag = g::validate_geometry(multi_ba);
+    check(!multi_diag && multi_diag.issue && multi_diag.issue->code == "parts_overlap",
+          "CRIT-4 MultiPolygon {outer, inner} rejected with parts_overlap");
+
+    // CRIT-5: Antipodal winding cancellation — a 190-degree equatorial strip
+    // contains antipodal pairs (0, -92) and (0, 88) whose windings would cancel
+    // under pure winding-number integration.
+    const Geometry strip = shape({
+        p(-0.5, -95.0), p(-0.5, 0.0), p(-0.5, 95.0),
+        p(0.5, 95.0), p(0.5, 0.0), p(0.5, -95.0)
+    });
+    check(bool(g::validate_geometry(strip)), "CRIT-5 190-degree strip is valid");
+    const g::PreparedGeometry prepared_strip(strip);
+    check(prepared_strip.locate(p(0.0, -92.0)) == g::PointLocation::inside,
+          "CRIT-5 antipodal interior point (0, -92) is inside strip");
+    check(prepared_strip.locate(p(0.0, 88.0)) == g::PointLocation::inside,
+          "CRIT-5 antipodal interior point (0, 88) is inside strip");
+    check(prepared_strip.locate(p(0.0, 0.0)) == g::PointLocation::inside,
+          "CRIT-5 center point (0, 0) is inside strip");
+    check(prepared_strip.locate(p(45.0, 0.0)) == g::PointLocation::outside,
+          "CRIT-5 far northern point (45, 0) is outside strip");
+    check(prepared_strip.locate(p(-45.0, 0.0)) == g::PointLocation::outside,
+          "CRIT-5 far southern point (-45, 0) is outside strip");
+    check(prepared_strip.locate(p(0.0, 179.0)) == g::PointLocation::outside,
+          "CRIT-5 exterior equatorial point (0, 179) is outside strip");
+
+    const Geometry enclosed_q = square(-0.2, -92.5, 0.4);
+    check(g::geometry_interiors_overlap(strip, enclosed_q),
+          "CRIT-5 strip overlaps enclosed parcel at antipodal longitude");
+    check(g::geometry_interiors_overlap(enclosed_q, strip),
+          "CRIT-5 enclosed parcel overlaps strip symmetrically");
+    check(prepared_strip.overlaps(g::PreparedGeometry(enclosed_q)),
+          "CRIT-5 PreparedGeometry(strip).overlaps(enclosed_q) is true");
+
+    // HIGH-I: Distant high-vertex rings (256 vertices across 2 parts) must
+    // validate and reject overlap cleanly via 3D bounding-sphere pruning.
+    auto make_ngon = [](double center_lat, double center_lon, double radius_deg, size_t n) {
+        Ring ring;
+        ring.reserve(n);
+        const double pi = std::acos(-1.0);
+        for (size_t i = 0; i < n; ++i) {
+            const double angle = 2.0 * pi * static_cast<double>(i) / static_cast<double>(n);
+            ring.push_back(p(center_lat + radius_deg * std::sin(angle),
+                             center_lon + radius_deg * std::cos(angle)));
+        }
+        return shape(std::move(ring));
+    };
+    const Geometry distant_a = make_ngon(20.0, 20.0, 0.25, 128);
+    const Geometry distant_b = make_ngon(-30.0, -60.0, 0.25, 128);
+    check(bool(g::validate_geometry(distant_a)) && bool(g::validate_geometry(distant_b)),
+          "HIGH-I 128-vertex polygons validate cleanly");
+    check(!g::geometry_interiors_overlap(distant_a, distant_b),
+          "HIGH-I distant 128-vertex polygons do not overlap");
+}
 }
 int main(int argc,char** argv) {
     try {
         if(argc>=2 && std::string(argv[1])=="--fingerprint") {std::cout<<fingerprint(argc>=3?argv[2]:"local").dump()<<'\n';return 0;}
         distances();metrics_and_canonicalization();topology_and_complex_parts();geojson();geometry_limits_and_metrics();
         codec_diagnostics_and_rounding();global_and_rounding();grid();registry_and_pol();
+        security_audit_geodesy_regressions();
         std::cout<<checks<<" geodesy v1 checks passed\n";return 0;
     } catch(const std::exception& error){std::fesetround(FE_TONEAREST);std::cerr<<"Geodesy test failed: "<<error.what()<<'\n';return 1;}
 }

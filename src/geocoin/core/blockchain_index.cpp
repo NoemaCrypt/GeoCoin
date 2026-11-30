@@ -110,6 +110,7 @@ bool Blockchain::prune_history(Height retention, bool prune_indexes, uint64_t* b
     if (bodies) *bodies = 0;
     if (indexes) *indexes = 0;
     if (!chain_state_ || !block_storage_ || retention == 0) return false;
+    if (!chain_active_.tip()) return true;
     const auto height = chain_active_.height();
     if (height < retention) return true;
     const auto keep_from = height - retention + 1;

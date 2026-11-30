@@ -6,6 +6,10 @@
 #include <vector>
 #include <optional>
 
+namespace geocoin::crypto::falcon512 {
+struct ExpandedKeyPair;
+}
+
 namespace geocoin::core {
 
 class Transaction;
@@ -405,21 +409,27 @@ public:
      * @brief Подписание всех входов одним ключом
      */
     void sign(const bytes& private_key);
+    void sign(const crypto::falcon512::ExpandedKeyPair& keypair);
 
     /**
      * @brief Подписание конкретного входа
      */
     void sign_input(size_t input_index, const bytes& private_key);
+    void sign_input(size_t input_index, const crypto::falcon512::ExpandedKeyPair& keypair);
 
     /**
      * @brief Верификация всех входов транзакции
+     *
+     * По умолчанию требует каноническое кодирование подписей Falcon-512.
+     * require_canonical = false предназначен только для проверки исторических блоков
+     * ниже transaction_hardening_activation_height().
      */
-    bool verify() const;
+    bool verify(bool require_canonical = true) const;
 
     /**
      * @brief Верификация конкретного входа
      */
-    bool verify_input(size_t input_index) const;
+    bool verify_input(size_t input_index, bool require_canonical = true) const;
 
     /**
      * @brief Вычисление размера транзакции в байтах

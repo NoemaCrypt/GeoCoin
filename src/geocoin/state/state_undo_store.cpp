@@ -63,6 +63,19 @@ bool ChainState::load_block_undo(const Hash256& block_hash, BlockUndo& undo) con
     return false;
 }
 
+void ChainState::set_defer_undo_pruning(bool defer) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    defer_undo_pruning_ = defer;
+}
+
+bool ChainState::prune_expired_undo_history() {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (defer_undo_pruning_) {
+        return true;
+    }
+    return prune_expired_undo_history_();
+}
+
 bool ChainState::prune_expired_undo_(Height applying_height) {
     if (undo_retention_depth_ == 0 || applying_height <= undo_retention_depth_ ||
         !block_storage_) {

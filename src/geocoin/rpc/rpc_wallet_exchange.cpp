@@ -20,6 +20,60 @@ Hash256 required_hash(const json& params, size_t index) {
     return hash;
 }
 
+bool is_safe_wallet_backup_path(const wallet::Wallet& wallet, const std::string& raw_path) {
+    if (raw_path.empty() || raw_path.find('\0') != std::string::npos) {
+        return false;
+    }
+    std::error_code ec;
+    const std::filesystem::path target(raw_path);
+    for (const auto& part : target) {
+        if (part == "..") {
+            return false;
+        }
+    }
+    const auto target_status = std::filesystem::symlink_status(target, ec);
+    if (!ec && target_status.type() == std::filesystem::file_type::symlink) {
+        return false;
+    }
+    const std::string wallet_file = wallet.get_file_path().empty()
+        ? wallet::Wallet::get_default_wallet_path()
+        : wallet.get_file_path();
+    std::filesystem::path base_dir = std::filesystem::path(wallet_file).parent_path();
+    if (base_dir.empty()) {
+        base_dir = std::filesystem::current_path(ec);
+        if (ec) {
+            return false;
+        }
+    }
+    const std::filesystem::path canonical_base = std::filesystem::weakly_canonical(base_dir, ec);
+    if (ec) {
+        return false;
+    }
+    std::filesystem::path target_parent = target.parent_path();
+    if (target_parent.empty()) {
+        target_parent = std::filesystem::current_path(ec);
+        if (ec) {
+            return false;
+        }
+    }
+    const std::filesystem::path canonical_parent = std::filesystem::weakly_canonical(target_parent, ec);
+    if (ec) {
+        return false;
+    }
+    const auto rel = canonical_parent.lexically_relative(canonical_base);
+    if (rel.empty()) {
+        return false;
+    }
+    if (rel != ".") {
+        for (const auto& part : rel) {
+            if (part == "..") {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 struct HistoryView {
     state::ChainState& state;
     core::Blockchain& chain;
@@ -28,6 +82,8 @@ struct HistoryView {
     std::map<Hash256, size_t> index;
     std::set<Address> owned;
     std::set<Address> spendable;
+    // O(T) pre-indexed confirmed spends by outpoint to avoid O(T^2) scans for unconfirmed txs.
+    std::map<std::pair<Hash256, uint32_t>, std::vector<std::pair<Hash256, int64_t>>> confirmed_spends;
 
     HistoryView(wallet::Wallet& w, state::ChainState& s, core::Blockchain& b)
         : state(s), chain(b), tip(b.get_active_tip_snapshot()) {
@@ -38,6 +94,13 @@ struct HistoryView {
         spendable.insert(snapshot.spendable_addresses.begin(), snapshot.spendable_addresses.end());
         if (!owned.empty() && (snapshot.scanned_height != tip.height || snapshot.scanned_hash != tip.hash))
             throw RPCException(RPC_IN_WARMUP, "Wallet has not processed the current chain tip; retry the request");
+        for (const auto& tx : transactions) {
+            const auto conf = confirmations(tx);
+            if (conf <= 0) continue;
+            for (const auto& input : tx.tx.inputs) {
+                confirmed_spends[{input.prev_tx_hash, input.vout}].emplace_back(tx.tx_hash, conf);
+            }
+        }
     }
 
     void validate() const {
@@ -105,17 +168,15 @@ struct HistoryView {
                         ancestry.push_back(&transactions[parent->second]);
                 }
             }
-            std::set<std::pair<Hash256, uint32_t>> inputs;
-            for (const auto& input : tx.tx.inputs) inputs.emplace(input.prev_tx_hash, input.vout);
-            for (const auto& other : transactions) {
-                if (other.tx_hash == tx.tx_hash) continue;
-                const auto other_conf = confirmations(other);
-                if (other_conf <= 0) continue;
-                if (std::any_of(other.tx.inputs.begin(), other.tx.inputs.end(), [&](const auto& input) {
-                    return inputs.contains({input.prev_tx_hash, input.vout});
-                })) {
-                    const auto id = hash256_to_hex_string(other.tx_hash);
-                    if (std::find(conflicts.begin(), conflicts.end(), json(id)) == conflicts.end()) conflicts.push_back(id);
+            for (const auto& input : tx.tx.inputs) {
+                const auto spent_it = confirmed_spends.find({input.prev_tx_hash, input.vout});
+                if (spent_it == confirmed_spends.end()) continue;
+                for (const auto& [other_hash, other_conf] : spent_it->second) {
+                    if (other_hash == tx.tx_hash) continue;
+                    const auto id = hash256_to_hex_string(other_hash);
+                    if (std::find(conflicts.begin(), conflicts.end(), json(id)) == conflicts.end()) {
+                        conflicts.push_back(id);
+                    }
                     conf = std::min(conf, -other_conf);
                 }
             }
@@ -210,14 +271,29 @@ void RPCServer::register_wallet_exchange_methods() {
         if (count == 0) return json::array();
         synchronize_wallet();
         HistoryView view(require_wallet(), require_chain_state(), require_blockchain());
-        json entries = json::array();
-        for (const auto& tx : view.transactions) for (auto& entry : view.entries(tx, watchonly)) {
-            if (account == "*" || entry["address"] == account) entries.push_back(std::move(entry));
+        // Walk newest-to-oldest and stop once skip + count matching entries are seen.
+        std::vector<json> page_reversed;
+        page_reversed.reserve(count);
+        size_t matched = 0;
+        const size_t target_matched = skip + count;
+        for (auto tx_it = view.transactions.rbegin();
+             tx_it != view.transactions.rend() && matched < target_matched;
+             ++tx_it) {
+            auto tx_entries = view.entries(*tx_it, watchonly);
+            for (auto entry_it = tx_entries.rbegin();
+                 entry_it != tx_entries.rend() && matched < target_matched;
+                 ++entry_it) {
+                if (account != "*" && (*entry_it)["address"] != account) continue;
+                if (matched >= skip) {
+                    page_reversed.push_back(std::move(*entry_it));
+                }
+                ++matched;
+            }
         }
         json result = json::array();
-        const auto end = skip >= entries.size() ? 0 : entries.size() - skip;
-        const auto begin = count >= end ? 0 : end - count;
-        for (auto i = begin; i < end; ++i) result.push_back(std::move(entries[i]));
+        for (auto it = page_reversed.rbegin(); it != page_reversed.rend(); ++it) {
+            result.push_back(std::move(*it));
+        }
         view.validate(); return result;
     }, .category = "wallet", .help = "listtransactions ( account count skip include_watchonly )\nRecent wallet output entries, signed send amounts, fees and block metadata. count max 1000; skip max 100000. account accepts * or a wallet address.",
         .requires_wallet = true, .param_names = {"account", "count", "skip", "include_watchonly"}});
@@ -352,9 +428,10 @@ void RPCServer::register_wallet_exchange_methods() {
 
     register_method({.name = "backupwallet", .method = [this](const json& params) -> json {
         synchronize_wallet();
+        auto& wallet = require_wallet();
         const auto path = required_param(params, 0, "Backup destination is required").get<std::string>();
-        if (path.empty() || !require_wallet().backup(path))
-            throw RPCException(RPC_WALLET_ERROR, "Backup failed; destination must be a new file and wallet must use the encrypted key vault");
+        if (!is_safe_wallet_backup_path(wallet, path) || !wallet.backup(path))
+            throw RPCException(RPC_WALLET_ERROR, "Backup failed; destination must be a new file inside the wallet directory and wallet must use the encrypted key vault");
         return nullptr;
     }, .category = "wallet", .help = "backupwallet destination\nWrite a consistent encrypted wallet backup to a new file, including while locked.",
         .requires_wallet = true, .param_names = {"destination"}, .mutates = true, .side_effects = "updates local wallet state"});
@@ -364,10 +441,14 @@ void RPCServer::register_wallet_exchange_methods() {
         if (wallet.get_key_count() != 0 || std::filesystem::exists(wallet.get_file_path()))
             throw RPCException(RPC_WALLET_ERROR, "Restore requires an empty wallet and an unused wallet path");
         const auto source = required_param(params, 0, "Backup file is required").get<std::string>();
+        if (!is_safe_wallet_backup_path(wallet, source))
+            throw RPCException(RPC_WALLET_ERROR, "Backup file path must reside inside the wallet directory without symlinks or traversal");
         wallet::Wallet candidate;
-        if (!candidate.load_from_file(source, "") || !candidate.is_vault() || !candidate.backup(wallet.get_file_path()))
+        const auto loaded = candidate.load_from_file_result(source, "", /*allow_backup=*/false);
+        if (!loaded.ok() || !candidate.is_vault() || !candidate.backup(wallet.get_file_path()))
             throw RPCException(RPC_WALLET_ERROR, "Could not restore encrypted wallet backup");
-        if (!wallet.load_from_file(wallet.get_file_path(), ""))
+        const auto reopened = wallet.load_from_file_result(wallet.get_file_path(), "", /*allow_backup=*/false);
+        if (!reopened.ok())
             throw RPCException(RPC_WALLET_ERROR, "Restored wallet could not be opened");
         synchronize_wallet();
         return json{{"name", "default"}, {"locked", true}};

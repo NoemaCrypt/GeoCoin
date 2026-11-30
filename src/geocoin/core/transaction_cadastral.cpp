@@ -61,8 +61,8 @@ void read_cadastral_payload(Transaction& tx, const bytes& data, size_t& offset) 
 
 namespace geocoin::core {
 
-bool verify_cadastral_transaction(const Transaction& tx) {
-    if (!verify_all_inputs(tx)) {
+bool verify_cadastral_transaction(const Transaction& tx, bool require_canonical) {
+    if (!verify_all_inputs(tx, require_canonical)) {
         return false;
     }
     return true;

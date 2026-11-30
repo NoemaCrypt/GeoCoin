@@ -104,8 +104,15 @@ void RPCServer::register_wallet_basic_transaction_methods() {
             const auto pending = pending_mempool_transactions(mempool_.get());
 
             Amount fee = consensus::params::MIN_TX_FEE;
+            constexpr Amount kMaxSafeRpcFee = 10 * COIN;
             if (has_param(params, 2)) {
                 const Amount requested_fee = rpc_coins_to_positive_amount(params[2], "Неверная комиссия");
+                if (requested_fee > kMaxSafeRpcFee) {
+                    throw RPCException(
+                        RPC_INVALID_PARAMETER,
+                        "Комиссия превышает безопасный лимит (10 GC); проверьте единицы измерения (GC, не angles)"
+                    );
+                }
                 // Estimate with the requested fee as the floor: it may need more
                 // inputs than the minimum fee would, and so a larger size fee.
                 const Amount required_fee =

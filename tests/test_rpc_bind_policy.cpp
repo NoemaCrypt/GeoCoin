@@ -41,10 +41,27 @@ int main() {
         expect(geocoin::utils::is_loopback_rpc_bind_host("127.0.0.1"), "127.0.0.1 must be loopback");
         expect(geocoin::utils::is_loopback_rpc_bind_host("localhost"), "localhost must be loopback");
         expect(geocoin::utils::is_loopback_rpc_bind_host("::1"), "::1 must be loopback");
+        expect(geocoin::utils::is_loopback_rpc_bind_host("[0:0:0:0:0:0:0:1]"), "expanded IPv6 loopback must be loopback");
 
         expect(!geocoin::utils::is_loopback_rpc_bind_host("0.0.0.0"), "0.0.0.0 must not be loopback");
         expect(!geocoin::utils::is_loopback_rpc_bind_host("::"), ":: must not be loopback");
         expect(!geocoin::utils::is_loopback_rpc_bind_host("104.253.79.197"), "public IPv4 must not be loopback");
+
+        // All wildcard spellings (including non-canonical IPv6 and IPv4-mapped IPv6)
+        expect(geocoin::utils::is_wildcard_rpc_bind_host("0.0.0.0"), "0.0.0.0 is wildcard");
+        expect(geocoin::utils::is_wildcard_rpc_bind_host("::"), ":: is wildcard");
+        expect(geocoin::utils::is_wildcard_rpc_bind_host("::0"), "::0 is wildcard");
+        expect(geocoin::utils::is_wildcard_rpc_bind_host("[::0]"), "[::0] is wildcard");
+        expect(geocoin::utils::is_wildcard_rpc_bind_host("0:0:0:0:0:0:0:0"), "expanded :: is wildcard");
+        expect(geocoin::utils::is_wildcard_rpc_bind_host("::ffff:0.0.0.0"), "::ffff:0.0.0.0 is wildcard");
+        expect(geocoin::utils::is_wildcard_rpc_bind_host("[::ffff:0.0.0.0]"), "[::ffff:0.0.0.0] is wildcard");
+        expect(!geocoin::utils::is_wildcard_rpc_bind_host("2001:db8::1"), "routable IPv6 is not wildcard");
+
+        // Host header matching must only bracket genuine IPv6 literals, not host:port strings.
+        expect(geocoin::utils::host_header_matches_candidate("[2001:db8::1]:8332", "2001:db8::1", 8332),
+               "IPv6 candidate matches bracketed Host header with port");
+        expect(!geocoin::utils::host_header_matches_candidate("[example.com:9000]:8332", "example.com:9000", 8332),
+               "non-IPv6 hostname containing colon must not be bracketed as IPv6");
 
         expect(!geocoin::utils::allow_public_rpc_bind_from_env(), "public RPC env override must be disabled by default");
         set_env_value("GEOCOIN_ALLOW_PUBLIC_RPC_BIND", "1");

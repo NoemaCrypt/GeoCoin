@@ -684,8 +684,13 @@ Amount ChainState::calculate_transaction_fee_(const core::Transaction& tx,
     Amount total_input = 0;
     Amount total_output = 0;
 
+    // Deduplicate inputs so repeated outpoints cannot inflate fees.
+    std::set<std::pair<Hash256, uint32_t>> seen_inputs;
     // Read only the amount; copying an entire UTXO also copies its address.
     for (const auto& input : tx.inputs) {
+        if (!seen_inputs.emplace(input.prev_tx_hash, input.vout).second) {
+            return 0;
+        }
         const Amount* value = nullptr;
         if (earlier_transactions) {
             const auto previous = earlier_transactions->find(input.prev_tx_hash);

@@ -290,11 +290,7 @@ std::string get_mining_sha256_backend() {
 static std::atomic<int64_t> nHPSTimerStart(0);
 static std::atomic<int64_t> nHashCounter(0);
 static std::atomic<int64_t> nLogTime(0);
-#if defined(GEOCOIN_MACOS_ARM64)
 static std::atomic<double> dHashesPerSec{0.0};
-#else
-double dHashesPerSec = 0.0;
-#endif
 
 OptimizedMiner::OptimizedMiner()
     : hashrate_(0.0),
@@ -376,14 +372,8 @@ bool OptimizedMiner::mine_block_optimized(
     block.header.geo_tag = tag.geo_tag;
 
     // Вывод target один раз
-#if defined(GEOCOIN_MACOS_ARM64)
     static std::atomic<bool> target_printed{false};
     if (thread_id == 0 && !target_printed.exchange(true, std::memory_order_relaxed)) {
-#else
-    static bool target_printed = false;
-    if (!target_printed && thread_id == 0) {
-        target_printed = true;
-#endif
         if (SyncDebugEnabled()) {
             GEO_LOG_DEBUG("miner", "Mining target: 0x" << std::hex << target_bits << std::dec);
             {
@@ -547,7 +537,6 @@ bool OptimizedMiner::mine_block_optimized(
             // Обновляем hashrate каждые 4 секунды
             if (nNow - nStart > 4000) {
                 int64_t counter = nHashCounter.exchange(0, std::memory_order_relaxed);
-#if defined(GEOCOIN_MACOS_ARM64)
                 if (counter > 0) {
                     const double rate = 1000.0 * counter / (nNow - nStart);
                     dHashesPerSec.store(rate, std::memory_order_relaxed);
@@ -580,41 +569,6 @@ bool OptimizedMiner::mine_block_optimized(
                 hashrate_ = dHashesPerSec.load(std::memory_order_relaxed);
             }
         }
-
-#else
-                if (counter > 0) {
-                    dHashesPerSec = 1000.0 * counter / (nNow - nStart);
-                    hashrate_ = dHashesPerSec;
-                    nHPSTimerStart.store(nNow, std::memory_order_relaxed);
-
-                    int64_t nTimeNow = std::chrono::duration_cast<std::chrono::seconds>(
-                        std::chrono::system_clock::now().time_since_epoch()
-                    ).count();
-
-                    int64_t lastLog = nLogTime.load(std::memory_order_relaxed);
-
-                    // Выводим каждые 5 секунд
-                    if (nTimeNow - lastLog >= 5) {
-                        if (nLogTime.compare_exchange_strong(lastLog, nTimeNow, std::memory_order_relaxed)) {
-                            if (SyncDebugEnabled()) {
-                                if (dHashesPerSec >= 1000000.0) {
-                                    GEO_LOG_DEBUG("miner", "hashmeter " << std::fixed << std::setprecision(2) << (dHashesPerSec / 1000000.0) << " Mhash/s");
-                                } else if (dHashesPerSec >= 1000.0) {
-                                    GEO_LOG_DEBUG("miner", "hashmeter " << std::fixed << std::setprecision(2) << (dHashesPerSec / 1000.0) << " khash/s");
-                                } else {
-                                    GEO_LOG_DEBUG("miner", "hashmeter " << std::fixed << std::setprecision(0) << dHashesPerSec << " hash/s");
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if (hashrate_ <= 0.0 && dHashesPerSec > 0.0) {
-                hashrate_ = dHashesPerSec;
-            }
-        }
-
-#endif
         // Если nonce переполнился, выходим (caller должен пересоздать шаблон блока)
         if (block.header.nonce < prev_nonce_value) {
             flush_hashes();

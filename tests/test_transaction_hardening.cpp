@@ -103,7 +103,9 @@ void test_canonical_signature_encodings()
     auto padded = tx;
     padded.witnesses[0].signature.resize(kPaddedFalconSignatureBytes, 0);
     padded.inputs[0].signature_hash = crypto::sha256(padded.witnesses[0].signature);
-    expect(padded.verify(), "a zero-padded witness signature still verifies");
+    expect(!padded.verify(), "default tx.verify rejects a zero-padded witness signature");
+    expect(padded.verify(/*require_canonical=*/false),
+           "pre-activation compatibility mode still verifies a zero-padded witness signature");
     expect(padded.get_hash() != tx.get_hash(), "padding changes the txid");
     expect(!consensus::has_canonical_signature_encodings(padded), "padding is detected");
 
@@ -122,8 +124,10 @@ void test_canonical_signature_encodings()
     const Hash256 message = test::hash_from_seed(42);
     const Signature packed = crypto::sign_recoverable_message(message, test::make_key(43));
     const Signature padded_packed = pad_packed_signature(packed);
-    expect(crypto::verify_signed_message(message, padded_packed),
-           "a zero-padded packed signature still verifies");
+    expect(!crypto::verify_signed_message(message, padded_packed),
+           "default verify_signed_message rejects a zero-padded packed signature");
+    expect(crypto::verify_signed_message(message, padded_packed, /*require_canonical=*/false),
+           "pre-activation compatibility mode still verifies a zero-padded packed signature");
     core::Transaction foundation;
     foundation.type = core::TransactionType::UPDATE_FOUNDATION_ADDRESS;
     foundation.foundation_signatures = {packed};

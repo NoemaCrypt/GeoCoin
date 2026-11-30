@@ -57,10 +57,19 @@ bool Wallet::change_password(
         if (!crypto::decrypt_aes256(wrapped_master_key_, old_password, master) || master.size() != 32) return false;
         bytes replacement;
         if (!crypto::encrypt_aes256(master, new_password, replacement)) return false;
+        bytes previous_mac = vault_meta_mac_;
         wrapped_master_key_.swap(replacement);
+        if (!refresh_vault_meta_mac_locked(master.data(), master.size())) {
+            wrapped_master_key_.swap(replacement);
+            vault_meta_mac_.swap(previous_mac);
+            return false;
+        }
         ++wallet_revision_;
         if (!save_vault_locked(filename, false)) {
-            if (last_save_status_ == SaveStatus::FAILED) wrapped_master_key_.swap(replacement);
+            if (last_save_status_ == SaveStatus::FAILED) {
+                wrapped_master_key_.swap(replacement);
+                vault_meta_mac_.swap(previous_mac);
+            }
             return false;
         }
         std::error_code error;

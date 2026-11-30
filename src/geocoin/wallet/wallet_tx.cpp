@@ -451,6 +451,14 @@ bool Wallet::sign_transaction(
         return false;
     }
 
+    // Используем кэшированную расширенную пару ключей кошелька, если она доступна,
+    // чтобы не запускать PQCLEAN_FALCON512_CLEAN_keygen на каждой транзакции.
+    const Address& signer_address = keys.begin()->first;
+    if (auto cached = get_expanded_keypair(signer_address)) {
+        tx.sign(*cached);
+        return true;
+    }
+
     // Берем первый приватный ключ (все входы от одного владельца)
     bytes private_key(keys.begin()->second.begin(), keys.begin()->second.end());
     utils::ScopedContainerCleanser private_key_cleanser(private_key);

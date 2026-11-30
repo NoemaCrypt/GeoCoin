@@ -297,7 +297,16 @@ void Node::configure_peer_callbacks() {
     sync_manager_->set_peer_disconnect_callback(
         [this](auto peer, const std::string& reason) {
             if (peer_manager_) {
-                peer_manager_->disconnect_peer(peer, reason);
+                if (reason == "sync-invalid-blocks" ||
+                    reason == "sync-invalid-headers" ||
+                    reason == "wrong-genesis-block") {
+                    peer_manager_->misbehaving_peer(peer, 100, reason);
+                    if (peer && peer->is_connected()) {
+                        peer_manager_->disconnect_peer(peer, reason);
+                    }
+                } else {
+                    peer_manager_->disconnect_peer(peer, reason);
+                }
             } else if (peer) {
                 peer->disconnect();
             }

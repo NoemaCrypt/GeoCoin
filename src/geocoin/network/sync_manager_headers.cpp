@@ -447,6 +447,7 @@ bool SyncManager::handle_headers(
         auto it = sync_peers_.find(peer->get_address());
         if (it != sync_peers_.end() && it->second.peer == peer) {
             it->second.headers_request_pending = false;
+            it->second.consecutive_header_timeouts = 0;
         }
     }
     auto penalize_peer = [&](uint32_t score_inc) {
@@ -709,6 +710,25 @@ bool SyncManager::handle_headers(
     std::vector<std::unique_ptr<chain::BlockIndex>> projected_nodes;
     projected_nodes.reserve(headers.size() - first_unknown);
     for (size_t i = first_unknown; i < headers.size(); ++i) {
+        if (!consensus::ProofOfWork::is_valid_target_bits(headers[i].bits)) {
+            GEO_METRIC_INC("sync.headers_rejected_total", 1);
+            penalize_peer(2);
+            refresh_sync_target();
+            return false;
+        }
+        // Validate expected difficulty bits before trusting projected_work to
+        // bypass the side-branch header budget, so crafted tiny-target headers
+        // cannot dodge rate limiting.
+        if (projected_prev != nullptr) {
+            const uint32_t expected_bits = consensus::calculate_next_difficulty(
+                projected_prev, headers[i].timestamp);
+            if (headers[i].bits != expected_bits) {
+                GEO_METRIC_INC("sync.headers_rejected_total", 1);
+                penalize_peer(2);
+                refresh_sync_target();
+                return false;
+            }
+        }
         projected_work = consensus::calculate_chainwork(projected_prev, headers[i].bits);
         auto projected = std::make_unique<chain::BlockIndex>(headers[i]);
         projected->hash = header_hash_at(i);
@@ -1050,17 +1070,29 @@ void SyncManager::send_getheaders(std::shared_ptr<Peer> peer) {
 void SyncManager::update_headers_requests() {
     const uint64_t now_ms = SteadyNowMs();
     std::vector<std::shared_ptr<Peer>> ready;
+    std::vector<std::shared_ptr<Peer>> stalled_peers;
     bool timed_out = false;
+    constexpr uint32_t kMaxConsecutiveHeaderStalls = 3;
     {
         std::lock_guard<std::mutex> lock(peers_mutex_);
         for (auto& [address, info] : sync_peers_) {
+            (void)address;
             if (!info.peer || !info.peer->is_connected() ||
                 info.peer->get_state() != PeerState::READY) continue;
             const uint64_t elapsed = now_ms >= info.last_headers_request_ms
                 ? now_ms - info.last_headers_request_ms : 0;
             if (info.headers_request_pending && elapsed >= kHeadersResponseTimeoutMs) {
                 timed_out = true;
-                ready.push_back(info.peer);
+                if (info.consecutive_header_timeouts < std::numeric_limits<uint32_t>::max()) {
+                    info.consecutive_header_timeouts += 1;
+                }
+                if (info.consecutive_header_timeouts >= kMaxConsecutiveHeaderStalls) {
+                    info.headers_request_pending = false;
+                    info.headers_request_queued = false;
+                    stalled_peers.push_back(info.peer);
+                } else {
+                    ready.push_back(info.peer);
+                }
             } else if (info.headers_request_queued && !info.headers_request_pending &&
                        elapsed >= kHeadersRequestIntervalMs) {
                 ready.push_back(info.peer);
@@ -1068,8 +1100,12 @@ void SyncManager::update_headers_requests() {
         }
     }
     // A silent discovery peer supplies no chain work. Do not hold IBD open
-    // on its unvalidated hint while retrying the bounded header request.
+    // on its unvalidated hint while retrying or disconnecting stalled peers.
     if (timed_out) refresh_sync_target();
+    for (const auto& peer : stalled_peers) {
+        GEO_LOG_WARN("sync", "Disconnecting stalled sync peer (headers response timeouts): " << peer->get_address());
+        disconnect_peer(peer, "sync-headers-stall");
+    }
     for (const auto& peer : ready) send_getheaders(peer);
 }
 

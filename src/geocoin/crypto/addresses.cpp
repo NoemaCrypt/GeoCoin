@@ -1,11 +1,13 @@
 #include "geocoin/crypto/addresses.hpp"
 #include "geocoin/crypto/geo_area.hpp"
 #include <cstring>
+#include <string_view>
 #include <vector>
 
 namespace geocoin::crypto {
 
-static const char* BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+static constexpr std::string_view BASE58_ALPHABET =
+    "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 
 // Полная реализация Base58 encoding
 std::string base58_encode(const bytes& data) {
@@ -74,13 +76,14 @@ bytes base58_decode(const std::string& encoded) {
 
     // Обрабатываем символы
     for (size_t i = 0; i < encoded.size(); i++) {
-        // Находим значение символа
-        const char* p = strchr(BASE58_ALPHABET, encoded[i]);
-        if (!p) {
+        // Находим значение символа (string_view::find не считает '\0' валидным символом,
+        // в отличие от C-функции strchr, которая возвращает указатель на терминатор).
+        const size_t pos = BASE58_ALPHABET.find(encoded[i]);
+        if (pos == std::string_view::npos) {
             return bytes(); // Невалидный символ
         }
 
-        uint32_t carry = p - BASE58_ALPHABET;
+        uint32_t carry = static_cast<uint32_t>(pos);
 
         // Применяем "b256 = b256 * 58 + carry"
         for (int j = size - 1; j >= 0; j--) {
@@ -132,8 +135,11 @@ bool verify_address(const Address& address) {
         return false;
     }
 
-    // Декодируем Base58
+    // Декодируем Base58 и проверяем каноничность представления
     bytes decoded = base58_decode(base58_part);
+    if (decoded.empty() || base58_encode(decoded) != base58_part) {
+        return false;
+    }
 
     // Адрес имеет единственное каноническое представление:
     // version(1) + HASH160(20) + checksum(4). Проверка только минимальной

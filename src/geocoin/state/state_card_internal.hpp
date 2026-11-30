@@ -39,7 +39,8 @@ struct CardTransition {
 // Registry and input-owner authority rules; witness ownership is verified
 // separately by ChainState and need not be repeated during mining selection.
 bool validate_card_transition(const CardReadView& state, const core::Transaction& tx,
-                              std::string_view* error = nullptr);
+                              std::string_view* error = nullptr,
+                              bool enforce_hardening = false);
 
 // Calculates effects of an already validated transaction. ChainState calls
 // this after spending the inputs, so it must not re-read their authority.

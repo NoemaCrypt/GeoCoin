@@ -57,6 +57,30 @@ bool SidechainReadView::has_accounting_namespace(const std::string& name) const 
     return state_.has_accounting_namespace(name);
 }
 
+bool SidechainReadView::get_utxo(const Hash256& hash, uint32_t vout, UTXO& out) const {
+    if (spent_outpoints_ && spent_outpoints_->count({hash, vout}) != 0) {
+        return false;
+    }
+    if (earlier_transactions_) {
+        const auto it = earlier_transactions_->find(hash);
+        if (it != earlier_transactions_->end()) {
+            const core::Transaction* previous = it->second;
+            if (!previous || vout >= previous->outputs.size()) {
+                return false;
+            }
+            out = UTXO{};
+            out.tx_hash = hash;
+            out.vout = vout;
+            out.value = previous->outputs[vout].value;
+            out.address = previous->outputs[vout].address;
+            out.height = applying_height_;
+            out.is_coinbase = previous->is_coinbase();
+            return true;
+        }
+    }
+    return state_.get_utxo(hash, vout, out);
+}
+
 bool prepare_sidechain_transition(
     const SidechainReadView& base_state, const core::Transaction& tx, Height height,
     SidechainTransition& out, std::optional<Amount> collected_input

@@ -83,6 +83,22 @@ ChallengeResponse respond_to_challenge(
     return response;
 }
 
+ChallengeResponse respond_to_challenge(
+    const falcon512::ExpandedKeyPair& keypair,
+    const ChallengeData& challenge
+) {
+    if (!keypair.valid()) {
+        throw std::invalid_argument("Expanded Falcon keypair is invalid");
+    }
+
+    Hash256 msg32 = hash_challenge(challenge);
+
+    ChallengeResponse response;
+    response.proof = sign_recoverable_message(msg32, keypair);
+    response.responses = {response.proof, response.proof, response.proof};
+    return response;
+}
+
 bool verify_challenge_response(
     const ChallengeResponse& response,
     const Address& expected_address,
@@ -100,7 +116,7 @@ bool verify_challenge_response(
     }
 
     Address recovered;
-    if (!recover_signer_address_from_signed_message(msg32, response.proof, recovered)) {
+    if (!recover_signer_address_from_signed_message(msg32, response.proof, recovered, /*require_canonical=*/true)) {
         return false;
     }
 

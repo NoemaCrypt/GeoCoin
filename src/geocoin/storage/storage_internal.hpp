@@ -13,6 +13,11 @@
 #include <string>
 #include <vector>
 
+#ifndef _WIN32
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 #include <rocksdb/db.h>
 #include <rocksdb/options.h>
 #include <rocksdb/cache.h>
@@ -99,10 +104,46 @@ inline bool ensure_backend_marker(
     }
 
     std::filesystem::create_directories(marker.parent_path(), ec);
-    std::ofstream out(marker, std::ios::out | std::ios::trunc);
-    out << backend << "\n";
-    out.flush();
-    return out.good();
+    if (ec) {
+        return false;
+    }
+    const auto tmp_marker = std::filesystem::path(marker.string() + ".tmp");
+    {
+        std::ofstream out(tmp_marker, std::ios::out | std::ios::binary | std::ios::trunc);
+        out << backend << "\n";
+        out.flush();
+        if (!out.good()) {
+            std::filesystem::remove(tmp_marker, ec);
+            return false;
+        }
+    }
+#ifndef _WIN32
+    {
+        const int fd = ::open(tmp_marker.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd >= 0) {
+            (void)::fsync(fd);
+            (void)::close(fd);
+        }
+    }
+#endif
+    std::filesystem::rename(tmp_marker, marker, ec);
+    if (ec) {
+        std::filesystem::remove(tmp_marker, ec);
+        return false;
+    }
+#ifndef _WIN32
+    {
+        const auto parent = marker.parent_path();
+        if (!parent.empty()) {
+            const int dfd = ::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            if (dfd >= 0) {
+                (void)::fsync(dfd);
+                (void)::close(dfd);
+            }
+        }
+    }
+#endif
+    return true;
 }
 
 inline rocksdb::Status open_rocksdb(

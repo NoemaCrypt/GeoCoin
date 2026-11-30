@@ -28,6 +28,7 @@ inline constexpr size_t kMaxReceiveBytesPerManagerUpdate = 2 * 1024 * 1024;
 inline constexpr size_t kAuthRounds = 3;
 inline constexpr int kPeerTimeoutSeconds = 60;
 inline constexpr int kAuthTimeoutSeconds = 120;
+inline constexpr int kMaxTotalHandshakeSeconds = 45;
 inline constexpr int kVersionStallSeconds = 30;
 inline constexpr int kAuthProgressStallSeconds = 60;
 inline constexpr int kPingIntervalSeconds = 30;
@@ -47,6 +48,8 @@ inline constexpr size_t kPolicyMaxInvMsgsPerWindow = 32;
 // per-message item, payload, global-frame and receive-byte budgets remain the
 // primary amplification limits.
 inline constexpr size_t kPolicyMaxGetDataMsgsPerWindow = 32;
+inline constexpr size_t kPolicyMaxGetHeadersMsgsPerWindow = 16;
+inline constexpr size_t kPolicyMaxGetBlocksMsgsPerWindow = 16;
 inline constexpr size_t kPolicyMaxAddrMsgsPerWindow = 4;
 inline constexpr size_t kPolicyMaxAllMsgsPerWindow = 256;
 using policy::kPolicyMaxTxMsgsPerWindow;

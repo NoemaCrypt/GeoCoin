@@ -18,6 +18,7 @@
 #include <openssl/evp.h>
 #include <array>
 #include <algorithm>
+#include <cerrno>
 #include <charconv>
 #include <chrono>
 #include <filesystem>
@@ -298,7 +299,7 @@ json validate_records(const Databases& databases, Height tip_height) {
                         require(state::records::deserialize_delegation(raw_bytes(state_db.required("meta:delegation:" + txid)), entry) &&
                                 entry.proof_key == id, "Missing or inconsistent delegation state");
                     } else {
-                        require((kind == "ac" || kind == "ms" || kind == "hs" || kind == "rd" || kind == "nft") && raw == std::string(1, '\1'),
+                        require((kind == "ac" || kind == "ms" || kind == "hs" || kind == "rd" || kind == "nft" || kind == "pa") && raw == std::string(1, '\1'),
                                 "Invalid uniqueness index kind or value");
                     }
                     continue;
@@ -549,9 +550,10 @@ json validate(const Databases& databases) {
             ++group->second.seen; ++transaction_count;
             if (!group->second.body) {
                 const auto tx_raw = databases[2]->required("tx:" + txid);
-                size_t offset = 0;
-                const auto tx = core::Transaction::deserialize(bytes(tx_raw.begin(), tx_raw.end()), offset);
-                require(offset == tx_raw.size() && tx.get_hash() == tx_hash, "Invalid archived transaction");
+                const auto tx = core::Transaction::deserialize_canonical(
+                    bytes(tx_raw.begin(), tx_raw.end())
+                );
+                require(tx.get_hash() == tx_hash, "Invalid archived transaction");
             }
         }
         check(it->status());
@@ -638,14 +640,19 @@ json inventory(const fs::path& root) {
 
 void sync_path(const fs::path& path) {
 #ifndef _WIN32
-    const int fd = ::open(path.c_str(), O_RDONLY | (fs::is_directory(path) ? O_DIRECTORY : 0));
+    const auto st = fs::symlink_status(path);
+    require(!fs::is_symlink(st), "Refusing to synchronize symbolic link");
+    const int fd = ::open(
+        path.c_str(),
+        O_RDONLY | O_NOFOLLOW | O_CLOEXEC | (fs::is_directory(st) ? O_DIRECTORY : 0)
+    );
     require(fd >= 0, "Cannot open snapshot path for synchronization");
     const bool ok = ::fsync(fd) == 0; ::close(fd);
     require(ok, "Snapshot synchronization failed");
 #else
     if (fs::is_directory(path)) return; // Directory publication uses MoveFileExW below.
     const auto handle = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
-                                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     require(handle != INVALID_HANDLE_VALUE, "Cannot open snapshot file for synchronization");
     const bool ok = FlushFileBuffers(handle) != 0;
     CloseHandle(handle);
@@ -653,9 +660,90 @@ void sync_path(const fs::path& path) {
 #endif
 }
 
+json parse_manifest_checked(const fs::path& manifest_path) {
+    const auto st = fs::symlink_status(manifest_path);
+    require(fs::exists(st) && !fs::is_symlink(st) && fs::is_regular_file(st), "Missing or invalid snapshot.json");
+    constexpr uintmax_t kMaxManifestBytes = 32ULL * 1024ULL * 1024ULL;
+    require(fs::file_size(manifest_path) <= kMaxManifestBytes, "snapshot.json exceeds size limit");
+    std::ifstream input(manifest_path, std::ios::binary);
+    require(input.good(), "Missing snapshot.json");
+    return json::parse(input, [](int depth, json::parse_event_t, json&) {
+        require(depth <= 64, "snapshot.json exceeds maximum nesting depth");
+        return true;
+    });
+}
+
+void copy_verified_file_nofollow(
+    const fs::path& src,
+    const fs::path& dst,
+    uint64_t expected_bytes,
+    const std::string& expected_sha256
+) {
+    fs::create_directories(dst.parent_path());
+    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+    require(ctx && EVP_DigestInit_ex(ctx.get(), EVP_sha256(), nullptr) == 1, "Digest initialization failed");
+    uint64_t copied = 0;
+    std::array<char, 65536> buffer;
+#ifndef _WIN32
+    const int in_fd = ::open(src.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    require(in_fd >= 0, "Cannot open snapshot source file safely: " + src.string());
+    struct stat st {};
+    if (::fstat(in_fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        ::close(in_fd);
+        throw std::runtime_error("Snapshot source is not a regular file: " + src.string());
+    }
+    const int out_fd = ::open(dst.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, S_IRUSR | S_IWUSR);
+    if (out_fd < 0) {
+        ::close(in_fd);
+        throw std::runtime_error("Cannot create restored file safely: " + dst.string());
+    }
+    try {
+        while (true) {
+            const ssize_t n = ::read(in_fd, buffer.data(), buffer.size());
+            if (n < 0 && errno == EINTR) continue;
+            require(n >= 0, "Failed reading snapshot source file");
+            if (n == 0) break;
+            require(EVP_DigestUpdate(ctx.get(), buffer.data(), static_cast<size_t>(n)) == 1, "Digest update failed");
+            size_t written = 0;
+            while (written < static_cast<size_t>(n)) {
+                const ssize_t w = ::write(out_fd, buffer.data() + written, static_cast<size_t>(n) - written);
+                if (w < 0 && errno == EINTR) continue;
+                require(w > 0, "Failed writing restored snapshot file");
+                written += static_cast<size_t>(w);
+            }
+            copied += static_cast<uint64_t>(n);
+        }
+    } catch (...) {
+        ::close(out_fd);
+        ::close(in_fd);
+        throw;
+    }
+    ::close(out_fd);
+    ::close(in_fd);
+#else
+    const auto st = fs::symlink_status(src);
+    require(fs::is_regular_file(st) && !fs::is_symlink(st), "Snapshot source is not a regular file");
+    std::ifstream input(src, std::ios::binary);
+    std::ofstream output(dst, std::ios::binary | std::ios::trunc);
+    require(input.good() && output.good(), "Cannot copy snapshot file");
+    while (input.read(buffer.data(), buffer.size()) || input.gcount() != 0) {
+        const auto got = static_cast<size_t>(input.gcount());
+        require(EVP_DigestUpdate(ctx.get(), buffer.data(), got) == 1, "Digest update failed");
+        output.write(buffer.data(), static_cast<std::streamsize>(got));
+        require(output.good(), "Failed writing restored snapshot file");
+        copied += static_cast<uint64_t>(got);
+    }
+    require(input.eof(), "Snapshot file read failed");
+#endif
+    std::array<byte, 32> hash{};
+    unsigned length = 0;
+    require(EVP_DigestFinal_ex(ctx.get(), hash.data(), &length) == 1 && length == hash.size(), "Digest finalization failed");
+    require(copied == expected_bytes && utils::bytes_to_hex(hash.data(), hash.size()) == expected_sha256,
+            "Snapshot file changed during restore (TOCTOU/checksum mismatch)");
+}
+
 json verify(const fs::path& root) {
-    std::ifstream input(root / "snapshot.json"); require(input.good(), "Missing snapshot.json");
-    const auto manifest = json::parse(input);
+    const auto manifest = parse_manifest_checked(root / "snapshot.json");
     require(manifest.at("version") == 1, "Unsupported snapshot manifest");
     require(manifest.at("files") == inventory(root), "Snapshot file inventory or checksum mismatch");
     auto databases = open_stores(root, true);
@@ -667,7 +755,8 @@ void publish(const fs::path& temporary, const fs::path& destination) {
     for (const auto& entry : fs::recursive_directory_iterator(temporary)) if (entry.is_regular_file()) sync_path(entry.path());
     for (const auto& entry : fs::recursive_directory_iterator(temporary)) if (entry.is_directory()) sync_path(entry.path());
     sync_path(temporary);
-    require(!fs::exists(destination), "Destination already exists");
+    const auto dest_st = fs::symlink_status(destination);
+    require(dest_st.type() == fs::file_type::not_found, "Destination already exists");
 #ifdef _WIN32
     require(MoveFileExW(temporary.c_str(), destination.c_str(), MOVEFILE_WRITE_THROUGH) != 0,
             "Cannot publish snapshot directory");
@@ -698,8 +787,13 @@ int main(int argc, char** argv) {
         if (command == "check") { require(argc == 3, "check expects one path"); auto databases = open_stores(source, false); std::cout << validate(databases).dump(2) << '\n'; return 0; }
         if (command == "verify") { require(argc == 3, "verify expects one path"); std::cout << verify(source).at("state").dump(2) << '\n'; return 0; }
         require((command == "backup" || command == "restore") && argc == 4, "Invalid command or arguments");
-        const auto destination = fs::weakly_canonical(fs::absolute(argv[3]));
-        require(!fs::exists(destination), "Destination must be new; existing data is never overwritten");
+        fs::path destination = fs::weakly_canonical(fs::absolute(argv[3])).lexically_normal();
+        if (destination.filename().empty() && destination.has_parent_path()) {
+            destination = destination.parent_path();
+        }
+        require(!destination.empty() && !destination.filename().empty(), "Invalid destination path");
+        require(fs::symlink_status(destination).type() == fs::file_type::not_found,
+                "Destination must be new; existing data is never overwritten");
         const auto relative = destination.lexically_relative(source);
         require(destination.root_path() != source.root_path() || (!relative.empty() && *relative.begin() == ".."),
                 "Destination must be outside source");
@@ -719,8 +813,26 @@ int main(int argc, char** argv) {
             json manifest{{"version", 1}, {"state", state}, {"files", inventory(temporary)}};
             std::ofstream output(temporary / "snapshot.json"); output << manifest.dump(2) << '\n'; output.close(); require(output.good(), "Cannot write snapshot manifest");
         } else {
-            (void)verify(source);
-            fs::copy(source, temporary, fs::copy_options::recursive | fs::copy_options::overwrite_existing);
+            const auto manifest = verify(source);
+            const auto& files = manifest.at("files");
+            require(files.is_object(), "Invalid snapshot manifest file map");
+            for (const auto& [rel_str, meta] : files.items()) {
+                const fs::path rel(rel_str);
+                require(!rel.empty() && !rel.is_absolute(), "Invalid relative path in snapshot manifest");
+                for (const auto& part : rel) {
+                    require(part != ".." && part != ".", "Path traversal in snapshot manifest");
+                }
+                copy_verified_file_nofollow(
+                    source / rel,
+                    temporary / rel,
+                    meta.at("bytes").get<uint64_t>(),
+                    meta.at("sha256").get<std::string>()
+                );
+            }
+            std::ofstream output(temporary / "snapshot.json", std::ios::binary | std::ios::trunc);
+            output << manifest.dump(2) << '\n';
+            output.close();
+            require(output.good(), "Cannot write restored snapshot manifest");
         }
         (void)verify(temporary);
         publish(temporary, destination);

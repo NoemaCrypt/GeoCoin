@@ -125,26 +125,44 @@ bool sign_with_msg32(
     return !out.empty();
 }
 
-bool verify_with_msg32(const Hash256& msg32, const Signature& signature) {
-    bytes pub;
+bool sign_with_msg32_expanded(
+    const Hash256& msg32,
+    const falcon512::ExpandedKeyPair& keypair,
+    Signature& out
+) {
     bytes sig;
-    if (!unpack_falcon_signature(signature, pub, sig)) {
+    if (!falcon512::sign_digest32_with_expanded(msg32, keypair, sig)) {
         return false;
     }
-    return falcon512::verify_digest32(msg32, pub, sig);
+    out = pack_falcon_signature(keypair.public_key, sig);
+    return !out.empty();
 }
 
-bool recover_with_msg32(
+bool verify_with_msg32(
     const Hash256& msg32,
     const Signature& signature,
-    Address& out_address
+    bool require_canonical
 ) {
     bytes pub;
     bytes sig;
     if (!unpack_falcon_signature(signature, pub, sig)) {
         return false;
     }
-    if (!falcon512::verify_digest32(msg32, pub, sig)) {
+    return falcon512::verify_digest32(msg32, pub, sig, require_canonical);
+}
+
+bool recover_with_msg32(
+    const Hash256& msg32,
+    const Signature& signature,
+    Address& out_address,
+    bool require_canonical
+) {
+    bytes pub;
+    bytes sig;
+    if (!unpack_falcon_signature(signature, pub, sig)) {
+        return false;
+    }
+    if (!falcon512::verify_digest32(msg32, pub, sig, require_canonical)) {
         return false;
     }
     out_address = address_from_falcon_public_key(pub);
@@ -220,12 +238,45 @@ bool sign_transaction_input_detached(
     return !out_public_key.empty() && !out_signature.empty();
 }
 
+bool sign_transaction_input_detached(
+    const Hash256& tx_hash,
+    size_t input_index,
+    const falcon512::ExpandedKeyPair& keypair,
+    bytes& out_public_key,
+    Signature& out_signature
+) {
+    out_public_key.clear();
+    out_signature.clear();
+
+    const Hash256 msg = standard_input_message_hash(tx_hash, input_index);
+
+    bytes sig;
+    if (!falcon512::sign_digest32_with_expanded(msg, keypair, sig)) {
+        return false;
+    }
+
+    out_public_key = keypair.public_key;
+    out_signature = std::move(sig);
+    return !out_public_key.empty() && !out_signature.empty();
+}
+
 Signature sign_recoverable_message(
     const Hash256& msg32,
     const bytes& private_key
 ) {
     Signature out;
     if (!sign_with_msg32(msg32, private_key, out)) {
+        throw std::runtime_error("Не удалось создать подпись Falcon-512 для сообщения");
+    }
+    return out;
+}
+
+Signature sign_recoverable_message(
+    const Hash256& msg32,
+    const falcon512::ExpandedKeyPair& keypair
+) {
+    Signature out;
+    if (!sign_with_msg32_expanded(msg32, keypair, out)) {
         throw std::runtime_error("Не удалось создать подпись Falcon-512 для сообщения");
     }
     return out;
@@ -245,52 +296,58 @@ Signature sign_angle_commitment(
 bool verify_transaction_input(
     const Hash256& tx_hash,
     size_t input_index,
-    const Signature& signature
+    const Signature& signature,
+    bool require_canonical
 ) {
     const Hash256 msg = standard_input_message_hash(tx_hash, input_index);
-    return verify_with_msg32(msg, signature);
+    return verify_with_msg32(msg, signature, require_canonical);
 }
 
 bool verify_transaction_input_detached(
     const Hash256& tx_hash,
     size_t input_index,
     const bytes& public_key,
-    const Signature& signature
+    const Signature& signature,
+    bool require_canonical
 ) {
     const Hash256 msg = standard_input_message_hash(tx_hash, input_index);
-    return falcon512::verify_digest32(msg, public_key, signature);
+    return falcon512::verify_digest32(msg, public_key, signature, require_canonical);
 }
 
 bool verify_angle_commitment_signature(
     const Hash256& spending_tx_hash,
-    const Signature& signature
+    const Signature& signature,
+    bool require_canonical
 ) {
-    return verify_with_msg32(spending_tx_hash, signature);
+    return verify_with_msg32(spending_tx_hash, signature, require_canonical);
 }
 
 bool verify_signed_message(
     const Hash256& msg32,
-    const Signature& signature
+    const Signature& signature,
+    bool require_canonical
 ) {
-    return verify_with_msg32(msg32, signature);
+    return verify_with_msg32(msg32, signature, require_canonical);
 }
 
 bool recover_signer_address_from_signed_message(
     const Hash256& msg32,
     const Signature& signature,
-    Address& out_address
+    Address& out_address,
+    bool require_canonical
 ) {
-    return recover_with_msg32(msg32, signature, out_address);
+    return recover_with_msg32(msg32, signature, out_address, require_canonical);
 }
 
 bool recover_signer_address_from_transaction_input(
     const Hash256& tx_hash,
     size_t input_index,
     const Signature& signature,
-    Address& out_address
+    Address& out_address,
+    bool require_canonical
 ) {
     const Hash256 msg = standard_input_message_hash(tx_hash, input_index);
-    return recover_with_msg32(msg, signature, out_address);
+    return recover_with_msg32(msg, signature, out_address, require_canonical);
 }
 
 bool address_from_public_key(
@@ -319,9 +376,10 @@ bool derive_identity_address_from_private_key(
 bool recover_signer_address_from_angle_commitment(
     const Hash256& spending_tx_hash,
     const Signature& signature,
-    Address& out_address
+    Address& out_address,
+    bool require_canonical
 ) {
-    return recover_with_msg32(spending_tx_hash, signature, out_address);
+    return recover_with_msg32(spending_tx_hash, signature, out_address, require_canonical);
 }
 
 } // namespace geocoin::crypto

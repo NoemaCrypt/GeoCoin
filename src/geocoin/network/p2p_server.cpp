@@ -353,10 +353,26 @@ void P2PServer::accept_loop() {
                     }
                 }
                 while (recent_accepts_.size() > kMaxTrackedInboundIps) {
-                    recent_accepts_.erase(recent_accepts_.begin());
+                    auto oldest = std::min_element(
+                        recent_accepts_.begin(),
+                        recent_accepts_.end(),
+                        [](const auto& lhs, const auto& rhs) {
+                            if (lhs.second.empty()) return !rhs.second.empty();
+                            if (rhs.second.empty()) return false;
+                            return lhs.second.back() < rhs.second.back();
+                        }
+                    );
+                    recent_accepts_.erase(oldest);
                 }
                 while (banned_ips_.size() > kMaxTrackedInboundIps) {
-                    banned_ips_.erase(banned_ips_.begin());
+                    auto soonest = std::min_element(
+                        banned_ips_.begin(),
+                        banned_ips_.end(),
+                        [](const auto& lhs, const auto& rhs) {
+                            return lhs.second < rhs.second;
+                        }
+                    );
+                    banned_ips_.erase(soonest);
                 }
 
                 auto ban_it = banned_ips_.find(rate_key);

@@ -127,6 +127,27 @@ inline bool would_block(int error) {
 #endif
 }
 
+inline bool resource_exhaustion_accept_error(int error) {
+#ifdef _WIN32
+    return error == WSAEMFILE || error == WSAENOBUFS;
+#else
+    return error == EMFILE || error == ENFILE || error == ENOBUFS || error == ENOMEM;
+#endif
+}
+
+inline bool transient_accept_error(int error) {
+    if (interrupted(error) || would_block(error) || resource_exhaustion_accept_error(error)) {
+        return true;
+    }
+#ifdef _WIN32
+    return error == WSAECONNRESET;
+#else
+    return error == ECONNABORTED || error == EPROTO || error == ENETDOWN ||
+           error == EHOSTUNREACH || error == ENOPROTOOPT || error == EHOSTDOWN ||
+           error == ENONET || error == EOPNOTSUPP || error == ENETUNREACH;
+#endif
+}
+
 inline int wait_for(RpcSocket socket, short events, std::chrono::steady_clock::time_point deadline) {
     const auto now = std::chrono::steady_clock::now();
     if (now >= deadline) {

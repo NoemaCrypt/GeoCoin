@@ -10,6 +10,7 @@ namespace geocoin::network {
 
 AuthSession::~AuthSession() {
     utils::cleanse_container(private_key);
+    expanded_keypair.reset();
 }
 
 FalconAuthenticator::FalconAuthenticator() {
@@ -54,12 +55,36 @@ bool FalconAuthenticator::start_as_prover(
         return false;
     }
 
+    auto expanded = std::make_shared<crypto::falcon512::ExpandedKeyPair>();
+    if (!crypto::falcon512::expand_keypair_from_seed32(private_key, *expanded)) {
+        return false;
+    }
+
+    if (!start_as_prover(std::move(expanded), channel_binding, session)) {
+        return false;
+    }
+    session->private_key = private_key;
+    return true;
+}
+
+bool FalconAuthenticator::start_as_prover(
+    std::shared_ptr<const crypto::falcon512::ExpandedKeyPair> expanded_keypair,
+    const Hash256& channel_binding,
+    std::shared_ptr<AuthSession>& session
+) {
+    if (!expanded_keypair || !expanded_keypair->valid() ||
+        std::all_of(channel_binding.begin(), channel_binding.end(), [](byte value) {
+            return value == 0;
+        })) {
+        return false;
+    }
+
     session = std::make_shared<AuthSession>();
     session->session_id = generate_session_id();
     session->role = AuthRole::PROVER;
     session->status = AuthStatus::NOT_STARTED;
     session->current_round = 0;
-    session->private_key = private_key;
+    session->expanded_keypair = std::move(expanded_keypair);
     session->channel_binding = channel_binding;
     session->started_at = std::chrono::steady_clock::now();
     session->last_activity = session->started_at;
@@ -140,8 +165,12 @@ bool FalconAuthenticator::handle_challenge(
         session->status = AuthStatus::IN_PROGRESS;
     }
 
-    // Создаем response на challenge
-    response = crypto::respond_to_challenge(session->private_key, challenge);
+    // Создаем response на challenge (используем расширенный ключ без повторного keygen)
+    if (session->expanded_keypair && session->expanded_keypair->valid()) {
+        response = crypto::respond_to_challenge(*session->expanded_keypair, challenge);
+    } else {
+        response = crypto::respond_to_challenge(session->private_key, challenge);
+    }
 
     update_activity(session);
 

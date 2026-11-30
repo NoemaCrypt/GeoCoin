@@ -90,15 +90,16 @@ bool check_common_utxo_transaction(
         if (tx.inputs.empty()) {
             return state.invalid(RejectCode::INVALID, "bad-txns-vin-empty", "no inputs");
         }
+    }
 
-        // Проверяем дублирование входов
+    // Дублирование входов запрещено для ВСЕХ не-coinbase транзакций с UTXO-входами
+    // (включая MULTISIG_SPEND, NFT_*, CARD_*, LOCK_DEPOSIT и др.).
+    if (!is_coinbase && tx.inputs.size() > 1) {
         std::set<std::pair<Hash256, uint32_t>> seen_inputs;
         for (const auto& input : tx.inputs) {
-            auto key = std::make_pair(input.prev_tx_hash, input.vout);
-            if (seen_inputs.count(key)) {
+            if (!seen_inputs.emplace(input.prev_tx_hash, input.vout).second) {
                 return state.invalid(RejectCode::INVALID, "bad-txns-inputs-duplicate", "duplicate inputs");
             }
-            seen_inputs.insert(key);
         }
     }
 

@@ -497,8 +497,9 @@ private:
     // Идентификатор последовательности для блоков (порядок получения)
     uint32_t next_sequence_id_ = 1;
 
-    // Включается только на пути ProcessNewBlock после успешного check_block().
-    bool skip_expensive_block_verify_ = false;
+    // Хранит хеш блока, который только что прошёл check_block() в ProcessNewBlock(),
+    // чтобы не пропускать верификацию для других блоков при reorg/откате.
+    std::optional<Hash256> preverified_block_hash_;
 
     // Локальный policy-checkpoint (не консенсус).
     // Используется для ограничения глубоких reorg на этой ноде.

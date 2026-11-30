@@ -365,7 +365,8 @@ json delegation_proof_to_json(
         std::chrono::system_clock::now().time_since_epoch()
     ).count());
 
-    bool is_valid = true;
+    const bool is_revoked = chain_state.is_delegation_revoked(txid);
+    bool is_valid = !is_revoked;
     if (tx.valid_from > 0 && current_time < tx.valid_from) {
         is_valid = false;
     }
@@ -374,6 +375,7 @@ json delegation_proof_to_json(
     }
 
     result["is_valid"] = is_valid;
+    result["is_revoked"] = is_revoked;
     result["is_expired"] = (tx.valid_until > 0 && current_time > tx.valid_until);
     return result;
 }

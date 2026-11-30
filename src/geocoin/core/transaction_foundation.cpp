@@ -120,7 +120,7 @@ bytes build_foundation_update_payload_for_signing(const Transaction& tx) {
     return serialize_protocol_authorization(tx);
 }
 
-bool verify_foundation_transaction(const Transaction& tx) {
+bool verify_foundation_transaction(const Transaction& tx, bool require_canonical) {
     if (tx.foundation_signatures.empty()) {
         return false;
     }
@@ -128,7 +128,7 @@ bool verify_foundation_transaction(const Transaction& tx) {
     Hash256 msg32 = crypto::sha256(payload);
     for (const auto& sig : tx.foundation_signatures) {
         Address signer;
-        if (!crypto::recover_signer_address_from_signed_message(msg32, sig, signer)) {
+        if (!crypto::recover_signer_address_from_signed_message(msg32, sig, signer, require_canonical)) {
             return false;
         }
     }

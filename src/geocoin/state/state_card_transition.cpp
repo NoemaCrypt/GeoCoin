@@ -44,7 +44,7 @@ size_t CardReadView::active_card_count(const Hash256& program) const {
 }
 
 bool validate_card_transition(const CardReadView& state, const core::Transaction& tx,
-                              std::string_view* error) {
+                              std::string_view* error, bool enforce_hardening) {
     const auto reject = [error](std::string_view reason) {
         if (error) *error = reason;
         return false;
@@ -82,6 +82,9 @@ bool validate_card_transition(const CardReadView& state, const core::Transaction
     if (tx.type == core::TransactionType::CARD_PROGRAM_DEFINE) {
         if (state.get_program(tx.card_program_id, program)) {
             return reject("CARD_PROGRAM_DEFINE already exists");
+        }
+        if (enforce_hardening && !has_issuer_input) {
+            return reject("CARD_PROGRAM_DEFINE requires card_issuer authorization input");
         }
         if (!policy_is_authorized(
                 tx.card_corporate_policy,

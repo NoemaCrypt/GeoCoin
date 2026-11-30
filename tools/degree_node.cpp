@@ -302,14 +302,18 @@ int main(int argc, char** argv) {
         std::string rpc_bind = "127.0.0.1";
         std::string rpc_user;
         std::string rpc_pass;
+        geocoin::utils::ScopedContainerCleanser<std::string> rpcPassCleanser(rpc_pass);
         std::string rpc_pass_file;
         std::string rpc_miner_user;
         std::string rpc_miner_pass;
+        geocoin::utils::ScopedContainerCleanser<std::string> rpcMinerPassCleanser(rpc_miner_pass);
         std::string rpc_miner_pass_file;
         std::string rpc_readonly_user;
         std::string rpc_readonly_pass;
+        geocoin::utils::ScopedContainerCleanser<std::string> rpcReadonlyPassCleanser(rpc_readonly_pass);
         std::string rpc_readonly_pass_file;
         std::string wallet_password;
+        geocoin::utils::ScopedContainerCleanser<std::string> walletPasswordCleanser(wallet_password);
         std::string wallet_password_file;
         std::string audit_log_path;
         bool rpc_pass_from_cli = false;

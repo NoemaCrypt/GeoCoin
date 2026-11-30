@@ -8,8 +8,12 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <exception>
+#include <functional>
 #include <limits>
+#include <mutex>
 #include <set>
 #include <thread>
 #include <vector>
@@ -23,9 +27,119 @@ bool transaction_requires_basic_signature(const core::Transaction& tx) {
            tx.type != core::TransactionType::STANDARD;
 }
 
+namespace {
+
+// Bounded reusable worker pool for Falcon-512 block signature verification so
+// concurrent block submissions cannot spawn unbounded OS threads.
+class SignatureVerifyPool {
+public:
+    SignatureVerifyPool() {
+        const unsigned hw = std::thread::hardware_concurrency();
+        const unsigned count = std::max(2u, std::min(hw == 0 ? 4u : hw, 8u));
+        workers_.reserve(count);
+        for (unsigned i = 0; i < count; ++i) {
+            workers_.emplace_back([this]() { worker_loop(); });
+        }
+    }
+
+    ~SignatureVerifyPool() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stopping_ = true;
+        }
+        cv_.notify_all();
+        for (auto& w : workers_) {
+            if (w.joinable()) {
+                w.join();
+            }
+        }
+    }
+
+    void run_batch(size_t item_count, const std::function<void(size_t)>& fn) {
+        if (item_count <= 1) {
+            for (size_t i = 0; i < item_count; ++i) {
+                fn(i);
+            }
+            return;
+        }
+        std::atomic<size_t> next{0};
+        std::atomic<size_t> remaining{item_count};
+        std::mutex done_mutex;
+        std::condition_variable done_cv;
+
+        const size_t tasks = std::min(item_count, workers_.size());
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            for (size_t t = 0; t < tasks; ++t) {
+                jobs_.push_back([&]() {
+                    while (true) {
+                        const size_t idx = next.fetch_add(1, std::memory_order_relaxed);
+                        if (idx >= item_count) {
+                            return;
+                        }
+                        fn(idx);
+                        if (remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                            std::lock_guard<std::mutex> dl(done_mutex);
+                            done_cv.notify_one();
+                        }
+                    }
+                });
+            }
+        }
+        cv_.notify_all();
+
+        // Caller also participates so nested/re-entrant or saturated calls never deadlock.
+        while (true) {
+            const size_t idx = next.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= item_count) {
+                break;
+            }
+            fn(idx);
+            if (remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                std::lock_guard<std::mutex> dl(done_mutex);
+                done_cv.notify_one();
+            }
+        }
+
+        std::unique_lock<std::mutex> dl(done_mutex);
+        done_cv.wait(dl, [&]() { return remaining.load(std::memory_order_acquire) == 0; });
+    }
+
+private:
+    void worker_loop() {
+        while (true) {
+            std::function<void()> job;
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                cv_.wait(lock, [this]() { return stopping_ || !jobs_.empty(); });
+                if (stopping_ && jobs_.empty()) {
+                    return;
+                }
+                job = std::move(jobs_.front());
+                jobs_.pop_front();
+            }
+            job();
+        }
+    }
+
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::deque<std::function<void()>> jobs_;
+    std::vector<std::thread> workers_;
+    bool stopping_{false};
+};
+
+SignatureVerifyPool& shared_verify_pool() {
+    static SignatureVerifyPool pool;
+    return pool;
+}
+
+} // namespace
+
 void verify_basic_signatures(
     const std::vector<core::Transaction>& transactions,
-    std::vector<uint8_t>& verified
+    std::vector<uint8_t>& verified,
+    bool require_canonical
 ) {
     verified.assign(transactions.size(), 1);
     std::vector<size_t> pending;
@@ -37,36 +151,15 @@ void verify_basic_signatures(
     }
     if (pending.size() <= 1) {
         for (const size_t index : pending) {
-            verified[index] = transactions[index].verify() ? 1 : 0;
+            verified[index] = transactions[index].verify(require_canonical) ? 1 : 0;
         }
         return;
     }
 
-    const unsigned workers = std::max(
-        1u,
-        std::min(
-            static_cast<unsigned>(pending.size()),
-            std::thread::hardware_concurrency()
-        )
-    );
-    std::atomic<size_t> next{0};
-    std::vector<std::thread> pool;
-    pool.reserve(workers);
-    for (unsigned worker = 0; worker < workers; ++worker) {
-        pool.emplace_back([&]() {
-            while (true) {
-                const size_t job = next.fetch_add(1, std::memory_order_relaxed);
-                if (job >= pending.size()) {
-                    return;
-                }
-                const size_t index = pending[job];
-                verified[index] = transactions[index].verify() ? 1 : 0;
-            }
-        });
-    }
-    for (auto& thread : pool) {
-        thread.join();
-    }
+    shared_verify_pool().run_batch(pending.size(), [&](size_t job_idx) {
+        const size_t tx_index = pending[job_idx];
+        verified[tx_index] = transactions[tx_index].verify(require_canonical) ? 1 : 0;
+    });
 }
 
 bool check_block(
@@ -139,21 +232,12 @@ bool check_block(
         }
     }
 
-    std::vector<uint8_t> signatures_ok;
-    if (mode == ValidationMode::FULL) {
-        verify_basic_signatures(block.transactions, signatures_ok);
-    }
-
-    // Проверяем все транзакции. Синтаксис и первая ошибка остаются в порядке блока.
+    // Run cheap transaction syntax, angle-package, and Merkle/witness commitment
+    // checks BEFORE expensive Falcon-512 signature verification so syntactically
+    // invalid or tampered blocks cannot amplify verification CPU.
     for (size_t i = 0; i < block.transactions.size(); ++i) {
-        const auto& tx = block.transactions[i];
-        if (!check_transaction(tx, state)) {
+        if (!check_transaction(block.transactions[i], state)) {
             return false;
-        }
-        if (mode == ValidationMode::FULL &&
-            transaction_requires_basic_signature(tx) &&
-            signatures_ok[i] == 0) {
-            return state.invalid(RejectCode::INVALID, "bad-txns-signature", "transaction signature failed");
         }
     }
 
@@ -182,6 +266,21 @@ bool check_block(
         );
     }
 
+    if (mode == ValidationMode::FULL) {
+        // check_block() is height-unaware so historical blocks below
+        // transaction_hardening_activation_height() must stay verifiable here.
+        // Canonical encoding is enforced for blocks >= activation in
+        // contextual_check_block() and ChainState::apply_block().
+        std::vector<uint8_t> signatures_ok;
+        verify_basic_signatures(block.transactions, signatures_ok, /*require_canonical=*/false);
+        for (size_t i = 0; i < block.transactions.size(); ++i) {
+            if (transaction_requires_basic_signature(block.transactions[i]) &&
+                signatures_ok[i] == 0) {
+                return state.invalid(RejectCode::INVALID, "bad-txns-signature", "transaction signature failed");
+            }
+        }
+    }
+
     return true;
 }
 
@@ -203,6 +302,15 @@ bool check_block_transaction_hardening(
         if (!is_revoke_delegation_change_standard(tx)) {
             return state.invalid(RejectCode::INVALID, "bad-revoke-delegation",
                 "REVOKE_DELEGATION change is dust or carries a script");
+        }
+        if (core::is_multisig_family_type(tx.type)) {
+            for (const auto& w : tx.witnesses) {
+                if (!w.public_key.empty() || !w.signature.empty() ||
+                    w.public_key_hash != Hash256{}) {
+                    return state.invalid(RejectCode::INVALID, "bad-txns-unexpected-witness",
+                        "multisig-family transaction must not carry witness records");
+                }
+            }
         }
     }
     return true;

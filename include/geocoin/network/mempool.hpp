@@ -40,6 +40,9 @@ struct MempoolEntry {
     size_t size;                                // Размер транзакции в байтах
     // Reserved at admission; the referenced proof may disappear during a reorg.
     Amount delegation_debit = 0;
+    // Sidechain ids and deposit-backed fees reserved by this entry at admission.
+    std::vector<Hash256> sidechain_ids;
+    std::vector<std::pair<Hash256, Amount>> sidechain_deposit_fees;
 };
 
 /**
@@ -80,6 +83,11 @@ public:
     // flood than a real multisig package. Cap them tighter and evict them
     // first so an in-progress package is not aged out of the 4096 pool.
     static constexpr size_t kMaxUnclaimedAngleCommitments = 1024;
+    // Bounded pending quotas for input-free / deposit-backed sidechain transactions
+    // so a single sidechain deposit or committee cannot flood or flush the mempool.
+    static constexpr size_t kMaxPendingSidechainTxs = 256;
+    static constexpr size_t kMaxPendingSidechainTxsPerSidechain = 8;
+    static constexpr size_t kMaxPendingCommitteeUpdatesPerSidechain = 1;
 
     Mempool(std::shared_ptr<state::ChainState> chain_state);
     FeeEstimator& fee_estimator() { return fee_estimator_; }
@@ -314,6 +322,12 @@ private:
     // delegation_proof_txid(hex) -> сумма(amount_spent) по иерархическим тратам в мемпуле.
     // Это предотвращает принятие нескольких ожидающих трат, которые вместе превышают max_total_delegated.
     std::unordered_map<std::string, Amount> mempool_delegation_spent_;
+
+    // Sidechain mempool quotas and pending deposit-backed fee accounting.
+    size_t pending_sidechain_tx_count_ = 0;
+    std::unordered_map<Hash256, size_t, MempoolHash256Hasher> pending_sidechain_txs_by_id_;
+    std::unordered_map<Hash256, size_t, MempoolHash256Hasher> pending_committee_updates_by_id_;
+    std::unordered_map<Hash256, Amount, MempoolHash256Hasher> pending_sidechain_fees_by_id_;
 
     size_t max_size_;                           // Максимальный размер в байтах
     size_t current_size_;                       // Текущий размер в байтах
