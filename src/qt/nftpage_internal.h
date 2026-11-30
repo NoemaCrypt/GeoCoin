@@ -240,9 +240,9 @@ static QString elideMiddle(const QFontMetrics& fm, const QString& text, int maxW
     const QString ell = QStringLiteral("…");
     int left = 0;
     int right = text.size();
-    QString best = text;
-    while (left < right) {
-        int keep = (right - left) / 2;
+    QString best = ell;
+    while (left <= right) {
+        const int keep = left + (right - left) / 2;
         const int leftCount = keep / 2;
         const int rightCount = keep - leftCount;
         const QString candidate = text.left(leftCount) + ell + text.right(rightCount);

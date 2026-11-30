@@ -1,13 +1,17 @@
 #include "libgeo/libgeo.h"
 
+#include "geocoin/consensus/consensus.hpp"
 #include "geocoin/crypto/addresses.hpp"
 #include "geocoin/crypto/geo_area.hpp"
 #include "geocoin/crypto/signatures.hpp"
 #include "geocoin/core/transaction.hpp"
+#include "geocoin/utils/secure_memory.hpp"
 #include "geocoin/wallet/multisig.hpp"
 
 #include <cstring>
 #include <exception>
+#include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -87,6 +91,7 @@ geo_status_t geo_derive_address_from_private_key(
         }
 
         geocoin::bytes sk(private_key, private_key + private_key_len);
+        geocoin::utils::ScopedContainerCleanser<geocoin::bytes> sk_cleanser(sk);
         geocoin::Address address;
         if (!geocoin::crypto::derive_identity_address_from_private_key(sk, address)) {
             return set_error(GEO_ERR_CRYPTO, "derive_identity_address_from_private_key failed");
@@ -123,6 +128,7 @@ geo_status_t geo_sign_digest32_recoverable(
         }
 
         geocoin::bytes sk(private_key, private_key + private_key_len);
+        geocoin::utils::ScopedContainerCleanser<geocoin::bytes> sk_cleanser(sk);
         const geocoin::Signature sig = geocoin::crypto::sign_recoverable_message(msg_hash, sk);
 
         if (sig.empty()) {
@@ -153,6 +159,9 @@ geo_status_t geo_verify_signed_message(
         if (msg32 == nullptr || signature == nullptr || is_valid == nullptr) {
             return set_error(GEO_ERR_INVALID_ARG, "msg32/signature/is_valid is null");
         }
+        if (signature_len > geocoin::consensus::params::MAX_SIGNATURE_SIZE) {
+            return set_error(GEO_ERR_INVALID_ARG, "signature exceeds maximum allowed size");
+        }
 
         geocoin::Hash256 msg_hash;
         if (!load_hash32(msg32, msg_hash)) {
@@ -180,6 +189,9 @@ geo_status_t geo_recover_signer_address(
         g_last_error.clear();
         if (msg32 == nullptr || signature == nullptr || address_out == nullptr) {
             return set_error(GEO_ERR_INVALID_ARG, "msg32/signature/address_out is null");
+        }
+        if (signature_len > geocoin::consensus::params::MAX_SIGNATURE_SIZE) {
+            return set_error(GEO_ERR_INVALID_ARG, "signature exceeds maximum allowed size");
         }
 
         geocoin::Hash256 msg_hash;
@@ -213,8 +225,12 @@ geo_status_t geo_multisig_create(
         if (participant_addresses == nullptr || multisig_address_out == nullptr) {
             return set_error(GEO_ERR_INVALID_ARG, "participant_addresses/multisig_address_out is null");
         }
+        if (m < 1 || n < m || n > 15) {
+            return set_error(GEO_ERR_INVALID_ARG, "invalid multisig threshold (require 1 <= m <= n <= 15)");
+        }
 
         std::vector<geocoin::Address> participants;
+        std::set<std::string> seen_participants;
         participants.reserve(n);
         for (uint8_t i = 0; i < n; ++i) {
             const char* p = participant_addresses[i];
@@ -222,8 +238,12 @@ geo_status_t geo_multisig_create(
                 return set_error(GEO_ERR_INVALID_ARG, "participant address is null");
             }
             geocoin::Address addr(p);
-            if (!geocoin::crypto::verify_address(addr)) {
+            if (!geocoin::crypto::verify_address(addr) ||
+                geocoin::wallet::is_multisig_address(addr.str())) {
                 return set_error(GEO_ERR_INVALID_ADDRESS, "participant address is invalid");
+            }
+            if (!seen_participants.insert(addr.str()).second) {
+                return set_error(GEO_ERR_INVALID_ARG, "duplicate participant address");
             }
             participants.push_back(addr);
         }
@@ -269,6 +289,9 @@ geo_status_t geo_tx_hash_from_raw(
         if (raw_tx == nullptr || out_tx_hash32 == nullptr) {
             return set_error(GEO_ERR_INVALID_ARG, "raw_tx/out_tx_hash32 is null");
         }
+        if (raw_tx_len > geocoin::consensus::params::MAX_TX_SIZE) {
+            return set_error(GEO_ERR_INVALID_ARG, "raw_tx exceeds maximum allowed transaction size");
+        }
 
         geocoin::bytes raw(raw_tx, raw_tx + raw_tx_len);
         const geocoin::Hash256 h = geocoin::core::Transaction::canonical_hash_from_serialized(raw);
@@ -302,6 +325,7 @@ geo_status_t geo_tx_sign_input(
         geocoin::Hash256 tx_hash{};
         std::memcpy(tx_hash.data(), tx_hash32, tx_hash.size());
         geocoin::bytes sk(private_key, private_key + private_key_len);
+        geocoin::utils::ScopedContainerCleanser<geocoin::bytes> sk_cleanser(sk);
         const geocoin::Signature sig = geocoin::crypto::sign_transaction_input(
             tx_hash,
             static_cast<size_t>(input_index),
@@ -337,6 +361,9 @@ geo_status_t geo_tx_verify_input_signature(
         if (tx_hash32 == nullptr || signature == nullptr || is_valid == nullptr) {
             return set_error(GEO_ERR_INVALID_ARG, "tx_hash32/signature/is_valid is null");
         }
+        if (signature_len > geocoin::consensus::params::MAX_SIGNATURE_SIZE) {
+            return set_error(GEO_ERR_INVALID_ARG, "signature exceeds maximum allowed size");
+        }
 
         geocoin::Hash256 tx_hash{};
         std::memcpy(tx_hash.data(), tx_hash32, tx_hash.size());
@@ -367,6 +394,9 @@ geo_status_t geo_tx_recover_input_signer_address(
         g_last_error.clear();
         if (tx_hash32 == nullptr || signature == nullptr || address_out == nullptr) {
             return set_error(GEO_ERR_INVALID_ARG, "tx_hash32/signature/address_out is null");
+        }
+        if (signature_len > geocoin::consensus::params::MAX_SIGNATURE_SIZE) {
+            return set_error(GEO_ERR_INVALID_ARG, "signature exceeds maximum allowed size");
         }
 
         geocoin::Hash256 tx_hash{};
@@ -418,15 +448,17 @@ geo_status_t geo_tx_deserialize(
         if (raw_tx == nullptr || tx_out == nullptr) {
             return set_error(GEO_ERR_INVALID_ARG, "raw_tx/tx_out is null");
         }
+        if (raw_tx_len > geocoin::consensus::params::MAX_TX_SIZE) {
+            return set_error(GEO_ERR_INVALID_ARG, "raw_tx exceeds maximum allowed transaction size");
+        }
         geocoin::bytes raw(raw_tx, raw_tx + raw_tx_len);
         size_t offset = 0;
-        auto* out = new geo_tx_t();
+        auto out = std::make_unique<geo_tx_t>();
         out->tx = geocoin::core::Transaction::deserialize(raw, offset);
         if (offset != raw.size()) {
-            delete out;
             return set_error(GEO_ERR_INVALID_ARG, "raw_tx has trailing bytes");
         }
-        *tx_out = out;
+        *tx_out = out.release();
         return GEO_OK;
     } catch (const std::exception& e) {
         return set_error(GEO_ERR_INVALID_ARG, e.what());
@@ -475,8 +507,12 @@ geo_status_t geo_tx_set_header(
         if (tx == nullptr) {
             return set_error(GEO_ERR_INVALID_ARG, "tx is null");
         }
+        const auto tx_type = static_cast<geocoin::core::TransactionType>(type);
+        if (!geocoin::core::is_known_transaction_type(tx_type)) {
+            return set_error(GEO_ERR_INVALID_ARG, "unknown transaction type");
+        }
         tx->tx.version = version;
-        tx->tx.type = static_cast<geocoin::core::TransactionType>(type);
+        tx->tx.type = tx_type;
         tx->tx.timestamp = timestamp;
         tx->tx.lock_time = lock_time;
         return GEO_OK;
@@ -497,6 +533,9 @@ geo_status_t geo_tx_add_input(
         g_last_error.clear();
         if (tx == nullptr || prev_tx_hash32 == nullptr) {
             return set_error(GEO_ERR_INVALID_ARG, "tx/prev_tx_hash32 is null");
+        }
+        if (tx->tx.inputs.size() >= geocoin::consensus::params::MAX_TX_INPUTS) {
+            return set_error(GEO_ERR_INVALID_ARG, "transaction input limit exceeded");
         }
         geocoin::core::TxInput in;
         std::memcpy(in.prev_tx_hash.data(), prev_tx_hash32, in.prev_tx_hash.size());
@@ -520,6 +559,12 @@ geo_status_t geo_tx_add_output(
         g_last_error.clear();
         if (tx == nullptr || address == nullptr) {
             return set_error(GEO_ERR_INVALID_ARG, "tx/address is null");
+        }
+        if (value < 0 || value > 21000000LL * geocoin::COIN) {
+            return set_error(GEO_ERR_INVALID_ARG, "output value out of range");
+        }
+        if (tx->tx.outputs.size() >= geocoin::consensus::params::MAX_TX_OUTPUTS) {
+            return set_error(GEO_ERR_INVALID_ARG, "transaction output limit exceeded");
         }
         geocoin::Address out_addr(address);
         if (!geocoin::crypto::verify_address(out_addr)) {
@@ -547,6 +592,9 @@ geo_status_t geo_tx_set_input_signature(
         g_last_error.clear();
         if (tx == nullptr || signature == nullptr) {
             return set_error(GEO_ERR_INVALID_ARG, "tx/signature is null");
+        }
+        if (signature_len > geocoin::consensus::params::MAX_SIGNATURE_SIZE) {
+            return set_error(GEO_ERR_INVALID_ARG, "signature exceeds maximum allowed size");
         }
         if (input_index >= tx->tx.inputs.size()) {
             return set_error(GEO_ERR_INVALID_ARG, "input_index out of range");
@@ -581,6 +629,7 @@ geo_status_t geo_tx_sign_input_inplace(
             return set_error(GEO_ERR_INVALID_ARG, "input_index out of range");
         }
         geocoin::bytes sk(private_key, private_key + private_key_len);
+        geocoin::utils::ScopedContainerCleanser<geocoin::bytes> sk_cleanser(sk);
         tx->tx.sign_input(static_cast<size_t>(input_index), sk);
         return GEO_OK;
     } catch (const std::exception& e) {

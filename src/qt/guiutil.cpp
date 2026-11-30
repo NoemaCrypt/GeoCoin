@@ -945,6 +945,7 @@ QMessageBox::StandardButton showStyledMessageBox(
         msgBox.setDefaultButton(defaultButton);
     }
     msgBox.setStyleSheet(messageBoxStyleSheet(currentTheme()));
+#ifdef GEOCOIN_ENABLE_GUI_TEST_HOOKS
     const QByteArray autoClosePath = qgetenv("GEOCOIN_GUI_TEST_AUTOCLOSE");
     if (!autoClosePath.isEmpty()) {
         QFile record(QString::fromUtf8(autoClosePath));
@@ -956,6 +957,7 @@ QMessageBox::StandardButton showStyledMessageBox(
         }
         return defaultButton == QMessageBox::NoButton ? QMessageBox::Ok : defaultButton;
     }
+#endif
     return static_cast<QMessageBox::StandardButton>(msgBox.exec());
 }
 

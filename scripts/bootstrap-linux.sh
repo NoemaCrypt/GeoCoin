@@ -242,9 +242,11 @@ cuda_repo_id() {
 }
 
 install_cuda_toolkit() {
-  local repo_id tmp_deb
+  local repo_id tmp_dir tmp_deb
   repo_id="$(cuda_repo_id)" || die "CUDA auto-install is unsupported on ${PRETTY_NAME:-$OS_ID $OS_VERSION}"
-  tmp_deb="/tmp/cuda-keyring_1.1-1_all.deb"
+  tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/geocoin-cuda.XXXXXX")"
+  trap 'rm -rf "$tmp_dir"' RETURN
+  tmp_deb="${tmp_dir}/cuda-keyring_1.1-1_all.deb"
   log "installing CUDA toolkit package ${CUDA_TOOLKIT_PACKAGE} from NVIDIA ${repo_id} repo"
   run curl -fsSL -o "$tmp_deb" "https://developer.download.nvidia.com/compute/cuda/repos/${repo_id}/x86_64/cuda-keyring_1.1-1_all.deb"
   run_root dpkg -i "$tmp_deb"

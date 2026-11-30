@@ -3,12 +3,29 @@ project(libgeo VERSION 0.1.0 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
-set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 option(LIBGEO_BUILD_SHARED "Build shared libgeo" ON)
 option(LIBGEO_BUILD_STATIC "Build static libgeo" OFF)
+option(LIBGEO_HARDEN_BUILD "Enable compiler and linker hardening flags for libgeo" ON)
+
+if(LIBGEO_HARDEN_BUILD AND UNIX AND NOT APPLE AND
+   CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    add_compile_options(
+        $<$<COMPILE_LANGUAGE:C>:-fstack-protector-strong>
+        $<$<COMPILE_LANGUAGE:CXX>:-fstack-protector-strong>
+    )
+    add_compile_definitions(
+        $<$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>,$<CONFIG:MinSizeRel>>:_FORTIFY_SOURCE=2>
+    )
+    add_link_options(
+        -Wl,-z,relro
+        -Wl,-z,now
+        -Wl,-z,noexecstack
+    )
+endif()
 
 find_package(OpenSSL REQUIRED)
 

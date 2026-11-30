@@ -9,12 +9,23 @@
 
 namespace {
 
+struct ScopedBytesWiper {
+    std::vector<uint8_t>& buf;
+    ~ScopedBytesWiper() {
+        volatile uint8_t* p = buf.data();
+        for (size_t i = 0; i < buf.size(); ++i) {
+            p[i] = 0;
+        }
+    }
+};
+
 std::vector<uint8_t> jbytearray_to_vec(JNIEnv* env, jbyteArray arr) {
     const jsize len = env->GetArrayLength(arr);
-    std::vector<uint8_t> out(static_cast<size_t>(len));
-    if (len > 0) {
-        env->GetByteArrayRegion(arr, 0, len, reinterpret_cast<jbyte*>(out.data()));
+    if (len <= 0) {
+        return {};
     }
+    std::vector<uint8_t> out(static_cast<size_t>(len));
+    env->GetByteArrayRegion(arr, 0, len, reinterpret_cast<jbyte*>(out.data()));
     return out;
 }
 
@@ -73,6 +84,7 @@ Java_com_geocoin_libgeo_LibGeo_nativeDeriveAddressFromPrivateKey(JNIEnv* env, jc
     }
 
     std::vector<uint8_t> pk = jbytearray_to_vec(env, private_key);
+    ScopedBytesWiper pk_wiper{pk};
     char out[LIBGEO_ADDRESS_MAX_LEN] = {0};
 
     const geo_status_t st = geo_derive_address_from_private_key(pk.data(), pk.size(), out, sizeof(out));
@@ -96,6 +108,7 @@ Java_com_geocoin_libgeo_LibGeo_nativeSignDigest32Recoverable(
 
     std::vector<uint8_t> msg = jbytearray_to_vec(env, digest32);
     std::vector<uint8_t> pk = jbytearray_to_vec(env, private_key);
+    ScopedBytesWiper pk_wiper{pk};
     if (msg.size() != 32) {
         return nullptr;
     }
@@ -174,7 +187,7 @@ Java_com_geocoin_libgeo_LibGeo_nativeMultisigCreate(
     jint n,
     jobjectArray participants
 ) {
-    if (participants == nullptr) {
+    if (participants == nullptr || m < 1 || n < m || n > 15) {
         return nullptr;
     }
 
@@ -262,12 +275,13 @@ Java_com_geocoin_libgeo_LibGeo_nativeTxSignInput(
     jlong input_index,
     jbyteArray private_key
 ) {
-    if (tx_hash32 == nullptr || private_key == nullptr) {
+    if (tx_hash32 == nullptr || private_key == nullptr || input_index < 0) {
         return nullptr;
     }
 
     std::vector<uint8_t> hash = jbytearray_to_vec(env, tx_hash32);
     std::vector<uint8_t> pk = jbytearray_to_vec(env, private_key);
+    ScopedBytesWiper pk_wiper{pk};
     if (hash.size() != 32) {
         return nullptr;
     }
@@ -297,7 +311,7 @@ Java_com_geocoin_libgeo_LibGeo_nativeTxVerifyInputSignature(
     jlong input_index,
     jbyteArray signature
 ) {
-    if (tx_hash32 == nullptr || signature == nullptr) {
+    if (tx_hash32 == nullptr || signature == nullptr || input_index < 0) {
         return JNI_FALSE;
     }
     std::vector<uint8_t> hash = jbytearray_to_vec(env, tx_hash32);
@@ -325,7 +339,7 @@ Java_com_geocoin_libgeo_LibGeo_nativeTxRecoverInputSignerAddress(
     jlong input_index,
     jbyteArray signature
 ) {
-    if (tx_hash32 == nullptr || signature == nullptr) {
+    if (tx_hash32 == nullptr || signature == nullptr || input_index < 0) {
         return nullptr;
     }
     std::vector<uint8_t> hash = jbytearray_to_vec(env, tx_hash32);

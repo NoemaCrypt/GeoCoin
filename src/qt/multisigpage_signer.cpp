@@ -50,6 +50,9 @@ void MultisigPage::onSignCommitment()
     emit requestCommitmentSign(
         signerDraftEdit_->toPlainText(), source, keyPath,
         broadcastCheck_ && broadcastCheck_->isChecked());
+    if (sourceId == 2 && manualKeyEdit_) {
+        manualKeyEdit_->clear();
+    }
 }
 
 void MultisigPage::updateSignerState()
@@ -286,6 +289,7 @@ QGroupBox* MultisigPage::buildSignerKeyBox()
 
     manualKeyEdit_ = new QLineEdit(box);
     manualKeyEdit_->setPlaceholderText(tr("a1b2c3d4…"));
+    manualKeyEdit_->setEchoMode(QLineEdit::Password);
     manualKeyEdit_->setEnabled(false);
 
     connect(keySourceButtons_, QOverload<int>::of(&QButtonGroup::idClicked),

@@ -10,6 +10,10 @@ notary_key_id="${GEOCOIN_MACOS_NOTARY_KEY_ID:-}"
 notary_issuer="${GEOCOIN_MACOS_NOTARY_ISSUER:-}"
 
 if [[ -z "$identity$certificate$password$notary_key$notary_key_id$notary_issuer" ]]; then
+  if [[ "${GITHUB_EVENT_NAME:-}" == "push" && "${GEOCOIN_ALLOW_ADHOC_MACOS_RELEASE:-0}" != "1" ]]; then
+    echo "Refusing silent ad-hoc macOS signing on a tagged release. Configure GEOCOIN_MACOS_* secrets or explicitly set GEOCOIN_ALLOW_ADHOC_MACOS_RELEASE=1." >&2
+    exit 1
+  fi
   echo "Using ad-hoc signatures for this macOS build."
   exit 0
 fi

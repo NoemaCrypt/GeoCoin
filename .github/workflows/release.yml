@@ -443,5 +443,11 @@ jobs:
           fi
 
           # Publication is the final state change. Any earlier failure leaves a
-          # draft that is not visible as a completed release.
-          gh release edit "$UPLOAD_TAG" --draft=false
+          # draft that is not visible as a completed release. Manual
+          # workflow_dispatch runs intentionally remain in draft state so test
+          # builds never publish live releases unexpectedly.
+          if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
+            gh release edit "$UPLOAD_TAG" --draft=false
+          else
+            echo "Keeping workflow_dispatch release $UPLOAD_TAG in draft state."
+          fi

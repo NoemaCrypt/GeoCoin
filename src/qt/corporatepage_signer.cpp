@@ -323,6 +323,9 @@ void CorporatePage::onSignCommitment()
         source,
         keyData,
         broadcastCheck_->isChecked());
+    if (source == "manual" && manualKeyEdit_) {
+        manualKeyEdit_->clear();
+    }
 }
 
 // ============================================================================
