@@ -92,6 +92,16 @@ void RPCServer::register_wallet_sidechain_checkpoint_batch_methods() {
                         throw RPCException(RPC_INVALID_PARAMETER, "item.committee_id должен быть 32-байт hex");
                     }
                 }
+                if (v.contains("metadata")) {
+                    if (!v["metadata"].is_string()) {
+                        throw RPCException(RPC_INVALID_PARAMETER, "item.metadata must be a string");
+                    }
+                    const std::string meta = v["metadata"].get<std::string>();
+                    if (meta.size() > consensus::params::MAX_BATCH_CHECKPOINT_METADATA) {
+                        throw RPCException(RPC_INVALID_PARAMETER, "item.metadata слишком большой");
+                    }
+                    item.metadata.assign(meta.begin(), meta.end());
+                }
                 if (v.contains("proof_hex")) {
                     if (!v["proof_hex"].is_string()) {
                         throw RPCException(RPC_INVALID_PARAMETER, "proof_hex must be a string");
@@ -122,8 +132,13 @@ void RPCServer::register_wallet_sidechain_checkpoint_batch_methods() {
                     if (!version_provided) {
                         item.version = entry.checkpoint_version;
                     }
-                    if (item.version != entry.checkpoint_version) {
-                        throw RPCException(RPC_INVALID_PARAMETER, "item.version должен совпадать с версией sidechain");
+                    const bool v1_ok = item.version == entry.checkpoint_version &&
+                        item.metadata.empty();
+                    const bool v3_ok = entry.kind == core::SidechainKind::ACCOUNTING &&
+                        entry.checkpoint_version == consensus::params::ACCOUNTING_CHECKPOINT_VERSION &&
+                        item.version == consensus::params::ACCOUNTING_CHECKPOINT_VERSION_V3;
+                    if (!v1_ok && !v3_ok) {
+                        throw RPCException(RPC_INVALID_PARAMETER, "item.version несовместим с версией sidechain (v1 = без metadata, v3 = accounting + metadata)");
                     }
                     if (entry.kind == core::SidechainKind::FINANCIAL &&
                         (entry.checkpoint_policy_id != consensus::params::FINANCIAL_CHECKPOINT_POLICY_ID ||
@@ -160,8 +175,13 @@ void RPCServer::register_wallet_sidechain_checkpoint_batch_methods() {
                 }
 
                 if (item.version != consensus::params::FINANCIAL_CHECKPOINT_VERSION &&
-                    item.version != consensus::params::ACCOUNTING_CHECKPOINT_VERSION) {
+                    item.version != consensus::params::ACCOUNTING_CHECKPOINT_VERSION &&
+                    item.version != consensus::params::ACCOUNTING_CHECKPOINT_VERSION_V3) {
                     throw RPCException(RPC_INVALID_PARAMETER, "Неподдерживаемая версия checkpoint");
+                }
+                if (item.version != consensus::params::ACCOUNTING_CHECKPOINT_VERSION_V3 &&
+                    !item.metadata.empty()) {
+                    throw RPCException(RPC_INVALID_PARAMETER, "metadata допустима только в версии 3 (accounting)");
                 }
                 if (item.proof.empty()) {
                     throw RPCException(RPC_INVALID_PARAMETER, "proof_hex обязателен для checkpoint");

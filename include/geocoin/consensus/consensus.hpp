@@ -99,6 +99,10 @@ namespace params {
     constexpr uint8_t FINANCIAL_CHECKPOINT_VERSION = 2;
     constexpr uint8_t ACCOUNTING_CHECKPOINT_POLICY_ID = 3;
     constexpr uint8_t ACCOUNTING_CHECKPOINT_VERSION = 1;
+    // Версия 3 = accounting checkpoint с метаданными реестра (varbytes в
+    // payload; подписывается комитетом). Совместима с реестрами версии 1.
+    constexpr uint8_t ACCOUNTING_CHECKPOINT_VERSION_V3 = 3;
+    constexpr size_t MAX_BATCH_CHECKPOINT_METADATA = 512;
     constexpr size_t MAX_SIDECHAIN_COMMITTEE_MEMBERS = 64;
     constexpr size_t MAX_SIDECHAIN_COMMITTEE_SIGNATURES = 128;
     constexpr size_t MAX_BATCH_SIDECHAIN_CHECKPOINTS = 256;

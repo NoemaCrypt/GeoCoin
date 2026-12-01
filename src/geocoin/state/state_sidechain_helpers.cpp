@@ -39,11 +39,18 @@ bool verify_checkpoint_for_registry(
                );
     }
     if (entry.kind == core::SidechainKind::ACCOUNTING) {
+        // Версия 3 = совместимый апгрейд реестра версии 1: тот же SCA1-proof,
+        // но в подписываемый payload добавлены метаданные реестра.
+        const bool legacy_v1 = item.version ==
+            consensus::params::ACCOUNTING_CHECKPOINT_VERSION;
+        const bool meta_v3 = item.version ==
+            consensus::params::ACCOUNTING_CHECKPOINT_VERSION_V3;
         return entry.checkpoint_policy_id ==
                    consensus::params::ACCOUNTING_CHECKPOINT_POLICY_ID &&
                entry.checkpoint_version ==
                    consensus::params::ACCOUNTING_CHECKPOINT_VERSION &&
-               item.version == consensus::params::ACCOUNTING_CHECKPOINT_VERSION &&
+               (legacy_v1 || meta_v3) &&
+               (legacy_v1 ? item.metadata.empty() : true) &&
                consensus::sidechain_checkpoint::verify_accounting_v1(
                    item,
                    entry.accounting_schema_hash

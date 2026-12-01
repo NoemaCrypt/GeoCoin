@@ -35,6 +35,13 @@ bytes build_sidechain_batch_checkpoint_payload_for_signing(const BatchCheckpoint
     if (!item.proof.empty()) {
         out.insert(out.end(), item.proof.begin(), item.proof.end());
     }
+    // Метаданные входят в подписываемый payload только когда заданы:
+    // payload старых чекпоинтов (v1/v2 без metadata) не меняется.
+    if (!item.metadata.empty()) {
+        const auto meta_len = utils::encode_varint(item.metadata.size());
+        out.insert(out.end(), meta_len.begin(), meta_len.end());
+        out.insert(out.end(), item.metadata.begin(), item.metadata.end());
+    }
     return out;
 }
 
@@ -70,6 +77,11 @@ void append_sidechain_payload(bytes& data, const Transaction& tx) {
             data.insert(data.end(), proof_len.begin(), proof_len.end());
             if (!item.proof.empty()) {
                 data.insert(data.end(), item.proof.begin(), item.proof.end());
+            }
+            if (!item.metadata.empty()) {
+                auto meta_len = utils::encode_varint(item.metadata.size());
+                data.insert(data.end(), meta_len.begin(), meta_len.end());
+                data.insert(data.end(), item.metadata.begin(), item.metadata.end());
             }
         }
         return;
@@ -209,6 +221,18 @@ void read_sidechain_payload(Transaction& tx, const bytes& data, size_t& offset) 
             if (proof_len > 0) {
                 item.proof.assign(data.begin() + offset, data.begin() + offset + proof_len);
                 offset += proof_len;
+            }
+            // Версия 3: за proof следуют метаданные (varbytes, могут быть пустыми).
+            if (item.version == consensus::params::ACCOUNTING_CHECKPOINT_VERSION_V3) {
+                uint64_t meta_len = read_vi();
+                if (meta_len > consensus::params::MAX_BATCH_CHECKPOINT_METADATA) {
+                    throw std::runtime_error("Invalid transaction data: checkpoint metadata too large");
+                }
+                require(meta_len);
+                if (meta_len > 0) {
+                    item.metadata.assign(data.begin() + offset, data.begin() + offset + meta_len);
+                    offset += meta_len;
+                }
             }
             tx.sidechain_batch_checkpoints.push_back(std::move(item));
         }

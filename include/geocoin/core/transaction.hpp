@@ -234,6 +234,8 @@ struct BatchCheckpointItem {
     Hash256 committee_id{};
     std::vector<Signature> committee_signatures;
     bytes proof;                  // Для будущих версий (merkle proof и т.п.)
+    bytes metadata;               // Версия 3: подписанные метаданные реестра
+                                  // (service_url и т.п.), varbytes в payload.
 };
 
 /**

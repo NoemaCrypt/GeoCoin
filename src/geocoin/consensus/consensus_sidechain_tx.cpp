@@ -48,8 +48,17 @@ bool check_sidechain_transaction(
                 return state.invalid(RejectCode::INVALID, "bad-sidechain-batch", "checkpoint_height too large");
             }
             if (item.version != params::FINANCIAL_CHECKPOINT_VERSION &&
-                item.version != params::ACCOUNTING_CHECKPOINT_VERSION) {
+                item.version != params::ACCOUNTING_CHECKPOINT_VERSION &&
+                item.version != params::ACCOUNTING_CHECKPOINT_VERSION_V3) {
                 return state.invalid(RejectCode::INVALID, "bad-sidechain-batch", "Unsupported checkpoint version");
+            }
+            if (item.metadata.size() > params::MAX_BATCH_CHECKPOINT_METADATA) {
+                return state.invalid(RejectCode::INVALID, "bad-sidechain-batch", "Checkpoint metadata too large");
+            }
+            if (item.version != params::ACCOUNTING_CHECKPOINT_VERSION_V3 &&
+                !item.metadata.empty()) {
+                return state.invalid(RejectCode::INVALID, "bad-sidechain-batch",
+                                     "Checkpoint metadata requires version 3");
             }
             if (item.proof.empty()) {
                 return state.invalid(RejectCode::INVALID, "bad-sidechain-batch", "Checkpoint proof is required");
