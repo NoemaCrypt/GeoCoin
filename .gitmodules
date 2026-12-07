@@ -4,6 +4,3 @@
 [submodule "geographiclib"]
 	path = geographiclib
 	url = https://github.com/geographiclib/geographiclib.git
-[submodule "geocoin_explorer"]
-	path = geocoin_explorer
-	url = git@github.com:NoemaCrypt/geocoin_explorer.git

@@ -2,7 +2,17 @@
 
 This document describes the supported local build paths for this branch and explains what each binary is for.
 
-Initialize both pinned submodules before configuring: `git submodule update --init --recursive`.
+Initialize both pinned submodules (`liboqs`, GeographicLib) before configuring:
+`git submodule update --init --recursive`.
+
+The block explorer frontend is **not** a build dependency and is not a
+submodule: it lives in its own repository, `NoemaCrypt/geocoin_explorer`, and
+is deployed separately at explorer.geocoin.network. The revision this tree was
+last reconciled with is `80826305139e2b8916968080582e6d2aae148fff` (on-chain
+registry metadata, checkpoint v3). Pin the explorer by recording its commit in
+release notes, not by adding it as a submodule — a private submodule in this
+public repository breaks `git submodule update --init --recursive` for anyone
+without access to it.
 NFT/cadastral geodesy uses GeographicLib **2.3.0**, commit
 `849284b9620b2ee4f0b9841b6822c67f9d0fa0c2`. CMake requires that exact clean
 checkout and builds it statically in binary64 precision with strict floating-point
