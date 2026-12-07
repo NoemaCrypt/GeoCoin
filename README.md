@@ -222,6 +222,14 @@ Environment setup is described in the [build guide](docs/build-and-run.md).
 
 Full index: [docs/README.md](docs/README.md).
 
+## License
+
+MIT — see [LICENSE](LICENSE). Copyright (c) 2026 NoemaCrypt.
+
+Third-party components keep their own licenses: `liboqs` and GeographicLib 2.3.0
+are MIT, and the vendored copies of Boost.Geometry, nlohmann/json and RocksDB
+ship with their license texts under `third_party/`.
+
 ## Русский
 
 <p>
@@ -441,3 +449,11 @@ CTest до упаковки. В релиз входят архивы, manifest, 
 | [Эксплуатация](docs/production-mainnet.md) | Настройка и подготовка ноды к запуску |
 
 Полный указатель: [docs/README.md](docs/README.md).
+
+## Лицензия
+
+MIT — см. [LICENSE](LICENSE). Copyright (c) 2026 NoemaCrypt.
+
+Сторонние компоненты сохраняют свои лицензии: `liboqs` и GeographicLib 2.3.0 —
+MIT, тексты лицензий Boost.Geometry, nlohmann/json и RocksDB лежат в
+`third_party/`.
