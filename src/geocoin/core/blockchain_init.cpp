@@ -7,9 +7,6 @@
 #include "geocoin/utils/metrics.hpp"
 
 #include <algorithm>
-#if !defined(GEOCOIN_MACOS_ARM64)
-#include <functional>
-#endif
 #include <iostream>
 #include <vector>
 
@@ -95,9 +92,7 @@ bool Blockchain::initialize() try {
     };
 
     const Height UNSET_HEIGHT = std::numeric_limits<Height>::max();
-#if defined(GEOCOIN_MACOS_ARM64)
     const Hash256 expected_genesis = consensus::Params().get_genesis_hash();
-#endif
 
     for (const auto& record : block_records) {
         if (record.header.get_hash() != record.hash) {
@@ -115,15 +110,7 @@ bool Blockchain::initialize() try {
         index->hash = record.hash;
         index->sequence_id = next_sequence_id_++;
 
-#if defined(GEOCOIN_MACOS_ARM64)
         index->height = UNSET_HEIGHT;
-#else
-        if (record.height != UNSET_HEIGHT) {
-            index->height = record.height;
-        } else if (record.header.prev_block_hash == Hash256{}) {
-            index->height = 0;
-        }
-#endif
         if (record.has_chain_work) {
             index->chain_work = record.chain_work;
         }
@@ -152,10 +139,6 @@ bool Blockchain::initialize() try {
     // Если загруженная цепь имеет неверный genesis, завершаем работу сразу
     // ========================================================================
     if (!block_index_.empty()) {
-#if !defined(GEOCOIN_MACOS_ARM64)
-        Hash256 expected_genesis = consensus::Params().get_genesis_hash();
-#endif
-
         if (block_index_.count(expected_genesis) == 0 && !has_pruned_anchor) {
             std::ostringstream expected;
             for (int i = 0; i < 32; i++) {
@@ -191,7 +174,6 @@ bool Blockchain::initialize() try {
     GEO_LOG_INFO("blockchain", "Linking blocks and checking chain integrity...");
     int orphan_blocks = 0;
 
-#if defined(GEOCOIN_MACOS_ARM64)
     for (auto& [hash, index] : block_index_) {
         if (has_pruned_anchor && hash == pruned_anchor.hash) {
             index->height = pruned_anchor.height;
@@ -237,93 +219,6 @@ bool Blockchain::initialize() try {
             (*it)->height = ++height;
         }
     }
-
-#else
-    for (auto& [hash, index] : block_index_) {
-        const bool is_pruned_anchor =
-            has_pruned_anchor &&
-            hash == pruned_anchor.hash;
-
-        // Находим предыдущий блок (кроме genesis)
-        if (index->header.prev_block_hash != Hash256{}) {
-            if (is_pruned_anchor) {
-                continue;
-            }
-            index->prev = find_block_index(index->header.prev_block_hash);
-            if (!index->prev) {
-                GEO_LOG_ERROR(
-                    "blockchain",
-                    "Block (hash=" << hash_to_string(hash) << ") references unknown prev block: "
-                    << hash_to_string(index->header.prev_block_hash)
-                );
-                orphan_blocks++;
-            }
-        }
-    }
-
-    // Всегда восстанавливаем высоты из графа prev-ссылок. Нельзя доверять
-    // сохраненной высоте: на одной высоте допустимо несколько fork-блоков.
-    for (auto& [hash, index] : block_index_) {
-        (void)hash;
-        index->height = UNSET_HEIGHT;
-    }
-
-    enum class HeightVisit : uint8_t { UNSEEN, VISITING, DONE };
-    std::map<chain::BlockIndex*, HeightVisit> height_visit;
-    bool invalid_height_graph = false;
-    const Hash256 expected_genesis = consensus::Params().get_genesis_hash();
-
-    std::function<Height(chain::BlockIndex*)> compute_height = [&](chain::BlockIndex* idx) -> Height {
-        if (!idx) {
-            return UNSET_HEIGHT;
-        }
-
-        HeightVisit& visit = height_visit[idx];
-        if (visit == HeightVisit::DONE) {
-            return idx->height;
-        }
-        if (visit == HeightVisit::VISITING) {
-            invalid_height_graph = true;
-            return UNSET_HEIGHT;
-        }
-        visit = HeightVisit::VISITING;
-
-        if (has_pruned_anchor && idx->get_block_hash() == pruned_anchor.hash) {
-            idx->height = pruned_anchor.height;
-            visit = HeightVisit::DONE;
-            return idx->height;
-        }
-
-        if (idx->header.prev_block_hash == Hash256{}) {
-            if (idx->get_block_hash() != expected_genesis) {
-                invalid_height_graph = true;
-                return UNSET_HEIGHT;
-            }
-            idx->height = 0;
-            visit = HeightVisit::DONE;
-            return 0;
-        }
-        if (!idx->prev) {
-            idx->height = UNSET_HEIGHT;
-            invalid_height_graph = true;
-            return UNSET_HEIGHT;
-        }
-        const Height ph = compute_height(idx->prev);
-        if (ph == UNSET_HEIGHT || ph == UNSET_HEIGHT - 1) {
-            idx->height = UNSET_HEIGHT;
-            invalid_height_graph = true;
-            return UNSET_HEIGHT;
-        }
-        idx->height = ph + 1;
-        visit = HeightVisit::DONE;
-        return idx->height;
-    };
-
-    for (auto& [hash, index] : block_index_) {
-        compute_height(index.get());
-    }
-
-#endif
 
     // КРИТИЧНО: Если есть блоки-сироты, цепь повреждена
     if (orphan_blocks > 0 || invalid_height_graph) {

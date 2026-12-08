@@ -1074,7 +1074,6 @@ void test_restart_rejects_missing_or_mismatched_consensus_ruleset()
     }
 }
 
-#if defined(GEOCOIN_MACOS_ARM64)
 void test_restart_rebuilds_deep_header_chain_on_worker_thread()
 {
     using StorageAccess = geocoin::storage::BlockStorageTestAccess;
@@ -1142,7 +1141,6 @@ void test_restart_rebuilds_deep_header_chain_on_worker_thread()
     }
 }
 
-#endif
 void test_restart_rejects_orphan_block_index_record()
 {
     TempDir dir("geocoin-blockchain-orphan-index-record");
@@ -2267,9 +2265,7 @@ int main()
         test_restart_rewrites_incomplete_active_chain_index();
         test_restart_loads_legacy_body_only_block_records();
         test_restart_rejects_missing_or_mismatched_consensus_ruleset();
-#if defined(GEOCOIN_MACOS_ARM64)
         test_restart_rebuilds_deep_header_chain_on_worker_thread();
-#endif
         test_restart_rejects_orphan_block_index_record();
         test_restart_rejects_compacted_pruned_index_without_snapshot();
         test_restart_rejects_wrong_genesis_datadir();
