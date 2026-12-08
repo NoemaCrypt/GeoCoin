@@ -4,25 +4,19 @@
 #include "geocoin/chain/block_index.hpp"
 #include "geocoin/core/blockchain.hpp"
 #include "geocoin/state/state.hpp"
-#if defined(GEOCOIN_MACOS_ARM64)
 #include "geocoin/storage/block_records.hpp"
-#endif
 #include "geocoin/storage/block_storage.hpp"
 #include "geocoin/utils/metrics.hpp"
 
 #include <algorithm>
 #include <chrono>
-#if defined(GEOCOIN_MACOS_ARM64)
 #include <exception>
-#endif
 #include <filesystem>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
 #include <string>
-#if defined(GEOCOIN_MACOS_ARM64)
 #include <thread>
-#endif
 
 namespace geocoin::core {
 
