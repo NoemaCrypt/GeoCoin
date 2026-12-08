@@ -14,10 +14,10 @@ NODE_BUILD_CONFIG ?= --config Release
 NODE_BIN ?= $(NODE_BUILD_DIR)/geocoin-node.exe
 
 portable-windows:
-	$(WINDOWS_PS) scripts/package_portable_windows.ps1
+	$(WINDOWS_PS) scripts/package_combined_windows.ps1 -WithInstaller
 
 portable-linux:
-	wsl -d $(WSL_DISTRO) -- bash -lc 'set -euo pipefail; cd "$$(wslpath -a "$(CURDIR)")"; tmp="$$(mktemp scripts/package_portable_linux.XXXXXX.sh)"; tr -d "\r" < scripts/package_portable_linux.sh > "$$tmp"; chmod +x "$$tmp"; "$$tmp"; rm -f "$$tmp"'
+	wsl -d $(WSL_DISTRO) -- bash -lc 'cd "$$(wslpath -a "$(CURDIR)")" && bash scripts/package_combined_unix.sh'
 else
 ifeq ($(UNAME),Darwin)
 NODE_PRESET ?= macos-release-headless
@@ -38,11 +38,7 @@ portable-windows:
 	@exit 1
 
 portable-linux:
-	@tmp="$$(mktemp scripts/package_portable_linux.XXXXXX.sh)"; \
-	tr -d '\r' < scripts/package_portable_linux.sh > "$$tmp"; \
-	chmod +x "$$tmp"; \
-	"$$tmp"; \
-	rm -f "$$tmp"
+	bash scripts/package_combined_unix.sh
 ifeq ($(UNAME),Darwin)
 
 .PHONY: build-macos portable-macos portable-macos-profile
@@ -55,26 +51,17 @@ build-macos-sdk:
 	cmake --preset macos-arm64-release -S libgeo
 	cmake --build libgeo/out/build/macos-arm64-release --parallel
 
-portable-macos: build-macos
+portable-macos: build-macos build-macos-sdk
+	GEO_BUILD_DIR="$(CURDIR)/out/build/$(GUI_PRESET)" bash scripts/package_combined_unix.sh
+
+# For a standalone profile: make portable-macos-profile BUNDLE_PROFILE=admin
+portable-macos-profile: build-macos build-macos-sdk
 	GEO_BUILD_DIR="$(CURDIR)/out/build/$(GUI_PRESET)" bash scripts/package_portable_macos.sh --profile "$(BUNDLE_PROFILE)"
-
-ifeq ($(BUNDLE_PROFILE),sdk)
-portable-macos: build-macos-sdk
-endif
-
-# make portable-macos-profile=user — profile-specific bundle (user|admin|sdk).
-# GNU Make 3.81 parses the '=' form as a variable assignment; the plain
-# portable-macos-profile goal is the goal users get when typing that name.
-portable-macos-profile:
-	@$(MAKE) portable-macos BUNDLE_PROFILE="$${portable_macos_profile:-user}"
 endif
 endif
 
 ifeq ($(UNAME),Darwin)
-portable-all: build-macos build-macos-sdk
-	@set -e; for profile in user admin sdk; do \
-		GEO_BUILD_DIR="$(CURDIR)/out/build/$(GUI_PRESET)" bash scripts/package_portable_macos.sh --profile "$$profile"; \
-	done
+portable-all: portable-macos
 else
 portable-all: portable-windows portable-linux
 endif
@@ -173,7 +160,7 @@ help:
 	@echo "  make portable-linux     - Build/package self-contained Linux bundle"
 ifeq ($(UNAME),Darwin)
 	@echo "  make portable-macos     - Build/package self-contained macOS arm64 bundle"
-	@echo "  make portable-all       - Build user, admin and SDK bundles on macOS"
+	@echo "  make portable-all       - Build the combined macOS archive and DMG"
 else
 	@echo "  make portable-all       - Build/package both bundles"
 endif

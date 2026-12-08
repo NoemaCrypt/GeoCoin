@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net48</TargetFramework>
+    <PlatformTarget>x64</PlatformTarget>
+    <UseWindowsForms>true</UseWindowsForms>
+    <LangVersion>latest</LangVersion>
+    <AssemblyName>GeoCoin-Setup</AssemblyName>
+    <Version>0.1.4</Version>
+    <Product>GeoCoin Core Setup</Product>
+    <ApplicationIcon>../../src/qt/res/icons/geocoin.ico</ApplicationIcon>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="System.IO.Compression" />
+    <Reference Include="Microsoft.CSharp" />
+    <EmbeddedResource Include="../../src/qt/res/images/logo.png" LogicalName="GeoCoin.Logo.png" />
+    <EmbeddedResource Include="$(GeoCoinPayload)" LogicalName="GeoCoin.Portable.zip" Condition="'$(GeoCoinPayload)' != ''" />
+  </ItemGroup>
+  <Target Name="RequireInstallerPayload" BeforeTargets="PrepareForBuild" Condition="!Exists('$(GeoCoinPayload)')">
+    <Error Text="Set GeoCoinPayload to the ZIP of the validated Windows Portable profile." />
+  </Target>
+</Project>

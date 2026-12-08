@@ -139,18 +139,9 @@ if [[ "$DO_SMOKE" -eq 1 ]]; then
 fi
 
 if [[ "$DO_PACKAGE" -eq 1 ]]; then
-  for profile in user admin sdk; do
-    log "packaging portable Linux $profile release"
-    if [[ "$DRY_RUN" -eq 1 ]]; then
-      printf '+ BUNDLE_PROFILE=%q GEO_BUILD_DIR=%q LIBGEO_BUILD_DIR=%q %q\n' \
-        "$profile" "$GEO_BUILD_DIR" "$LIBGEO_BUILD_DIR" \
-        "$ROOT_DIR/scripts/package_portable_linux.sh"
-    else
-      BUNDLE_PROFILE="$profile" GEO_BUILD_DIR="$GEO_BUILD_DIR" \
-        LIBGEO_BUILD_DIR="$LIBGEO_BUILD_DIR" \
-        "$ROOT_DIR/scripts/package_portable_linux.sh"
-    fi
-  done
+  log "packaging one Linux archive with all three profiles"
+  run env "GEO_BUILD_DIR=$GEO_BUILD_DIR" "LIBGEO_BUILD_DIR=$LIBGEO_BUILD_DIR" \
+    bash "$ROOT_DIR/scripts/package_combined_unix.sh"
 fi
 
 log "done"

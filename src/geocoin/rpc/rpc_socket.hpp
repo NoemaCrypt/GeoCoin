@@ -142,9 +142,14 @@ inline bool transient_accept_error(int error) {
 #ifdef _WIN32
     return error == WSAECONNRESET;
 #else
+#ifdef ENONET
+    if (error == ENONET) {
+        return true;
+    }
+#endif
     return error == ECONNABORTED || error == EPROTO || error == ENETDOWN ||
            error == EHOSTUNREACH || error == ENOPROTOOPT || error == EHOSTDOWN ||
-           error == ENONET || error == EOPNOTSUPP || error == ENETUNREACH;
+           error == EOPNOTSUPP || error == ENETUNREACH;
 #endif
 }
 

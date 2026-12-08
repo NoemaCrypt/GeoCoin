@@ -7,6 +7,7 @@ from pathlib import Path, PurePosixPath
 import shutil
 import struct
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -111,6 +112,31 @@ class ReleaseBundles(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Required release binary"):
             bundle.stage(ROOT, output, self.build, "user", "linux")
         self.assertFalse(output.exists())
+
+    def test_combined_windows_archive_preserves_profile_boundaries(self):
+        profiles = self.base / "profiles"
+        profiles.mkdir()
+        for folder, profile in [("Portable", "user"), ("Admin", "admin"), ("SDK", "sdk")]:
+            self.staged(profile, "windows").rename(profiles / folder)
+        output = self.base / "GeoCoin-windows-x64-static.zip"
+        command = [sys.executable, str(ROOT / "scripts/package_combined_release.py"),
+                   "--stage", str(profiles), "--output", str(output),
+                   "--platform", "windows-x64-static", "--source-commit", "1" * 40]
+        subprocess.run(command, check=True, capture_output=True)
+        with zipfile.ZipFile(output) as archive:
+            names = set(archive.namelist())
+            self.assertIsNone(archive.testzip())
+            self.assertIn("Portable/bin/geocoin-core.exe", names)
+            self.assertIn("Admin/bin/geocoin-db.exe", names)
+            self.assertIn("SDK/include/libgeo/libgeo.h", names)
+            self.assertNotIn("Portable/bin/geocoin-db.exe", names)
+            self.assertNotIn("Admin/bin/geocoin-core.exe", names)
+            self.assertIn("RELEASE.json", names)
+            self.assertIn("LICENSE.txt", names)
+        (profiles / "SDK/bin/geo.dll").unlink()
+        before = output.read_bytes()
+        self.assertNotEqual(subprocess.run(command, capture_output=True).returncode, 0)
+        self.assertEqual(output.read_bytes(), before)
 
     def test_optional_gpu_is_not_required(self):
         (self.build / "geocoin-gpu-miner").unlink()

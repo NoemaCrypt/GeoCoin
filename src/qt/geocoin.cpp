@@ -6,6 +6,7 @@
 #include "networkstyle.h"
 #include "intro.h"
 #include "guiutil.h"
+#include "geocoin/utils/version.hpp"
 #include "geocoin/wallet/wallet.hpp"
 
 #include <QDebug>
@@ -39,6 +40,7 @@
 #include <QProcessEnvironment>
 #include <memory>
 #include <csignal>
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <string>
@@ -299,6 +301,10 @@ static void handleShutdownSignal(int sig)
 
 int main(int argc, char *argv[])
 {
+    if (argc == 2 && std::string(argv[1]) == "--version") {
+        std::printf("GeoCoin Core %s\n", geocoin::version::APPLICATION);
+        return 0;
+    }
 #ifdef _WIN32
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 #endif
@@ -472,6 +478,7 @@ int main(int argc, char *argv[])
     QApplication::setOrganizationName("GeoCoin");
     QApplication::setOrganizationDomain("geocoin.org");
     QApplication::setApplicationName("GeoCoin Core");
+    QApplication::setApplicationVersion(QString::fromLatin1(geocoin::version::APPLICATION));
     QApplication::setWindowIcon(QIcon(QStringLiteral(":/icons/geocoin")));
 
     if (QStyle* fusionStyle = QStyleFactory::create(QStringLiteral("Fusion"))) {

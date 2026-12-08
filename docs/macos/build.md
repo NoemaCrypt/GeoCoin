@@ -17,9 +17,7 @@ The output directory is `out/portable/`:
 
 | File | Contents |
 | --- | --- |
-| `GeoCoin-macos-arm64-portable.tar.gz` | Core, node and miners |
-| `GeoCoin-macos-arm64-admin-portable.tar.gz` | Headless node and administration tools |
-| `GeoCoin-macos-arm64-sdk-portable.tar.gz` | `libgeo.dylib` and C headers |
+| `GeoCoin-macos-arm64.tar.gz` | `Portable`, `Admin` and `SDK` profiles in one archive |
 | `GeoCoin-macos-arm64.dmg` | `GeoCoin Core.app` and a link to Applications |
 
 `GeoCoin Core.app` is also available directly in the output directory.

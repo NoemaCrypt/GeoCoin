@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.15)
-project(GeoCoin VERSION 0.1.3 LANGUAGES C CXX)
+project(GeoCoin VERSION 0.1.4 LANGUAGES C CXX)
 
 set(GEOCOIN_MACOS_ARM64 OFF)
 if(CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND

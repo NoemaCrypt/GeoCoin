@@ -145,7 +145,7 @@ This produces:
 ### Build the static Windows bundle
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\package_portable_windows.ps1
+pwsh -File scripts\package_combined_windows.ps1 -WithInstaller
 ```
 
 Or:
@@ -154,23 +154,23 @@ Or:
 make portable-windows
 ```
 
-The final Windows bundle appears here:
-
-```text
-out\portable\GeoCoin-windows-x64-static
-```
-
-The archive appears here:
+The combined archive and optional C# installer appear here:
 
 ```text
 out\portable\GeoCoin-windows-x64-static.zip
+out\portable\GeoCoin-windows-x64-Setup.exe
 ```
 
-Static verification:
+The installer needs .NET Framework 4.8 or later on the target Windows system.
+It installs the `Portable` profile to `Program Files\GeoCoin\Core`, adds a
+Start menu shortcut, and by default adds a desktop shortcut. It does not
+install SDK or admin tools, start the node, or migrate wallet files.
+
+Static verification after extracting the archive:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\check_windows_static_imports.ps1 -BundleDir out\portable\GeoCoin-windows-x64-static
-Get-ChildItem out\portable\GeoCoin-windows-x64-static -Recurse -Filter *.dll
+pwsh -File scripts\check_windows_static_imports.ps1 -BundleDir .\Portable
+Get-ChildItem .\Portable -Recurse -Filter *.dll
 ```
 
 ## Windows Run Commands
@@ -233,16 +233,11 @@ cmake --build libgeo/out/build/linux-release --parallel
 make portable-linux
 ```
 
-The final Linux bundle appears here:
+The combined archive appears here (use the corresponding native build host):
 
 ```text
-out/portable/GeoCoin-linux-x86_64
-```
-
-The archive appears here:
-
-```text
-out/portable/GeoCoin-linux-x86_64-portable.tar.gz
+out/portable/GeoCoin-linux-x86_64.tar.gz
+out/portable/GeoCoin-linux-aarch64.tar.gz
 ```
 
 ## Linux Run Commands
@@ -322,18 +317,16 @@ If you want normal day-to-day usage:
 
 ## Release package profiles
 
-Linux: set `BUNDLE_PROFILE=user`, `admin` or `sdk` when running
-`scripts/package_portable_linux.sh`. Windows: pass `-BundleProfile user`,
-`admin` or `sdk` to `scripts/package_portable_windows.ps1`.
+The combined archive has `Portable`, `Admin` and `SDK` at its root. The
+profile-specific packagers remain available for independent builds and CI.
 
-The default user archive contains the wallet, node, CPU RPC miner and an
-optional GPU miner. The admin archive contains the node, database tools,
+`Portable` contains the wallet, node, CPU RPC miner and GPU miner. `Admin`
+contains the node, database tools,
 CPU RPC miner and deployment templates. SDK headers and the shared C library
-are distributed only in the SDK archive. Windows SDK dependencies are linked
+are distributed only in `SDK`. Windows SDK dependencies are linked
 statically into `geo.dll`; `geo.lib` is its import library.
 
-Each archive includes its own short `README.txt` and dependency notices.
+Each profile includes its own short `README.txt` and dependency notices.
 `config/release-bundles.json` lists the permitted application files. Packaging
 validates both the staged directory and the actual archive. Linux dependency
-reports stay in `out/packaging/`, outside the user download. The release workflow
-builds all six archives and smoke-tests the packaged wallet and C SDK.
+reports stay in `out/packaging/`, outside the user download.

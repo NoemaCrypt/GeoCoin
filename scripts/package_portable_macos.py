@@ -472,8 +472,9 @@ def package(args):
         print(f"Validated macos/{args.profile} bundle: {count} files")
 
         archive = scratch / args.archive.name
-        command("tar", "--no-mac-metadata", "--no-xattrs", "-czf", archive, "-C", scratch, bundle.name)
-        check_bundle(archive, args.profile)
+        if not args.stage_only:
+            command("tar", "--no-mac-metadata", "--no-xattrs", "-czf", archive, "-C", scratch, bundle.name)
+            check_bundle(archive, args.profile)
 
         disk_image = None
         if args.profile == "user":
@@ -494,11 +495,12 @@ def package(args):
             move_output(disk_image, args.dmg)
             move_output(scratch / "app-dependencies.txt", args.report.with_name("macos-app-dependencies.txt"))
         move_output(bundle, args.output)
-        move_output(archive, args.archive)
         move_output(scratch / "dependencies.txt", args.report)
-        release_metadata(args, args.archive, args.dmg if disk_image else None)
+        if not args.stage_only:
+            move_output(archive, args.archive)
+            release_metadata(args, args.archive, args.dmg if disk_image else None)
 
-    print(f"Portable archive: {args.archive}")
+    print(f"Staged profile: {args.output}" if args.stage_only else f"Portable archive: {args.archive}")
     if disk_image:
         print(f"Finder app: {args.app}\nDisk image: {args.dmg}")
 
@@ -510,6 +512,7 @@ def main():
     parser.add_argument("--sdk", type=Path, default=os.getenv("LIBGEO_BUILD_DIR", ROOT / "libgeo/out/build/macos-arm64-release"))
     parser.add_argument("--dependencies", type=Path, default=DEFAULT_DEPENDENCIES)
     parser.add_argument("--smoke", action="store_true", help="Launch the staged binary and app with Cocoa and isolated node data")
+    parser.add_argument("--stage-only", action="store_true", help="Stage the profile without a separate archive; still build the user DMG")
     parser.add_argument("--sign-identity", default=os.getenv("GEOCOIN_MACOS_SIGN_IDENTITY") or "-",
                         help="Developer ID Application identity. Local bundles default to ad-hoc signing")
     parser.add_argument("--sign-keychain", type=Path, default=os.getenv("GEOCOIN_MACOS_SIGN_KEYCHAIN") or None,

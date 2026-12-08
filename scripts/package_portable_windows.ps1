@@ -5,7 +5,8 @@ param(
     [string]$OutputDir = "",
     [ValidateSet("user", "admin", "sdk")]
     [string]$BundleProfile = "user",
-    [switch]$Dynamic
+    [switch]$Dynamic,
+    [switch]$StageOnly
 )
 
 $ErrorActionPreference = "Stop"
@@ -526,6 +527,11 @@ if ($staticRelease) {
 & $python (Join-Path $root "scripts/release_bundle.py") check --root $root `
     --profile $BundleProfile --platform windows --output $OutputDir
 if ($LASTEXITCODE -ne 0) { throw "Release bundle validation failed" }
+
+if ($StageOnly) {
+    Write-Host "[portable-windows] staged $BundleProfile bundle: $OutputDir"
+    return
+}
 
 Ensure-Directory $PortableRoot
 if (Test-Path $ArchivePath) {

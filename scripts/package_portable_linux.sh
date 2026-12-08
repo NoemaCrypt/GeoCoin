@@ -210,6 +210,11 @@ if [[ "$missing_deps" -ne 0 ]]; then exit 1; fi
 
 "$PYTHON_BIN" "$ROOT_DIR/scripts/release_bundle.py" check --root "$ROOT_DIR" \
   --profile "$BUNDLE_PROFILE" --platform linux --output "$OUT_DIR"
+if [[ "${GEOCOIN_STAGE_ONLY:-0}" == 1 ]]; then
+  log "bundle directory: $OUT_DIR"
+  log "build dependency report: $REPORT_PATH"
+  exit 0
+fi
 mkdir -p "$(dirname "$ARCHIVE_PATH")"
 rm -f "$ARCHIVE_PATH"
 tar -C "$(dirname "$OUT_DIR")" -czf "$ARCHIVE_PATH" "$(basename "$OUT_DIR")"

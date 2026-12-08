@@ -1021,6 +1021,7 @@ void GeoCoinGUI::setSyncProgress(double progress, int current, int target)
 void GeoCoinGUI::aboutClicked()
 {
     QMessageBox::about(this, tr("About GeoCoin Core"),
+        tr("Version %1").arg(QApplication::applicationVersion()) + QStringLiteral("<br><br>") +
         tr("<b>GeoCoin Core</b> is a peer-to-peer digital currency system."
            "<br><br>"
            "This is experimental software."
