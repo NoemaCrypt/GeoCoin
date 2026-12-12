@@ -263,7 +263,9 @@ bool top_up_covers_deposit(
 bool sum_existing_input_values(
     const SidechainReadView& state,
     const core::Transaction& tx,
-    Amount& total_input
+    Height check_height,
+    Amount& total_input,
+    consensus::ValidationState* validation
 ) {
     total_input = 0;
     std::set<std::pair<Hash256, uint32_t>> seen;
@@ -272,8 +274,26 @@ bool sum_existing_input_values(
             return false;
         }
         UTXO utxo;
-        if (!state.get_utxo(input.prev_tx_hash, input.vout, utxo) ||
-            !checked_accumulate_nonnegative(utxo.value, total_input)) {
+        if (!state.get_utxo(input.prev_tx_hash, input.vout, utxo)) {
+            return false;
+        }
+        if (check_height < utxo.height) {
+            if (validation) {
+                validation->invalid(consensus::RejectCode::INVALID, "bad-txns-inputs-from-future");
+            }
+            return false;
+        }
+        if (utxo.is_coinbase &&
+            !consensus::is_coinbase_spend_mature(check_height, utxo.height)) {
+            if (validation) {
+                validation->invalid(
+                    consensus::RejectCode::INVALID,
+                    "bad-txns-premature-spend-of-coinbase"
+                );
+            }
+            return false;
+        }
+        if (!checked_accumulate_nonnegative(utxo.value, total_input)) {
             return false;
         }
     }

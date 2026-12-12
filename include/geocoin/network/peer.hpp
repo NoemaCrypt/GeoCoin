@@ -52,6 +52,8 @@ struct PeerInfo {
     uint64_t bytes_sent = 0;
     uint64_t bytes_received = 0;
     std::chrono::steady_clock::time_point last_seen{};
+    std::chrono::steady_clock::time_point last_send{};
+    std::chrono::steady_clock::time_point last_recv{};
     std::chrono::steady_clock::time_point connected_since{};
 };
 
@@ -141,6 +143,11 @@ public:
      * @return Адрес (IP:port)
      */
     std::string get_address() const;
+
+    /**
+     * @brief Получить нормализованный IP удаленного пира (resolved numeric IP с fallback на address)
+     */
+    std::string get_remote_ip() const;
 
     /**
      * @brief Обновить время последней активности

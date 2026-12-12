@@ -119,7 +119,8 @@ void RPCServer::register_misc_signing_methods() {
     register_method({
         .name = "signmessage",
         .method = [this](const json& params) -> json {
-            auto& wallet = require_wallet();
+            const auto wallet_ptr = require_wallet_ptr();
+            auto& wallet = *wallet_ptr;
 
             require_min_params(params, 2, "Отсутствуют параметры: address, message");
 
@@ -130,17 +131,18 @@ void RPCServer::register_misc_signing_methods() {
             if (message.size() > kMaxSignedMessageBytes) {
                 throw RPCException(RPC_INVALID_PARAMETER, "Сообщение слишком длинное");
             }
-            require_wallet_password(
-                wallet,
-                password,
-                "Кошелек защищен паролем: укажите password третьим аргументом"
-            );
 
             Address address(address_str);
 
             if (!wallet.has_key(address)) {
                 throw RPCException(RPC_WALLET_ERROR, "Приватный ключ недоступен для этого адреса");
             }
+
+            const auto vault_access = require_wallet_password(
+                wallet,
+                password,
+                "Кошелек защищен паролем: укажите password третьим аргументом"
+            );
 
             bytes private_key;
             utils::ScopedContainerCleanser<bytes> privateKeyCleanser(private_key);

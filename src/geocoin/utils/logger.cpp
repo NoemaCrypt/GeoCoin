@@ -1,4 +1,5 @@
 #include "geocoin/utils/logger.hpp"
+#include "geocoin/utils/filesystem.hpp"
 
 #include <chrono>
 #include <ctime>
@@ -42,7 +43,7 @@ bool Logger::set_output_file(const std::string& path) {
         file_.close();
     }
 
-    file_.open(path, std::ios::out | std::ios::app);
+    file_.open(path_from_utf8(path), std::ios::out | std::ios::app);
     return file_.is_open();
 }
 

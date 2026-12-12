@@ -106,6 +106,9 @@ Address Wallet::create_new_key(const std::string& label) {
     info.used = false;
 
     keys_[info.address] = info;
+    if (primary_address_.empty()) {
+        primary_address_ = info.address;
+    }
     vault_keys_dirty_ = true;
     ++wallet_revision_;
 
@@ -139,6 +142,9 @@ bool Wallet::import_private_key(const bytes& private_key, const std::string& lab
     info.used = false;
 
     keys_[address] = info;
+    if (primary_address_.empty()) {
+        primary_address_ = address;
+    }
     vault_keys_dirty_ = true;
     ++wallet_revision_;
     return true;
@@ -217,6 +223,31 @@ bool Wallet::get_private_key(const Address& address, bytes& private_key) const {
 bool Wallet::has_key(const Address& address) const {
     std::lock_guard<std::mutex> lock(mutex_);
     return keys_.find(address) != keys_.end();
+}
+
+bool Wallet::remove_key(const Address& address) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (vault_locked_locked()) {
+        return false;
+    }
+    if (vault_mode_ && keys_.size() <= 1) {
+        return false;
+    }
+    auto it = keys_.find(address);
+    if (it == keys_.end()) {
+        return false;
+    }
+    utils::cleanse_container(it->second.private_key);
+    keys_.erase(it);
+    expanded_key_cache_.erase(address);
+    if (primary_address_ == address) {
+        primary_address_ = resolve_primary_address(keys_, Address{});
+    }
+    if (vault_mode_) {
+        vault_keys_dirty_ = true;
+    }
+    ++wallet_revision_;
+    return true;
 }
 
 Amount Wallet::get_balance(const Address& address, std::shared_ptr<state::ChainState> chain_state) const {
@@ -341,7 +372,16 @@ bool Wallet::has_password_protection() const {
 
 void Wallet::clear_password_cache() {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (vault_mode_) { lock_keys_locked(); vault_cv_.notify_all(); return; }
+    if (vault_mode_) {
+        if (temp_unlock_refs_ == 0) {
+            lock_keys_locked();
+        } else {
+            unlock_until_ = 0;
+            unlock_deadline_ = {};
+        }
+        vault_cv_.notify_all();
+        return;
+    }
     has_password_hash_ = false;
     OPENSSL_cleanse(password_hash_.data(), password_hash_.size());
     if (!password_salt_.empty()) {
@@ -386,6 +426,27 @@ bool Wallet::remove_multisig_address(const std::string& address) {
     multisig_addresses_.erase(it);
     ++wallet_revision_;
     return true;
+}
+
+void Wallet::restore_multisig_address(
+    const std::string& address,
+    const std::optional<MultisigConfig>& previous
+) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (previous.has_value()) {
+        if (!wallet::validate_multisig_config(Address(address), *previous)) {
+            return;
+        }
+        MultisigConfig restored = *previous;
+        restored.address = Address(address);
+        multisig_addresses_[address] = std::move(restored);
+        ++wallet_revision_;
+    } else {
+        if (multisig_addresses_.erase(address) > 0) {
+            ++wallet_revision_;
+        }
+    }
 }
 
 } // namespace geocoin::wallet

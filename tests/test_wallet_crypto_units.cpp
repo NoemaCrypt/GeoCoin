@@ -156,9 +156,24 @@ void test_encryption_roundtrips_and_rejects_tampering()
     expect(default_decrypted == plain, "default AES wrapper roundtrip matches plaintext");
 
     bytes empty_encrypted;
-    expect(encrypt_aes256({}, "empty", empty_encrypted, 1000), "empty plaintext encrypts");
+    expect(encrypt_aes256(bytes{}, "empty", empty_encrypted, 1000), "empty plaintext encrypts");
     expect(decrypt_aes256(empty_encrypted, "empty", decrypted, 1000), "empty plaintext decrypts");
     expect(decrypted.empty(), "empty plaintext roundtrip remains empty");
+
+    // F-WALLET-14: std::span<const byte> encrypt & secure_bytes decrypt overloads.
+    secure_bytes secure_plain(plain.begin(), plain.end());
+    bytes secure_encrypted;
+    secure_bytes secure_decrypted;
+    expect(encrypt_aes256(std::span<const byte>(secure_plain), "span-pass", secure_encrypted, 1000),
+           "span encrypt_aes256 succeeds on secure_bytes");
+    expect(decrypt_aes256(secure_encrypted, "span-pass", secure_decrypted, 1000),
+           "secure_bytes decrypt_aes256 succeeds");
+    expect(secure_decrypted.size() == plain.size() &&
+               std::equal(secure_decrypted.begin(), secure_decrypted.end(), plain.begin()),
+           "span/secure_bytes AES-256-GCM roundtrip matches plaintext");
+    expect(!decrypt_aes256(secure_encrypted, "wrong-span-pass", secure_decrypted, 1000),
+           "secure_bytes decrypt_aes256 rejects wrong password");
+    expect(secure_decrypted.empty(), "failed secure_bytes decrypt clears output");
 
     decrypted = {0xaa, 0xbb};
     expect(!decrypt_aes256(encrypted, "wrong password", decrypted, 1000), "wrong password must fail");

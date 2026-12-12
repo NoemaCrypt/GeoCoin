@@ -259,20 +259,21 @@ void RPCServer::register_wallet_txbuilder_methods() {
     register_method({
         .name = "signrawtransactionwithwallet",
         .method = [this](const json& params) -> json {
-            auto& wallet = require_wallet();
+            const auto wallet_ptr = require_wallet_ptr();
+            auto& wallet = *wallet_ptr;
             auto& chain_state = require_chain_state();
             const std::string hex_str = required_param(params, 0, "Требуется hex-строка транзакции").get<std::string>();
             std::string password = optional_param<std::string>(params, 1, "");
             utils::ScopedContainerCleanser<std::string> passwordCleanser(password);
-            require_wallet_password(
-                wallet,
-                password,
-                "Кошелек защищен паролем: укажите password вторым аргументом"
-            );
             const core::Transaction tx = deserialize_transaction_hex_or_throw(
                 hex_str,
                 "Неверная hex-строка транзакции",
                 "tx_hex"
+            );
+            const auto vault_access = require_wallet_password(
+                wallet,
+                password,
+                "Кошелек защищен паролем: укажите password вторым аргументом"
             );
             return sign_raw_transaction_with_wallet(tx, wallet, chain_state);
         },

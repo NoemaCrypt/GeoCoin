@@ -243,6 +243,13 @@ wallet::Wallet& RPCServer::require_wallet() const {
     return *wallet_;
 }
 
+std::shared_ptr<wallet::Wallet> RPCServer::require_wallet_ptr() const {
+    if (!wallet_) {
+        throw RPCException(RPC_WALLET_ERROR, "Кошелек не инициализирован");
+    }
+    return wallet_;
+}
+
 state::ChainState& RPCServer::require_chain_state() const {
     if (!chain_state_) {
         throw RPCException(RPC_INTERNAL_ERROR, "ChainState не инициализирован");

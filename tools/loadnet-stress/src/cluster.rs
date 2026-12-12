@@ -54,12 +54,20 @@ fn free_port(used: &mut HashSet<u16>) -> Result<u16> {
 }
 
 fn write_secret(path: &Path, value: &str) -> Result<()> {
-    fs::write(path, format!("{value}\n"))?;
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
     }
+    file.write_all(format!("{value}\n").as_bytes())?;
     Ok(())
 }
 
@@ -1359,5 +1367,46 @@ impl Drop for Cluster {
                 let _ = child.wait();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn write_secret_creates_private_file_and_tightens_existing_mode() {
+        let mut temp_path = std::env::temp_dir();
+        temp_path.push(format!(
+            "geocoin-loadnet-secret-test-{}-{}.pass",
+            std::process::id(),
+            random_rpc_secret("test", 0)
+        ));
+        write_secret(&temp_path, "secret-value-1").expect("initial write_secret should succeed");
+        assert_eq!(
+            fs::read_to_string(&temp_path).expect("secret file should be readable"),
+            "secret-value-1\n"
+        );
+        assert_private_file(&temp_path).expect("newly created secret file must be 0600");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o644))
+                .expect("should widen permissions for regression test");
+            write_secret(&temp_path, "secret-value-2").expect("overwrite write_secret should succeed");
+            let mode = fs::metadata(&temp_path)
+                .expect("metadata should succeed")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+            assert_eq!(
+                fs::read_to_string(&temp_path).expect("overwritten secret should be readable"),
+                "secret-value-2\n"
+            );
+        }
+
+        let _ = fs::remove_file(&temp_path);
     }
 }

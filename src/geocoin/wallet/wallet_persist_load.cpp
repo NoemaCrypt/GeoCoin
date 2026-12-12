@@ -214,8 +214,7 @@ WalletLoadResult Wallet::load_from_file_result(const std::string& filename,
             }
         }
 
-        bytes buffer;
-        SensitiveBytesGuard buffer_guard{buffer};
+        secure_bytes buffer;
         if (encrypted_flag) {
             if (!crypto::decrypt_aes256(encrypted, password, buffer, pbkdf2_iters)) {
                 result.error = WalletLoadError::AUTHENTICATION_FAILED;
@@ -224,7 +223,7 @@ WalletLoadResult Wallet::load_from_file_result(const std::string& filename,
             }
             result.authenticated = true;
         } else {
-            buffer = encrypted;
+            buffer.assign(encrypted.begin(), encrypted.end());
         }
 
         size_t offset = 0;
@@ -526,6 +525,9 @@ WalletLoadResult Wallet::load_from_file_result(const std::string& filename,
         clear_expanded_key_cache_locked();
         ++wallet_revision_;
         vault_mode_ = false;
+        vault_needs_primary_repair_ = false;
+        vault_saved_checksum_ = {};
+        vault_saved_revision_ = (std::numeric_limits<uint64_t>::max)();
         wrapped_master_key_.clear();
         encrypted_keys_.clear();
         vault_meta_mac_.clear();
@@ -579,6 +581,11 @@ WalletLoadResult Wallet::load_from_file_result(const std::string& filename,
         GEO_LOG_ERROR("wallet", "Primary wallet load failed, trying backup: " << bak_filename);
         if (safe_try_load(bak_filename)) {
             result.recovered_from_backup = true;
+            if (vault_mode_) {
+                vault_saved_checksum_ = {};
+                vault_saved_revision_ = (std::numeric_limits<uint64_t>::max)();
+                vault_needs_primary_repair_ = true;
+            }
             last_load_result_ = std::move(result);
             return last_load_result_;
         }

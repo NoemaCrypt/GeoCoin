@@ -7,6 +7,8 @@
 #include <GeographicLib/Intersect.hpp>
 #include <GeographicLib/PolygonArea.hpp>
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cmath>
 #include <limits>
 #include <set>
@@ -28,11 +30,12 @@ using GeographicLib::Math;
 // the ~0.11 mm coordinate step at the equator. This is not a survey tolerance.
 constexpr double kSolverToleranceM = 0.00001;
 constexpr double kScale = geography::kNanodegreesPerDegree;
-// By Crofton's formula on the WGS84 ellipsoid, any simple closed curve of area
-// < EllipsoidArea/2 that encloses an antipodal pair {X, -X} must have perimeter
-// >= 2 * pi * b (~40,007,862 m). Below 30,000,000 m, azimuthal winding cannot
-// suffer antipodal cancellation.
-constexpr double kAntipodalWindingPerimeterThresholdM = 30'000'000.0;
+// Below 3,000,000 m ECEF bounding-sphere radius (diameter < 6,000 km vs WGS84
+// polar diameter ~12,713 km), the ring and its smaller interior lie strictly
+// within one hemisphere: points outside the sphere are guaranteed outside in
+// O(1), and points inside cannot suffer antipodal winding cancellation.
+// Larger rings bypass azimuthal winding and use hardened crossing parity.
+constexpr double kSmallRingSphereRadiusM = 3'000'000.0;
 
 struct BoundingSphere {
     double x = 0.0;
@@ -93,6 +96,40 @@ bool spheres_disjoint(const BoundingSphere& a, const BoundingSphere& b) {
     const double dz = a.z - b.z;
     const double sum = a.r + b.r + kSolverToleranceM;
     return dx * dx + dy * dy + dz * dz > sum * sum;
+}
+
+bool ecef_point(double lat, double lon, double& x, double& y, double& z) {
+    Geocentric::WGS84().Forward(lat, lon, 0.0, x, y, z);
+    return std::isfinite(x) && std::isfinite(y) && std::isfinite(z);
+}
+
+bool point_outside_sphere(double qx, double qy, double qz, const BoundingSphere& s) {
+    if (!s.valid) return false;
+    const double dx = qx - s.x;
+    const double dy = qy - s.y;
+    const double dz = qz - s.z;
+    const double bound = s.r + kSolverToleranceM;
+    return dx * dx + dy * dy + dz * dz > bound * bound;
+}
+
+double normalize_azimuth_180(double az) {
+    az = Math::AngNormalize(az);
+    if (az >= 180.0) az -= 360.0;
+    if (az == 0.0) az = 0.0;
+    return az;
+}
+
+bool azimuth_clear_of_sorted(
+    double az,
+    const std::vector<double>& sorted_az,
+    double min_sep_deg
+) {
+    if (sorted_az.empty()) return true;
+    const auto it = std::lower_bound(sorted_az.begin(), sorted_az.end(), az);
+    const double next_az = (it == sorted_az.end()) ? sorted_az.front() : *it;
+    const double prev_az = (it == sorted_az.begin()) ? sorted_az.back() : *std::prev(it);
+    return std::abs(Math::AngDiff(az, next_az)) >= min_sep_deg &&
+           std::abs(Math::AngDiff(az, prev_az)) >= min_sep_deg;
 }
 
 bool valid(const Point& p) {
@@ -165,13 +202,33 @@ std::vector<Line> edges(std::span<const Point> polygon) {
     return result;
 }
 
+struct RingLocateContext {
+    std::vector<Line> lines;
+    std::vector<BoundingSphere> line_spheres;
+    BoundingSphere ring_sphere;
+    bool has_exterior_ref = false;
+    double ref_lat = 0.0;
+    double ref_lon = 0.0;
+    std::vector<double> ref_vertex_azimuths;
+};
+
 bool point_on_ring_boundary(
     std::span<const Point> polygon,
     const std::vector<Line>& lines,
+    const std::vector<BoundingSphere>& line_spheres,
+    const BoundingSphere& ring_sphere,
     double lat,
     double lon
 ) {
+    double qx = 0.0, qy = 0.0, qz = 0.0;
+    const bool has_ecef = ecef_point(lat, lon, qx, qy, qz);
+    if (has_ecef && point_outside_sphere(qx, qy, qz, ring_sphere)) {
+        return false;
+    }
     for (size_t i = 0; i < polygon.size(); ++i) {
+        if (has_ecef && point_outside_sphere(qx, qy, qz, line_spheres[i])) {
+            continue;
+        }
         const auto& p = polygon[i];
         double distance = 0.0;
         Geodesic::WGS84().Inverse(lat, lon, p.lat_ndeg / kScale, p.lon_ndeg / kScale, distance);
@@ -194,6 +251,8 @@ bool count_transverse_crossings(
     double lat2,
     double lon2,
     const std::vector<Line>& lines,
+    const std::vector<BoundingSphere>& line_spheres,
+    const BoundingSphere& ring_sphere,
     size_t& out_crossings
 ) {
     out_crossings = 0;
@@ -205,13 +264,16 @@ bool count_transverse_crossings(
     if (seg_len <= kSolverToleranceM) {
         return true;
     }
-    constexpr double kVertexMarginM = 10.0 * kSolverToleranceM;
     const BoundingSphere seg_sphere = sphere_for_line(seg);
-    for (const auto& line : lines) {
-        const BoundingSphere line_sphere = sphere_for_line(line);
-        if (spheres_disjoint(seg_sphere, line_sphere)) {
+    if (spheres_disjoint(seg_sphere, ring_sphere)) {
+        return true;
+    }
+    constexpr double kVertexMarginM = 10.0 * kSolverToleranceM;
+    for (size_t i = 0; i < lines.size(); ++i) {
+        if (spheres_disjoint(seg_sphere, line_spheres[i])) {
             continue;
         }
+        const auto& line = lines[i];
         const auto hit = intersect(seg, line);
         if (!hit.valid) return false;
         if (!hit.intersects) continue;
@@ -228,6 +290,8 @@ bool count_transverse_crossings(
 bool find_strictly_exterior_point(
     std::span<const Point> polygon,
     const std::vector<Line>& lines,
+    const std::vector<BoundingSphere>& line_spheres,
+    const BoundingSphere& ring_sphere,
     double signed_area,
     double& out_lat,
     double& out_lon
@@ -242,17 +306,19 @@ bool find_strictly_exterior_point(
         lines[i].Position(len * 0.5, m_lat, m_lon, m_azi);
         const double out_azi = Math::AngNormalize(m_azi + outward_turn);
         double step = std::min(10.0, len * 0.25);
-        for (int attempt = 0; attempt < 6 && step >= 100.0 * kSolverToleranceM; ++attempt, step *= 0.1) {
+        for (int attempt = 0; attempt < 8 && step >= 20.0 * kSolverToleranceM; ++attempt, step *= 0.1) {
             double r_lat = 0.0, r_lon = 0.0;
             Geodesic::WGS84().Direct(m_lat, m_lon, out_azi, step, r_lat, r_lon);
             if (!std::isfinite(r_lat) || !std::isfinite(r_lon)) continue;
-            if (point_on_ring_boundary(polygon, lines, r_lat, r_lon)) continue;
+            if (point_on_ring_boundary(polygon, lines, line_spheres, ring_sphere, r_lat, r_lon)) continue;
             const Line probe = Geodesic::WGS84().InverseLine(
                 m_lat, m_lon, r_lat, r_lon, Intersect::LineCaps);
             if (!std::isfinite(probe.Distance()) || probe.Distance() <= kSolverToleranceM) continue;
+            const BoundingSphere probe_sphere = sphere_for_line(probe);
             bool clear = true;
             for (size_t j = 0; j < lines.size(); ++j) {
                 if (j == i) continue;
+                if (spheres_disjoint(probe_sphere, line_spheres[j])) continue;
                 const auto hit = intersect(probe, lines[j]);
                 if (!hit.valid || hit.intersects) {
                     clear = false;
@@ -269,36 +335,148 @@ bool find_strictly_exterior_point(
     return false;
 }
 
-// Exact Jordan-curve crossing-parity fallback for long-perimeter polygons
-// where azimuthal winding can cancel identically to 0 when both X and -X lie inside.
-PointLocation locate_by_crossing_parity(
+RingLocateContext build_ring_locate_context(
     std::span<const Point> polygon,
-    const std::vector<Line>& lines,
-    double lat,
-    double lon,
     double signed_area
 ) {
-    double ref_lat = 0.0, ref_lon = 0.0;
-    if (!find_strictly_exterior_point(polygon, lines, signed_area, ref_lat, ref_lon)) {
+    RingLocateContext ctx;
+    if (polygon.size() < kMinRingVertices) return ctx;
+    ctx.lines = edges(polygon);
+    ctx.line_spheres = spheres_for_lines(ctx.lines);
+    ctx.ring_sphere = sphere_for_ring(ctx.line_spheres);
+    const bool is_small = ctx.ring_sphere.valid && ctx.ring_sphere.r < kSmallRingSphereRadiusM;
+    if (!is_small && signed_area != 0.0) {
+        ctx.has_exterior_ref = find_strictly_exterior_point(
+            polygon, ctx.lines, ctx.line_spheres, ctx.ring_sphere,
+            signed_area, ctx.ref_lat, ctx.ref_lon);
+        if (ctx.has_exterior_ref) {
+            ctx.ref_vertex_azimuths.reserve(polygon.size());
+            for (const auto& p : polygon) {
+                double dist = 0.0, az1 = 0.0, az2 = 0.0;
+                Geodesic::WGS84().Inverse(ctx.ref_lat, ctx.ref_lon,
+                    p.lat_ndeg / kScale, p.lon_ndeg / kScale, dist, az1, az2);
+                if (std::isfinite(az1)) {
+                    ctx.ref_vertex_azimuths.push_back(normalize_azimuth_180(az1));
+                }
+            }
+            std::sort(ctx.ref_vertex_azimuths.begin(), ctx.ref_vertex_azimuths.end());
+        }
+    }
+    return ctx;
+}
+
+// Hardened Jordan-curve crossing-parity locator for large rings where
+// azimuthal winding cannot be trusted.
+PointLocation locate_by_crossing_parity(
+    std::span<const Point> polygon,
+    const RingLocateContext& ctx,
+    double lat,
+    double lon
+) {
+    if (!ctx.has_exterior_ref) {
         return PointLocation::outside;
     }
 
+    // 1. Direct segment R -> X when clear of vertices/collinearity.
     size_t crossings = 0;
-    if (count_transverse_crossings(ref_lat, ref_lon, lat, lon, lines, crossings)) {
+    if (count_transverse_crossings(ctx.ref_lat, ctx.ref_lon, lat, lon,
+                                   ctx.lines, ctx.line_spheres, ctx.ring_sphere, crossings)) {
         return (crossings % 2 == 1) ? PointLocation::inside : PointLocation::outside;
     }
 
-    // Fallback: two-segment path R -> W -> X over 96 deterministic Fibonacci-sphere waypoints.
-    constexpr size_t kWaypoints = 96;
+    // 2. Angular-gap-guided rays from X, filtered against ref_vertex_azimuths via binary search.
+    std::vector<double> x_vertex_azimuths;
+    x_vertex_azimuths.reserve(polygon.size());
+    for (const auto& p : polygon) {
+        double dist = 0.0, az1 = 0.0, az2 = 0.0;
+        Geodesic::WGS84().Inverse(lat, lon, p.lat_ndeg / kScale, p.lon_ndeg / kScale,
+            dist, az1, az2);
+        if (std::isfinite(az1)) {
+            x_vertex_azimuths.push_back(normalize_azimuth_180(az1));
+        }
+    }
+    if (!x_vertex_azimuths.empty()) {
+        std::sort(x_vertex_azimuths.begin(), x_vertex_azimuths.end());
+        struct AngularGap {
+            double width;
+            double mid_az;
+        };
+        std::vector<AngularGap> gaps;
+        gaps.reserve(x_vertex_azimuths.size());
+        for (size_t i = 0; i < x_vertex_azimuths.size(); ++i) {
+            const double a = x_vertex_azimuths[i];
+            const double b = (i + 1 < x_vertex_azimuths.size())
+                ? x_vertex_azimuths[i + 1]
+                : (x_vertex_azimuths.front() + 360.0);
+            const double width = b - a;
+            if (width > 1e-9) {
+                gaps.push_back({width, Math::AngNormalize(a + 0.5 * width)});
+            }
+        }
+        std::sort(gaps.begin(), gaps.end(), [](const AngularGap& lhs, const AngularGap& rhs) {
+            return lhs.width > rhs.width;
+        });
+        const double ref_az_margin = std::min(0.05, 90.0 / static_cast<double>(polygon.size() + 1));
+        constexpr std::array<double, 4> kGapDistancesM{1'000'000.0, 3'500'000.0, 7'000'000.0, 200'000.0};
+        for (const auto& gap : gaps) {
+            for (const double dist_m : kGapDistancesM) {
+                double w_lat = 0.0, w_lon = 0.0;
+                Geodesic::WGS84().Direct(lat, lon, gap.mid_az, dist_m, w_lat, w_lon);
+                if (!std::isfinite(w_lat) || !std::isfinite(w_lon)) continue;
+                double d_rw = 0.0, az_rw = 0.0, az_wr = 0.0;
+                const double arc_rw = Geodesic::WGS84().Inverse(
+                    ctx.ref_lat, ctx.ref_lon, w_lat, w_lon, d_rw, az_rw, az_wr);
+                if (!std::isfinite(d_rw) || !std::isfinite(arc_rw) ||
+                    d_rw <= 10.0 * kSolverToleranceM || arc_rw >= 179.9) {
+                    continue;
+                }
+                if (!azimuth_clear_of_sorted(normalize_azimuth_180(az_rw),
+                                             ctx.ref_vertex_azimuths, ref_az_margin)) {
+                    continue;
+                }
+                if (point_on_ring_boundary(polygon, ctx.lines, ctx.line_spheres, ctx.ring_sphere,
+                                           w_lat, w_lon)) {
+                    continue;
+                }
+                size_t c1 = 0, c2 = 0;
+                if (count_transverse_crossings(ctx.ref_lat, ctx.ref_lon, w_lat, w_lon,
+                                               ctx.lines, ctx.line_spheres, ctx.ring_sphere, c1) &&
+                    count_transverse_crossings(w_lat, w_lon, lat, lon,
+                                               ctx.lines, ctx.line_spheres, ctx.ring_sphere, c2)) {
+                    return ((c1 + c2) % 2 == 1) ? PointLocation::inside : PointLocation::outside;
+                }
+            }
+        }
+    }
+
+    // 3. Query-seeded dynamic Fibonacci fallback of max(320, 2 * N + 64) waypoints.
+    const size_t waypoints = std::max<size_t>(320, 2 * polygon.size() + 64);
+    auto canonical_bits = [](double v) -> uint64_t {
+        if (v == 0.0) v = 0.0;
+        return std::bit_cast<uint64_t>(v);
+    };
+    uint64_t seed = canonical_bits(lat) ^ (canonical_bits(lon) * 0x9e3779b97f4a7c15ULL);
+    seed ^= seed >> 30;
+    seed *= 0xbf58476d1ce4e5b9ULL;
+    seed ^= seed >> 27;
+    seed *= 0x94d049bb133111ebULL;
+    seed ^= seed >> 31;
+    const double lon_offset = static_cast<double>(seed & 0xffffffffULL) * (360.0 / 4294967296.0);
+    const double phase = (static_cast<double>((seed >> 32) & 0xffffffffULL) + 0.5) / 4294967296.0;
     constexpr double kGoldenAngleDeg = 137.50776405003785;
-    for (size_t k = 0; k < kWaypoints; ++k) {
-        const double z = 1.0 - (2.0 * (static_cast<double>(k) + 0.5)) / static_cast<double>(kWaypoints);
-        const double w_lat = std::asin(std::clamp(z, -1.0, 1.0)) * (180.0 / 3.14159265358979323846);
-        const double w_lon = Math::AngNormalize(static_cast<double>(k) * kGoldenAngleDeg);
-        if (point_on_ring_boundary(polygon, lines, w_lat, w_lon)) continue;
+    constexpr double kRadToDeg = 180.0 / 3.14159265358979323846;
+    for (size_t k = 0; k < waypoints; ++k) {
+        const double z = 1.0 - (2.0 * (static_cast<double>(k) + phase)) / static_cast<double>(waypoints);
+        const double w_lat = std::asin(std::clamp(z, -1.0, 1.0)) * kRadToDeg;
+        const double w_lon = Math::AngNormalize(lon_offset + static_cast<double>(k) * kGoldenAngleDeg);
+        if (point_on_ring_boundary(polygon, ctx.lines, ctx.line_spheres, ctx.ring_sphere, w_lat, w_lon)) {
+            continue;
+        }
         size_t c1 = 0, c2 = 0;
-        if (count_transverse_crossings(ref_lat, ref_lon, w_lat, w_lon, lines, c1) &&
-            count_transverse_crossings(w_lat, w_lon, lat, lon, lines, c2)) {
+        if (count_transverse_crossings(ctx.ref_lat, ctx.ref_lon, w_lat, w_lon,
+                                       ctx.lines, ctx.line_spheres, ctx.ring_sphere, c1) &&
+            count_transverse_crossings(w_lat, w_lon, lat, lon,
+                                       ctx.lines, ctx.line_spheres, ctx.ring_sphere, c2)) {
             return ((c1 + c2) % 2 == 1) ? PointLocation::inside : PointLocation::outside;
         }
     }
@@ -307,48 +485,67 @@ PointLocation locate_by_crossing_parity(
 
 // Work in degrees without rounding derived edge positions back onto the
 // nanodegree grid: that would move a point off its own geodesic boundary.
-PointLocation locate(std::span<const Point> polygon, double lat, double lon,
-                     double signed_area, double perimeter_m,
-                     const std::vector<Line>* prepared = nullptr) {
-    if (polygon.size() < kMinRingVertices || signed_area == 0) return PointLocation::outside;
-    double winding = 0;
-    double previous_azimuth = 0, first_azimuth = 0;
-    for (size_t i = 0; i < polygon.size(); ++i) {
-        const auto& p = polygon[i];
-        if (!valid(p)) return PointLocation::outside;
-        double distance, azimuth, end_azimuth;
-        Geodesic::WGS84().Inverse(lat, lon, p.lat_ndeg / kScale, p.lon_ndeg / kScale,
-            distance, azimuth, end_azimuth);
-        if (distance <= kSolverToleranceM) return PointLocation::boundary;
-        if (i == 0) first_azimuth = azimuth;
-        else winding += Math::AngDiff(previous_azimuth, azimuth);
-        previous_azimuth = azimuth;
-
-        const auto line = prepared ? (*prepared)[i] : edge(p, polygon[(i + 1) % polygon.size()]);
-        double along, azi, ignored;
-        Geodesic::WGS84().Inverse(p.lat_ndeg / kScale, p.lon_ndeg / kScale,
-            lat, lon, along, azi, ignored);
-        if (along <= line.Distance() + kSolverToleranceM) {
-            double edge_lat, edge_lon, separation;
-            line.Position(std::min(along, line.Distance()), edge_lat, edge_lon);
-            Geodesic::WGS84().Inverse(lat, lon, edge_lat, edge_lon, separation);
-            if (separation <= kSolverToleranceM) return PointLocation::boundary;
-        }
-    }
-    winding += Math::AngDiff(previous_azimuth, first_azimuth);
-    // Azimuth increases clockwise. The sign also distinguishes the smaller
-    // polygon from its antipodal winding, and is independent of ring order.
-    if (std::abs(winding) > 180.0) {
-        return winding * signed_area < 0 ? PointLocation::inside : PointLocation::outside;
-    }
-    if (perimeter_m < kAntipodalWindingPerimeterThresholdM) {
+PointLocation locate(
+    std::span<const Point> polygon,
+    double lat,
+    double lon,
+    double signed_area,
+    const RingLocateContext& ctx
+) {
+    if (polygon.size() < kMinRingVertices || signed_area == 0.0 ||
+        ctx.lines.size() != polygon.size() || ctx.line_spheres.size() != polygon.size()) {
         return PointLocation::outside;
     }
-    if (prepared) {
-        return locate_by_crossing_parity(polygon, *prepared, lat, lon, signed_area);
+    double qx = 0.0, qy = 0.0, qz = 0.0;
+    const bool has_ecef = ecef_point(lat, lon, qx, qy, qz);
+    const bool is_small = ctx.ring_sphere.valid && ctx.ring_sphere.r < kSmallRingSphereRadiusM;
+    if (is_small) {
+        if (has_ecef && point_outside_sphere(qx, qy, qz, ctx.ring_sphere)) {
+            return PointLocation::outside;
+        }
+        double winding = 0.0;
+        double previous_azimuth = 0.0, first_azimuth = 0.0;
+        for (size_t i = 0; i < polygon.size(); ++i) {
+            const auto& p = polygon[i];
+            if (!valid(p)) return PointLocation::outside;
+            double distance = 0.0, azimuth = 0.0, end_azimuth = 0.0;
+            Geodesic::WGS84().Inverse(lat, lon, p.lat_ndeg / kScale, p.lon_ndeg / kScale,
+                distance, azimuth, end_azimuth);
+            if (distance <= kSolverToleranceM) return PointLocation::boundary;
+            if (i == 0) first_azimuth = azimuth;
+            else winding += Math::AngDiff(previous_azimuth, azimuth);
+            previous_azimuth = azimuth;
+
+            if (has_ecef && point_outside_sphere(qx, qy, qz, ctx.line_spheres[i])) {
+                continue;
+            }
+            const auto& line = ctx.lines[i];
+            double along = 0.0, azi = 0.0, ignored = 0.0;
+            Geodesic::WGS84().Inverse(p.lat_ndeg / kScale, p.lon_ndeg / kScale,
+                lat, lon, along, azi, ignored);
+            if (along <= line.Distance() + kSolverToleranceM) {
+                double edge_lat = 0.0, edge_lon = 0.0, separation = 0.0;
+                line.Position(std::min(along, line.Distance()), edge_lat, edge_lon);
+                Geodesic::WGS84().Inverse(lat, lon, edge_lat, edge_lon, separation);
+                if (separation <= kSolverToleranceM) return PointLocation::boundary;
+            }
+        }
+        winding += Math::AngDiff(previous_azimuth, first_azimuth);
+        // Azimuth increases clockwise. The sign also distinguishes the smaller
+        // polygon from its antipodal winding, and is independent of ring order.
+        if (std::abs(winding) > 180.0) {
+            return winding * signed_area < 0.0 ? PointLocation::inside : PointLocation::outside;
+        }
+        return PointLocation::outside;
     }
-    const auto lines = edges(polygon);
-    return locate_by_crossing_parity(polygon, lines, lat, lon, signed_area);
+
+    for (const auto& p : polygon) {
+        if (!valid(p)) return PointLocation::outside;
+    }
+    if (point_on_ring_boundary(polygon, ctx.lines, ctx.line_spheres, ctx.ring_sphere, lat, lon)) {
+        return PointLocation::boundary;
+    }
+    return locate_by_crossing_parity(polygon, ctx, lat, lon);
 }
 } // namespace
 
@@ -453,17 +650,23 @@ PointLocation locate_point(std::span<const Point> polygon, const Point& point) {
     const NearestRounding rounding;
     const auto metrics = measure_polygon(polygon);
     if (!metrics) return PointLocation::outside;
+    const auto ctx = build_ring_locate_context(polygon, metrics->signed_area_sqm);
     return locate(polygon, point.lat_ndeg / kScale, point.lon_ndeg / kScale,
-        metrics->signed_area_sqm, metrics->perimeter_m);
+        metrics->signed_area_sqm, ctx);
 }
 
 bool polygon_interiors_overlap(std::span<const Point> a, std::span<const Point> b) {
     const NearestRounding rounding;
     const auto am = measure_polygon(a), bm = measure_polygon(b);
     if (!am || !bm || am->area_sqm() == 0 || bm->area_sqm() == 0) return false;
-    const auto ae = edges(a), be = edges(b);
-    const auto asph = spheres_for_lines(ae), bsph = spheres_for_lines(be);
-    const auto aring_sph = sphere_for_ring(asph), bring_sph = sphere_for_ring(bsph);
+    const auto actx = build_ring_locate_context(a, am->signed_area_sqm);
+    const auto bctx = build_ring_locate_context(b, bm->signed_area_sqm);
+    const auto& ae = actx.lines;
+    const auto& be = bctx.lines;
+    const auto& asph = actx.line_spheres;
+    const auto& bsph = bctx.line_spheres;
+    const auto& aring_sph = actx.ring_sphere;
+    const auto& bring_sph = bctx.ring_sphere;
     std::vector<std::vector<double>> cuts_a(ae.size());
     std::vector<std::vector<double>> cuts_b(be.size());
     for (size_t i = 0; i < ae.size(); ++i) cuts_a[i] = {0.0, ae[i].Distance()};
@@ -497,10 +700,10 @@ bool polygon_interiors_overlap(std::span<const Point> a, std::span<const Point> 
         }
     }
     for (const auto& p : a)
-        if (locate(b, p.lat_ndeg / kScale, p.lon_ndeg / kScale, bm->signed_area_sqm, bm->perimeter_m, &be) == PointLocation::inside)
+        if (locate(b, p.lat_ndeg / kScale, p.lon_ndeg / kScale, bm->signed_area_sqm, bctx) == PointLocation::inside)
             return true;
     for (const auto& p : b)
-        if (locate(a, p.lat_ndeg / kScale, p.lon_ndeg / kScale, am->signed_area_sqm, am->perimeter_m, &ae) == PointLocation::inside)
+        if (locate(a, p.lat_ndeg / kScale, p.lon_ndeg / kScale, am->signed_area_sqm, actx) == PointLocation::inside)
             return true;
     // Crossings at vertices can put an edge interior inside the other parcel
     // while all serialized vertices remain on its boundary. Test BOTH polygons'
@@ -512,7 +715,7 @@ bool polygon_interiors_overlap(std::span<const Point> a, std::span<const Point> 
             if (positions[j] - positions[j - 1] <= kSolverToleranceM) continue;
             double lat, lon;
             ae[i].Position((positions[j] + positions[j - 1]) / 2, lat, lon);
-            if (locate(b, lat, lon, bm->signed_area_sqm, bm->perimeter_m, &be) == PointLocation::inside) return true;
+            if (locate(b, lat, lon, bm->signed_area_sqm, bctx) == PointLocation::inside) return true;
         }
     }
     for (size_t i = 0; i < be.size(); ++i) {
@@ -522,7 +725,7 @@ bool polygon_interiors_overlap(std::span<const Point> a, std::span<const Point> 
             if (positions[j] - positions[j - 1] <= kSolverToleranceM) continue;
             double lat, lon;
             be[i].Position((positions[j] + positions[j - 1]) / 2, lat, lon);
-            if (locate(a, lat, lon, am->signed_area_sqm, am->perimeter_m, &ae) == PointLocation::inside) return true;
+            if (locate(a, lat, lon, am->signed_area_sqm, actx) == PointLocation::inside) return true;
         }
     }
     return false;
@@ -640,9 +843,7 @@ std::optional<uint64_t> area_square_centimetres(const Geometry& geometry) {
 struct PreparedGeometry::Impl {
     struct PreparedRing {
         const Ring* points;
-        std::vector<Line> lines;
-        std::vector<BoundingSphere> line_spheres;
-        BoundingSphere ring_sphere;
+        RingLocateContext ctx;
         double area;
         double perimeter;
     };
@@ -654,7 +855,7 @@ struct PreparedGeometry::Impl {
         for (const auto& part : parts) {
             const auto location = [&](const PreparedRing& ring) {
                 return coordinates::locate(
-                    *ring.points, latitude, longitude, ring.area, ring.perimeter, &ring.lines);
+                    *ring.points, latitude, longitude, ring.area, ring.ctx);
             };
             const auto outer = location(part.front());
             if (outer == PointLocation::boundary) return outer;
@@ -681,14 +882,10 @@ PreparedGeometry::PreparedGeometry(const Geometry& geometry) : impl_(std::make_u
             const auto metrics = measure_polygon(*ring);
             if (metrics) accumulate_metrics(total, *metrics, !prepared.empty());
             else measurable = false;
-            auto ring_lines = metrics ? edges(*ring) : std::vector<Line>{};
-            auto ring_line_spheres = spheres_for_lines(ring_lines);
-            const auto ring_sphere = sphere_for_ring(ring_line_spheres);
+            auto ctx = metrics ? build_ring_locate_context(*ring, metrics->signed_area_sqm) : RingLocateContext{};
             prepared.push_back({
                 ring,
-                std::move(ring_lines),
-                std::move(ring_line_spheres),
-                ring_sphere,
+                std::move(ctx),
                 metrics ? metrics->signed_area_sqm : 0.0,
                 metrics ? metrics->perimeter_m : 0.0
             });
@@ -704,8 +901,9 @@ size_t PreparedGeometry::memory_bytes() const {
     size_t result = sizeof(*this) + sizeof(Impl);
     for (const auto& part : impl_->parts) for (const auto& ring : part)
         result += sizeof(ring) + ring.points->capacity() * sizeof(Point) +
-            ring.lines.capacity() * sizeof(Line) +
-            ring.line_spheres.capacity() * sizeof(BoundingSphere);
+            ring.ctx.lines.capacity() * sizeof(Line) +
+            ring.ctx.line_spheres.capacity() * sizeof(BoundingSphere) +
+            ring.ctx.ref_vertex_azimuths.capacity() * sizeof(double);
     return result;
 }
 PointLocation PreparedGeometry::locate(const Point& point) const {
@@ -719,7 +917,7 @@ std::optional<double> PreparedGeometry::distance_m(const Point& point, double st
     if (locate(point) != PointLocation::outside) return 0;
     double best = std::numeric_limits<double>::infinity();
     for (const auto& part : impl_->parts) for (const auto& ring : part)
-        for (const auto& line : ring.lines)
+        for (const auto& line : ring.ctx.lines)
             best = std::min(best, edge_distance(line, point, std::min(best, stop_above)));
     return std::isfinite(best) ? std::optional<double>(best) : std::nullopt;
 }
@@ -740,15 +938,15 @@ bool PreparedGeometry::overlaps(const PreparedGeometry& other) const {
     for (const auto& apart : a) for (const auto& aring : apart) {
         for (const auto& point : *aring.points)
             if (other.locate(point) == PointLocation::inside) return true;
-        for (size_t i = 0; i < aring.lines.size(); ++i) {
-            a_edges.push_back({&aring.lines[i], &aring.line_spheres[i], &aring.ring_sphere});
+        for (size_t i = 0; i < aring.ctx.lines.size(); ++i) {
+            a_edges.push_back({&aring.ctx.lines[i], &aring.ctx.line_spheres[i], &aring.ctx.ring_sphere});
         }
     }
     for (const auto& bpart : b) for (const auto& bring : bpart) {
         for (const auto& point : *bring.points)
             if (locate(point) == PointLocation::inside) return true;
-        for (size_t j = 0; j < bring.lines.size(); ++j) {
-            b_edges.push_back({&bring.lines[j], &bring.line_spheres[j], &bring.ring_sphere});
+        for (size_t j = 0; j < bring.ctx.lines.size(); ++j) {
+            b_edges.push_back({&bring.ctx.lines[j], &bring.ctx.line_spheres[j], &bring.ctx.ring_sphere});
         }
     }
 
@@ -818,6 +1016,9 @@ GeometryValidation validate_geometry(const Geometry& geometry) {
     if (geometry.polygons.empty() || geometry.polygons.size() > kMaxGeometryParts)
         return fail("part_count", "Geometry needs 1..16 polygon parts");
     size_t vertices = 0, ring_count = 0;
+    const bool multi_part = geometry.polygons.size() > 1;
+    std::vector<std::unique_ptr<PreparedGeometry>> prepared_parts;
+    if (multi_part) prepared_parts.reserve(geometry.polygons.size());
     for (size_t p = 0; p < geometry.polygons.size(); ++p) {
         const auto& part = geometry.polygons[p];
         const auto all_rings = rings(part);
@@ -839,10 +1040,12 @@ GeometryValidation validate_geometry(const Geometry& geometry) {
                     polygon_interiors_overlap(part.holes[h], part.holes[j]))
                     return fail("holes_overlap", "Holes must be disjoint and cannot touch", p, h + 1);
         }
-        for (size_t j = 0; j < p; ++j) {
-            const Geometry a{{part}}, b{{geometry.polygons[j]}};
-            if (geometry_interiors_overlap(a, b))
-                return fail("parts_overlap", "Polygon parts must have disjoint interiors", p);
+        if (multi_part) {
+            prepared_parts.push_back(std::make_unique<PreparedGeometry>(Geometry{{part}}));
+            for (size_t j = 0; j < p; ++j) {
+                if (prepared_parts[p]->overlaps(*prepared_parts[j]))
+                    return fail("parts_overlap", "Polygon parts must have disjoint interiors", p);
+            }
         }
     }
     return {};

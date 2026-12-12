@@ -629,6 +629,66 @@ void long_path_tests(const std::filesystem::path& root, const Fixture& fixture) 
     expect(restored.load_from_file_result(backup, fixture.password).ok() && restored.unlock(fixture.password, 10), "long Unicode backup restore");
     fixture.verify(restored, 11);
 }
+
+void f_wallet_09_persist_io_tests(const std::filesystem::path& root) {
+    const auto dir = root / "f-wallet-09-io";
+    std::filesystem::create_directories(dir);
+
+    const auto src = dir / "src.dat";
+    const auto dst = dir / "dst.dat";
+    write(src, bytes{'n', 'e', 'w'});
+    write(dst, bytes{'o', 'l', 'd'});
+
+    // rename_file_durably(replace_existing=false) must fail without clobbering dst on POSIX & Windows.
+    std::error_code ec;
+    expect(!rename_file_durably(wallet_path_string(src), wallet_path_string(dst), false, ec),
+           "F-WALLET-09 rename_file_durably(replace_existing=false) refuses to clobber existing destination");
+    expect(read(dst) == (bytes{'o', 'l', 'd'}),
+           "F-WALLET-09 failed non-replacing rename preserves destination bytes");
+    expect(read(src) == (bytes{'n', 'e', 'w'}),
+           "F-WALLET-09 failed non-replacing rename preserves source bytes");
+
+    const auto fresh_dst = dir / "fresh.dat";
+    expect(rename_file_durably(wallet_path_string(src), wallet_path_string(fresh_dst), false, ec),
+           "F-WALLET-09 rename_file_durably(replace_existing=false) publishes to absent destination");
+    expect(read(fresh_dst) == (bytes{'n', 'e', 'w'}) && !std::filesystem::exists(src),
+           "F-WALLET-09 exclusive publish moves content cleanly");
+
+    // create_crash_safe_backup keeps live file intact while writing .bak.
+    const auto live = dir / "live.dat";
+    const auto bak = dir / "live.dat.bak";
+    write(live, bytes{'l', 'i', 'v', 'e', '1'});
+    expect(set_private_file_permissions(wallet_path_string(live)),
+           "F-WALLET-09 set_private_file_permissions succeeds on regular file");
+    expect(create_crash_safe_backup(wallet_path_string(live), wallet_path_string(bak)),
+           "F-WALLET-09 create_crash_safe_backup writes backup");
+    expect(read(live) == (bytes{'l', 'i', 'v', 'e', '1'}) && read(bak) == (bytes{'l', 'i', 'v', 'e', '1'}),
+           "F-WALLET-09 crash-safe backup preserves live file and duplicates exact bytes to .bak");
+
+#ifndef _WIN32
+    // fd-based O_NOFOLLOW + fstat + fchmod tightens 0644 regular files to 0600 and rejects symlinks.
+    const auto loose = dir / "loose.dat";
+    write(loose, bytes{'x'});
+    expect(::chmod(loose.c_str(), 0644) == 0, "F-WALLET-09 set 0644 fixture");
+    expect(set_private_file_permissions(wallet_path_string(loose)),
+           "F-WALLET-09 set_private_file_permissions tightens 0644 regular file");
+    struct stat st {};
+    expect(::lstat(loose.c_str(), &st) == 0 && (st.st_mode & 0777) == 0600,
+           "F-WALLET-09 regular file tightened to 0600");
+
+    const auto link_path = dir / "symlink.dat";
+    std::filesystem::create_symlink(loose, link_path, ec);
+    expect(!ec, "F-WALLET-09 create symlink fixture");
+    expect(!set_private_file_permissions(wallet_path_string(link_path)),
+           "F-WALLET-09 set_private_file_permissions rejects symlink via O_NOFOLLOW");
+
+    const auto bak_link = dir / "bak-symlink.dat";
+    std::filesystem::create_symlink(loose, bak_link, ec);
+    expect(!ec, "F-WALLET-09 create backup symlink fixture");
+    expect(!create_crash_safe_backup(wallet_path_string(live), wallet_path_string(bak_link)),
+           "F-WALLET-09 create_crash_safe_backup refuses to overwrite a symlink backup path");
+#endif
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -647,6 +707,7 @@ int main(int argc, char** argv) {
         failure_tests(root, fixture); native_tests(root, fixture); path_tests(root, fixture);
         load_state_regression_tests(root, fixture);
         long_path_tests(root, fixture);
+        f_wallet_09_persist_io_tests(root);
         std::vector<std::filesystem::path> pending{root};
         while (!pending.empty()) {
             const auto directory = wallet_path(wallet_path_string(pending.back()));

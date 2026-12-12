@@ -1,5 +1,6 @@
 #include "geocoin/consensus/consensus.hpp"
 #include "geocoin/consensus/consensus_internal.hpp"
+#include "geocoin/utils/bytes.hpp"
 #include <exception>
 
 namespace geocoin::consensus {
@@ -16,7 +17,10 @@ bool check_transaction(
     if (!core::is_known_transaction_type(tx.type)) {
         return state.invalid(RejectCode::INVALID, "bad-tx-type", "unknown transaction type");
     }
-    if (tx.is_coinbase() && tx.type != core::TransactionType::STANDARD) {
+    if (tx.inputs.size() == 1 &&
+        utils::is_null_hash256(tx.inputs[0].prev_tx_hash) &&
+        tx.inputs[0].vout == 0xFFFFFFFFu &&
+        tx.type != core::TransactionType::STANDARD) {
         return state.invalid(RejectCode::INVALID, "bad-cb-type", "coinbase must be a standard transaction");
     }
     if (tx.witness_version != params::WITNESS_FORMAT_VERSION_CURRENT) {

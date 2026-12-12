@@ -696,6 +696,8 @@ void test_chainstate_persistence_metadata_loads()
     const auto coinbase = geocoin::core::Transaction::create_coinbase(
         1, issuer, 10 * geocoin::consensus::params::DUST_LIMIT);
     expect(state.apply_transaction(coinbase, 1, true), "issuer funding UTXO applies");
+    expect(state.set_height(geocoin::consensus::params::COINBASE_MATURITY + 1),
+           "advance chain height so height-1 coinbase UTXO is mature");
 
     geocoin::core::TxInput input;
     input.prev_tx_hash = coinbase.get_hash();

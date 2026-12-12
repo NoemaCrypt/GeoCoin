@@ -68,13 +68,15 @@
         [fields addArrangedSubview:_sendButton];
         [body addArrangedSubview:card];
 
-        [core observeBalances:^(double available, double pending, double immature, double watch) {
+        [core observeBalances:^(int64_t available, int64_t pending, int64_t immature, int64_t watch) {
             (void)pending;
             (void)immature;
             (void)watch;
             GeoCoinSendCoinsPage* page = weakPage;
+            if (!page) return;
             NSString* caption = [page.core localized:@"Available Balance:" context:@"SendCoinsPage"];
-            page.balance.stringValue = [NSString stringWithFormat:@"%@ %.8f GC", caption, available];
+            page.balance.stringValue = [NSString stringWithFormat:@"%@ %@", caption,
+                [page.core formatAmountWithUnit:available]];
             page.sendButton.enabled = page.core.isWalletLoaded;
         }];
     }

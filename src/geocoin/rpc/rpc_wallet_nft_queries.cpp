@@ -58,7 +58,10 @@ void RPCServer::register_wallet_nft_query_methods() {
                         {"native_geometry", nft::coordinates::geometry_to_json(metadata.geometry)},
                         {"geography", nft_geography_to_json(metadata)}}}};
             } catch (const nft::coordinates::GeometryError& error) {
-                throw RPCException(RPC_INVALID_PARAMETER, nft::coordinates::geometry_issue_to_json(error.issue).dump());
+                throw RPCException(
+                    RPC_INVALID_PARAMETER,
+                    nft::coordinates::geometry_issue_to_json(error.issue)
+                        .dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
             }
         },
         .category = "nft",

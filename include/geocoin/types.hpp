@@ -7,11 +7,8 @@
 #include <string>
 #include <limits>
 #include <new>
-#include <openssl/crypto.h>
+#include "geocoin/utils/locked_memory.hpp"
 #include "geocoin/utils/u64_math.hpp"
-#if defined(__unix__) || defined(__APPLE__)
-#include <sys/mman.h>
-#endif
 
 namespace geocoin {
 
@@ -31,22 +28,17 @@ struct secure_allocator {
         if (n == 0) {
             return nullptr;
         }
-        void* p = ::operator new(n * sizeof(T));
-#if defined(__unix__) || defined(__APPLE__)
-        (void)mlock(p, n * sizeof(T));
-#endif
-        return static_cast<T*>(p);
+        if (n > (std::numeric_limits<std::size_t>::max)() / sizeof(T)) {
+            throw std::bad_array_new_length();
+        }
+        return static_cast<T*>(utils::locked_memory::allocate(n * sizeof(T), alignof(T)));
     }
 
     void deallocate(T* p, std::size_t n) noexcept {
         if (!p) {
             return;
         }
-        OPENSSL_cleanse(p, n * sizeof(T));
-#if defined(__unix__) || defined(__APPLE__)
-        (void)munlock(p, n * sizeof(T));
-#endif
-        ::operator delete(p);
+        utils::locked_memory::deallocate(p, n * sizeof(T));
     }
 };
 

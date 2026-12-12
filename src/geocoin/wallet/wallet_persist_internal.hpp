@@ -133,20 +133,23 @@ inline bool constant_time_compare(const uint8_t* a, const uint8_t* b, size_t n) 
     return diff == 0;
 }
 
-inline void append_u32_le(bytes& out, uint32_t value) {
+template <typename ByteContainer>
+inline void append_u32_le(ByteContainer& out, uint32_t value) {
     out.push_back(static_cast<byte>(value & 0xFFu));
     out.push_back(static_cast<byte>((value >> 8) & 0xFFu));
     out.push_back(static_cast<byte>((value >> 16) & 0xFFu));
     out.push_back(static_cast<byte>((value >> 24) & 0xFFu));
 }
 
-inline void append_u64_le(bytes& out, uint64_t value) {
+template <typename ByteContainer>
+inline void append_u64_le(ByteContainer& out, uint64_t value) {
     for (int i = 0; i < 8; ++i) {
         out.push_back(static_cast<byte>((value >> (i * 8)) & 0xFFu));
     }
 }
 
-inline void append_i64_le(bytes& out, int64_t value) {
+template <typename ByteContainer>
+inline void append_i64_le(ByteContainer& out, int64_t value) {
     append_u64_le(out, static_cast<uint64_t>(value));
 }
 
@@ -167,6 +170,8 @@ bool rename_file_durably(
 bool sync_parent_directory(const std::string& filename);
 // Publish without overwriting even when another process creates the destination.
 bool publish_wallet_file_exclusive(const std::string& source, const std::string& destination);
+// Copy live wallet to a synced temp file and atomically replace bak_path without moving live_path.
+bool create_crash_safe_backup(const std::string& live_path, const std::string& bak_path);
 bool read_wallet_encryption_flag(const std::string& path, bool& encrypted);
 bool derive_hmac_key_from_encrypted(
     const std::string& password,

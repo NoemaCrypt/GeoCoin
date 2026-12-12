@@ -272,7 +272,8 @@ bool ChainState::apply_nft_transaction_(const core::Transaction& tx, Height heig
 bool ChainState::validate_nft_transaction_(
     const core::Transaction& tx,
     std::optional<Height> evaluation_height,
-    bool require_canonical
+    bool require_canonical,
+    consensus::ValidationState* validation
 ) const {
     // The NFT payload signature authorizes from/to/fee, but it is not bound to
     // the outer inputs. A copied signature must not move or burn an NFT using
@@ -297,7 +298,7 @@ bool ChainState::validate_nft_transaction_(
         }
         return nft::NFTValidator::validate_nft_creation(
                    *tx.nft_create, nft_registry_, require_canonical) &&
-               verify_owned_utxo_inputs_(tx, nullptr, evaluation_height, require_canonical);
+               verify_owned_utxo_inputs_(tx, nullptr, evaluation_height, require_canonical, validation);
     }
     if (tx.type == core::TransactionType::NFT_TRANSFER) {
         if (!tx.nft_transfer.has_value()) {
@@ -307,7 +308,7 @@ bool ChainState::validate_nft_transaction_(
         Amount actual_fee = 0;
         return nft::NFTValidator::validate_nft_transfer(
                    *tx.nft_transfer, nft_registry_, require_canonical) &&
-               verify_owned_utxo_inputs_(tx, &actual_fee, evaluation_height, require_canonical) &&
+               verify_owned_utxo_inputs_(tx, &actual_fee, evaluation_height, require_canonical, validation) &&
                tx.nft_transfer->fee == actual_fee &&
                spends_owner_output(tx, tx.nft_transfer->from);
     }
@@ -319,7 +320,7 @@ bool ChainState::validate_nft_transaction_(
         Amount actual_fee = 0;
         return nft::NFTValidator::validate_nft_burn(
                    *tx.nft_burn, nft_registry_, require_canonical) &&
-               verify_owned_utxo_inputs_(tx, &actual_fee, evaluation_height, require_canonical) &&
+               verify_owned_utxo_inputs_(tx, &actual_fee, evaluation_height, require_canonical, validation) &&
                tx.nft_burn->fee == actual_fee &&
                spends_owner_output(tx, tx.nft_burn->owner);
     }

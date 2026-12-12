@@ -4,16 +4,32 @@
 #include <sstream>
 #include <iostream>
 #include <filesystem>
+#include <stdexcept>
+#include <system_error>
 
 namespace geocoin::utils {
 
 std::map<std::string, std::vector<std::string>> read_config_file(const std::string& config_path) {
     std::map<std::string, std::vector<std::string>> config;
 
-    std::ifstream file(path_from_utf8(config_path));
-    if (!file.good()) {
+    const std::filesystem::path fs_path = path_from_utf8(config_path);
+    std::error_code ec;
+    const std::filesystem::file_status status = std::filesystem::status(fs_path, ec);
+    if (ec == std::errc::no_such_file_or_directory ||
+        (!ec && status.type() == std::filesystem::file_type::not_found)) {
         // Файл не найден - это нормально
         return config;
+    }
+    if (ec) {
+        throw std::runtime_error("Failed to inspect config file '" + config_path + "': " + ec.message());
+    }
+    if (status.type() == std::filesystem::file_type::directory) {
+        throw std::runtime_error("Config path is a directory: " + config_path);
+    }
+
+    std::ifstream file(fs_path);
+    if (!file.is_open()) {
+        throw std::runtime_error("Failed to open config file: " + config_path);
     }
 
     std::string line;
@@ -50,6 +66,10 @@ std::map<std::string, std::vector<std::string>> read_config_file(const std::stri
         if (!key.empty()) {
             config[key].push_back(value);
         }
+    }
+
+    if (file.bad()) {
+        throw std::runtime_error("I/O error while reading config file: " + config_path);
     }
 
     return config;

@@ -705,7 +705,7 @@ void test_body_write_failure_retry() {
     storage::BlockStorageTestAccess::refuse_writes(*chain.blocks, true);
     check(!sync.handle_block(remote.peer, branch.blocks[0]), "block body write failure is returned");
     const auto* index = chain.chain->find_block_index(branch.blocks[0].get_hash());
-    check(index && !index->has_data() && !index->is_failed(), "failed body write leaves a retryable index without data");
+    check(index == nullptr, "failed body write does not leave a dangling bodyless block index");
     storage::BlockStorageTestAccess::refuse_writes(*chain.blocks, false);
     check(sync.get_stats().download_queue_size == 1, "index without a saved body does not consume retry demand");
     (void)sync.handle_block(remote.peer, branch.blocks[1]);
@@ -727,8 +727,30 @@ void test_missing_indexed_body_discovery() {
     storage::BlockStorageTestAccess::refuse_writes(*chain.blocks, true);
     consensus::ValidationState failure;
     expect(!chain.chain->process_new_block(branch.blocks[0], failure) && failure.is_error(),
-           "create a validated index whose body write failed");
+           "body write failure returns error");
+    check(chain.chain->find_block_index(branch.blocks[0].get_hash()) == nullptr,
+          "failed body write erases newly created block index entry");
     storage::BlockStorageTestAccess::refuse_writes(*chain.blocks, false);
+
+    // Seed a genuine pre-existing header-only index on disk (as loaded on restart
+    // when a block index record exists without a stored body).
+    expect(chain.blocks->save_block(branch.blocks[0], 1, false), "persist block index record");
+    expect(chain.blocks->delete_block(branch.blocks[0].get_hash()), "remove body leaving header-only index");
+    chain.chain = std::make_shared<core::Blockchain>(chain.state, chain.blocks);
+    expect(chain.chain->initialize(), "reopen blockchain with header-only index");
+    const auto* header_only = chain.chain->find_block_index(branch.blocks[0].get_hash());
+    check(header_only && !header_only->has_data() && !header_only->is_failed(),
+          "persisted header-only index loads without data");
+
+    // F-CONS-04: accepting a child on top of a bodyless non-active parent must fail closed.
+    consensus::ValidationState child_state;
+    check(!chain.chain->accept_block(branch.blocks[1], child_state, nullptr) &&
+              child_state.is_error() && !child_state.is_invalid() &&
+              child_state.get_reject_reason() == "prev block body missing",
+          "F-CONS-04 accept_block rejects child of bodyless non-active parent with error");
+    check(chain.chain->find_block_index(branch.blocks[1].get_hash()) == nullptr,
+          "F-CONS-04 rejected child does not pollute block index");
+
     SyncManager sync(chain.state, chain.chain);
     Remote remote(2);
     sync.handle_inv(remote.peer, {branch.blocks[0].get_hash()});
@@ -912,11 +934,18 @@ void test_incomplete_header_anchor(bool saved_parent) {
     auto* faults = backend.get();
     test::TestChain chain(std::move(backend));
     Branch branch(chain, chain.chain->get_tip(), 2, 81);
-    faults->fail_journal = saved_parent;
-    storage::BlockStorageTestAccess::refuse_writes(*chain.blocks, !saved_parent);
-    consensus::ValidationState failure;
-    expect(!chain.chain->process_new_block(branch.blocks[0], failure), "retain an incomplete header anchor");
-    storage::BlockStorageTestAccess::refuse_writes(*chain.blocks, false);
+    if (saved_parent) {
+        faults->fail_journal = true;
+        consensus::ValidationState failure;
+        expect(!chain.chain->process_new_block(branch.blocks[0], failure), "retain an incomplete saved header anchor");
+    } else {
+        // After F-CONS-04, a failed save_block_to_disk() leaves no dangling index;
+        // a genuine bodyless header anchor originates from a header-only index record on disk.
+        expect(chain.blocks->save_block(branch.blocks[0], 1, false), "persist parent header index");
+        expect(chain.blocks->delete_block(branch.blocks[0].get_hash()), "remove parent body");
+        chain.chain = std::make_shared<core::Blockchain>(chain.state, chain.blocks);
+        expect(chain.chain->initialize(), "reopen blockchain with bodyless parent anchor");
+    }
     SyncManager sync(chain.state, chain.chain);
     Remote remote(2);
     expect(sync.start_sync(remote.peer, 2) && sync.handle_headers(remote.peer, {branch.blocks[1].header}),

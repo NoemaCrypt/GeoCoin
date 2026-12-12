@@ -56,7 +56,10 @@ nft::NFTMetadata parse_nft_metadata_from_rpc(
     try {
         metadata.geometry = nft::coordinates::geometry_from_json(required_field(metadata_json, "geometry", "metadata.geometry is required"));
     } catch (const nft::coordinates::GeometryError& error) {
-        throw RPCException(RPC_INVALID_PARAMETER, nft::coordinates::geometry_issue_to_json(error.issue).dump());
+        throw RPCException(
+            RPC_INVALID_PARAMETER,
+            nft::coordinates::geometry_issue_to_json(error.issue)
+                .dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
     }
     metadata.area_bits = optional_u64_field(metadata_json, "area_bits", 0, "metadata.area_bits must be an integer");
     metadata.created_at = optional_u64_field(

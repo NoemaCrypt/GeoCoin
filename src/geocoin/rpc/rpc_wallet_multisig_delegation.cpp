@@ -2,11 +2,14 @@
 #include "geocoin/utils/secure_memory.hpp"
 #include "geocoin/rpc/rpc_amount.hpp"
 #include "geocoin/rpc/rpc_params.hpp"
+#include "geocoin/wallet/address_funds.hpp"
 #include "geocoin/wallet/multisig.hpp"
 #include "geocoin/wallet/multisig_service.hpp"
 
 #include <algorithm>
 #include <chrono>
+#include <optional>
+#include <span>
 
 namespace geocoin::rpc {
 
@@ -75,7 +78,8 @@ Amount select_primary_inputs(
     state::ChainState& chain_state,
     const Address& primary_address,
     Amount total_needed,
-    std::vector<core::TxInput>& inputs
+    std::vector<core::TxInput>& inputs,
+    std::span<const core::Transaction> pending = {}
 );
 
 Amount estimated_commitment_package_fee_or_throw(
@@ -94,7 +98,8 @@ Amount estimated_commitment_package_fee_or_throw(
 
 core::Transaction build_delegation_proof_from_rpc(
     const json& p,
-    state::ChainState& chain_state
+    state::ChainState& chain_state,
+    std::span<const core::Transaction> pending = {}
 ) {
     if (!p.contains("primary_multisig_address") || !p["primary_multisig_address"].is_string()) {
         throw RPCException(RPC_INVALID_PARAMETER, "primary_multisig_address обязателен");
@@ -165,7 +170,7 @@ core::Transaction build_delegation_proof_from_rpc(
     const Amount fee = estimated_commitment_package_fee_or_throw(
         tx, tx.primary_n, requested_fee);
     const Amount selected = select_primary_inputs(
-        chain_state, tx.primary_multisig_address, fee, tx.inputs);
+        chain_state, tx.primary_multisig_address, fee, tx.inputs, pending);
     Amount change = selected - fee;
     if (change > 0 && change < static_cast<Amount>(consensus::params::DUST_LIMIT)) {
         change = 0;
@@ -230,16 +235,24 @@ std::vector<core::TxOutput> parse_multisig_outputs_from_rpc(const json& p) {
             throw RPCException(RPC_INVALID_PARAMETER, "outputs должен быть непустым массивом");
         }
         append_transaction_outputs_from_rpc(p["outputs"], outputs);
-        return outputs;
+    } else {
+        if (!p.contains("to_address") || !p["to_address"].is_string()) {
+            throw RPCException(RPC_INVALID_PARAMETER, "to_address или outputs обязательны");
+        }
+        core::TxOutput output;
+        output.address = Address(p["to_address"].get<std::string>());
+        output.value = required_amount_field(p, "amount", "amount обязателен");
+        outputs.push_back(output);
     }
 
-    if (!p.contains("to_address") || !p["to_address"].is_string()) {
-        throw RPCException(RPC_INVALID_PARAMETER, "to_address или outputs обязательны");
+    for (const auto& output : outputs) {
+        if (!crypto::verify_address(output.address)) {
+            throw RPCException(RPC_INVALID_PARAMETER, "output.address is invalid");
+        }
+        if (output.value < static_cast<Amount>(consensus::params::DUST_LIMIT)) {
+            throw RPCException(RPC_INVALID_PARAMETER, "Сумма вывода меньше порога dust");
+        }
     }
-    core::TxOutput output;
-    output.address = Address(p["to_address"].get<std::string>());
-    output.value = required_amount_field(p, "amount", "amount обязателен");
-    outputs.push_back(output);
     return outputs;
 }
 
@@ -259,7 +272,8 @@ Amount select_primary_inputs(
     state::ChainState& chain_state,
     const Address& primary_address,
     Amount total_needed,
-    std::vector<core::TxInput>& inputs
+    std::vector<core::TxInput>& inputs,
+    std::span<const core::Transaction> pending
 ) {
     auto utxos = chain_state.get_utxos_for_address(primary_address);
     std::sort(utxos.begin(), utxos.end(), [](const state::UTXO& a, const state::UTXO& b) {
@@ -272,20 +286,15 @@ Amount select_primary_inputs(
         return a.vout < b.vout;
     });
 
-    const Height spend_height = chain_state.get_height() + 1;
+    const Height chain_height = chain_state.get_height();
+    const wallet::PendingSpendIndex pending_spends(pending);
     Amount selected = 0;
     for (const auto& utxo : utxos) {
-        if (utxo.value <= 0) {
+        if (!wallet::utxo_is_spendable(utxo, chain_height)) {
             continue;
         }
-        if (utxo.is_coinbase) {
-            if (spend_height < utxo.height) {
-                continue;
-            }
-            const Height confirmations = spend_height - utxo.height + 1;
-            if (confirmations < consensus::params::COINBASE_MATURITY) {
-                continue;
-            }
+        if (pending_spends.contains(utxo.tx_hash, utxo.vout)) {
+            continue;
         }
 
         core::TxInput input;
@@ -318,7 +327,8 @@ void RPCServer::register_wallet_multisig_delegation_methods() {
                 0,
                 "Требуется объект с полями primary/delegated/limits"
             );
-            core::Transaction tx = build_delegation_proof_from_rpc(p, require_chain_state());
+            const auto pending = pending_mempool_transactions(mempool_.get());
+            core::Transaction tx = build_delegation_proof_from_rpc(p, require_chain_state(), pending);
             if (!tx.verify()) {
                 throw RPCException(RPC_VERIFY_ERROR, "Локальная верификация DELEGATION_PROOF draft не прошла");
             }
@@ -348,6 +358,14 @@ void RPCServer::register_wallet_multisig_delegation_methods() {
                 "signing_hash должен быть 32-байт hex"
             );
 
+            std::optional<Address> expected_signer;
+            if (p.contains("expected_signer_address") && !p["expected_signer_address"].is_null()) {
+                expected_signer = Address(
+                    required_string_field(p, "expected_signer_address", "expected_signer_address должен быть строкой")
+                        .get<std::string>()
+                );
+            }
+
             bytes private_key;
             utils::ScopedContainerCleanser<bytes> privateKeyCleanser(private_key);
 
@@ -358,18 +376,26 @@ void RPCServer::register_wallet_multisig_delegation_methods() {
                     throw RPCException(RPC_INVALID_PARAMETER, "private_key должен быть 32-байт hex");
                 }
             } else if (p.contains("wallet_address")) {
-                auto& wallet = require_wallet();
+                const auto wallet_ptr = require_wallet_ptr();
+                auto& wallet = *wallet_ptr;
                 if (!p["wallet_address"].is_string()) {
                     throw RPCException(RPC_INVALID_PARAMETER, "wallet_address должен быть строкой");
                 }
+                const Address wallet_addr(p["wallet_address"].get<std::string>());
+                if (!wallet.has_key(wallet_addr)) {
+                    throw RPCException(RPC_WALLET_ERROR, "Приватный ключ wallet_address не найден в кошельке");
+                }
+                if (expected_signer.has_value() && expected_signer->str() != wallet_addr.str()) {
+                    throw RPCException(RPC_INVALID_PARAMETER, "private_key не соответствует expected_signer_address");
+                }
                 std::string password = optional_object_password(p);
                 utils::ScopedContainerCleanser<std::string> passwordCleanser(password);
-                require_wallet_password(
+                const auto vault_access = require_wallet_password(
                     wallet,
                     password,
                     "Кошелек защищен паролем: укажите password в объекте запроса"
                 );
-                if (!wallet.get_private_key(Address(p["wallet_address"].get<std::string>()), private_key)) {
+                if (!wallet.get_private_key(wallet_addr, private_key)) {
                     throw RPCException(RPC_WALLET_ERROR, "Приватный ключ wallet_address не найден в кошельке");
                 }
             } else {
@@ -380,14 +406,8 @@ void RPCServer::register_wallet_multisig_delegation_methods() {
             if (!crypto::compute_address_from_private_key(private_key, signer_address)) {
                 throw RPCException(RPC_INVALID_PARAMETER, "Не удалось вычислить адрес подписанта");
             }
-            if (p.contains("expected_signer_address") && !p["expected_signer_address"].is_null()) {
-                const Address expected(
-                    required_string_field(p, "expected_signer_address", "expected_signer_address должен быть строкой")
-                        .get<std::string>()
-                );
-                if (expected.str() != signer_address.str()) {
-                    throw RPCException(RPC_INVALID_PARAMETER, "private_key не соответствует expected_signer_address");
-                }
+            if (expected_signer.has_value() && expected_signer->str() != signer_address.str()) {
+                throw RPCException(RPC_INVALID_PARAMETER, "private_key не соответствует expected_signer_address");
             }
 
             wallet::CommitmentResult commitment;
@@ -526,7 +546,8 @@ void RPCServer::register_wallet_multisig_delegation_methods() {
                     throw RPCException(RPC_WALLET_INSUFFICIENT_FUNDS, "Недостаточно selected inputs");
                 }
             } else {
-                selected = select_primary_inputs(chain_state, proof->primary_multisig_address, total_needed, inputs);
+                const auto pending = pending_mempool_transactions(mempool_.get());
+                selected = select_primary_inputs(chain_state, proof->primary_multisig_address, total_needed, inputs, pending);
             }
 
             Amount change = selected - total_needed;
@@ -686,8 +707,9 @@ void RPCServer::register_wallet_multisig_delegation_methods() {
             const Amount requested_fee = optional_amount_field(p, "fee", 0, "fee вне диапазона");
             const Amount fee = estimated_commitment_package_fee_or_throw(
                 tx, proof->primary_n, requested_fee);
+            const auto pending = pending_mempool_transactions(mempool_.get());
             const Amount selected = select_primary_inputs(
-                chain_state, proof->primary_multisig_address, fee, tx.inputs);
+                chain_state, proof->primary_multisig_address, fee, tx.inputs, pending);
             Amount change = selected - fee;
             if (change > 0 && change < static_cast<Amount>(consensus::params::DUST_LIMIT)) {
                 change = 0;

@@ -1,4 +1,7 @@
 #include "tcp_test_client.hpp"
+#include "geocoin/consensus/chainparams.hpp"
+#include "geocoin/consensus/consensus.hpp"
+#include "geocoin/consensus/geo_tag.hpp"
 #include "geocoin/core/blockchain.hpp"
 #include "geocoin/network/addrman.hpp"
 #include "geocoin/network/messages.hpp"
@@ -208,6 +211,17 @@ struct NodeTestAccess {
         }
         it->second = std::chrono::steady_clock::now() - age;
         return true;
+    }
+
+    static void seed_pending_witness(Node& node, const Hash256& hash)
+    {
+        std::lock_guard<std::mutex> lock(node.witness_request_mutex_);
+        node.pending_witness_requests_[utils::hash256_to_hex(hash)] = std::chrono::steady_clock::now();
+    }
+
+    static std::shared_ptr<storage::BlockStorage> block_storage(Node& node)
+    {
+        return node.block_storage_;
     }
 };
 
@@ -1099,6 +1113,93 @@ void test_inventory_and_address_batches() {
     }
 }
 
+void test_f_node_01_peer_witness_routing_and_closed_storage_getdata()
+{
+    using namespace geocoin;
+    using namespace geocoin::network;
+    const auto dir = make_temp_dir("geocoin-fnode01-peer-witness");
+    std::error_code ec;
+    try {
+        {
+            auto config = base_config(dir);
+            config.network = "degree-load";
+            node::Node node(config);
+            expect(node.start(make_key(0x61)), "node starts for F-NODE-01 peer witness test");
+            node::NodeTestAccess::pause_background_updates(node);
+
+            SocketPair sockets;
+            auto peer = attach_ready_peer(node, sockets, 1, true, "127.0.0.91:3030");
+            auto storage = node::NodeTestAccess::block_storage(node);
+            expect(storage != nullptr && storage->is_open(), "block storage is open");
+
+            // Build & apply a real block at height 1 so we can test witness restore
+            // and pruned-body witness-restore rejection via MessageType::BLOCK.
+            core::Block genesis;
+            expect(node.get_block_by_height(0, genesis), "load genesis");
+            const auto* genesis_idx = node.get_blockchain()->get_tip();
+            core::Block b1;
+            b1.header.version = 1;
+            b1.header.prev_block_hash = genesis.get_hash();
+            b1.header.timestamp = genesis.header.timestamp + consensus::params::TARGET_BLOCK_TIME;
+            b1.header.bits = consensus::calculate_next_difficulty(genesis_idx, b1.header.timestamp);
+            b1.transactions.push_back(core::Transaction::create_coinbase(
+                1, Address("GEOfnode01peer1"),
+                consensus::ProofOfWork::calculate_block_reward(1),
+                0, node.get_chain_state()->get_foundation_address()));
+            b1.header.merkle_root = b1.calculate_merkle_root();
+            b1.header.witness_commitment = b1.calculate_witness_commitment();
+            const uint32_t prev_mtp = static_cast<uint32_t>(genesis_idx->get_median_time_past());
+            b1.header.geo_tag = consensus::geo::compute_block_geo_tag(
+                prev_mtp, genesis.get_hash(), 1, consensus::Params().geopow_activation_height()
+            ).geo_tag;
+            while (!consensus::ProofOfWork::verify_proof_of_work(
+                       b1.header, b1.header.bits, prev_mtp, genesis.get_hash(), 1)) {
+                ++b1.header.nonce;
+            }
+            const auto submit = node.process_block(b1);
+            expect(submit.is_accepted() && submit.block_is_active, "commit block 1");
+
+            // Prune genesis body (keep_from = 1 -> genesis body removed & HAVE_DATA cleared).
+            expect(node.get_blockchain()->prune_history(1, /*prune_indexes=*/false),
+                   "prune genesis body");
+            expect(!storage->has_block(genesis.get_hash()), "genesis body removed on disk");
+            expect(!node.request_witness(genesis.get_hash()),
+                   "request_witness refuses block whose body was pruned");
+
+            // Even if a pending witness reservation existed (e.g., TOCTOU before prune),
+            // routing through blockchain_->restore_block_witness() MUST refuse to
+            // re-write the pruned body or overwrite bi:/h:/best metadata!
+            node::NodeTestAccess::seed_pending_witness(node, genesis.get_hash());
+            const Height best_before = storage->get_best_height();
+            BlockMessage genesis_msg;
+            genesis_msg.block = genesis;
+            node::NodeTestAccess::receive(node, peer, MessageType::BLOCK, genesis_msg.serialize());
+            expect(!storage->has_block(genesis.get_hash()),
+                   "F-NODE-01 peer witness restore never re-injects a pruned block body");
+            expect(storage->get_best_height() == best_before,
+                   "F-NODE-01 peer witness restore leaves best height untouched");
+            expect(node::NodeTestAccess::has_pending_witness(node, genesis.get_hash()),
+                   "F-NODE-01 failed witness restore does not falsely consume reservation");
+
+            // F-NODE-03: GETDATA after BlockStorage closes must not throw or ban the peer!
+            storage->close();
+            expect(!node.request_witness(b1.get_hash()),
+                   "F-NODE-03 request_witness returns false cleanly when BlockStorage is closed");
+            InvMessage getdata;
+            getdata.items.push_back({InvMessage::InvType::BLOCK, b1.get_hash()});
+            node::NodeTestAccess::receive(node, peer, MessageType::GETDATA, getdata.serialize());
+            expect(peer->is_connected(),
+                   "F-NODE-03 GETDATA against closed BlockStorage does not ban or disconnect peer");
+
+            node.stop();
+        }
+        std::filesystem::remove_all(dir, ec);
+    } catch (...) {
+        std::filesystem::remove_all(dir, ec);
+        throw;
+    }
+}
+
 } // namespace
 
 int main()
@@ -1108,6 +1209,7 @@ int main()
         test_gap_marker_reannounces_active_tip();
         test_inventory_and_address_batches();
         test_ready_peer_message_routing();
+        test_f_node_01_peer_witness_routing_and_closed_storage_getdata();
         std::cout << "test_node_peer_messages_units: ok\n";
         return 0;
     } catch (const std::exception& e) {

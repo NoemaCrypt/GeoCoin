@@ -333,7 +333,8 @@ public slots:
     void signMultisigCommitment(const QString& draftJson,
                                 const QString& keySource,
                                 const QString& keyData,
-                                bool broadcast);
+                                bool broadcast,
+                                const QString& walletPassword = QString());
     void finalizeMultisigSpend(const QString& draftJson,
                                const QStringList& commitmentTxids,
                                bool broadcast);
@@ -384,7 +385,8 @@ public slots:
     void signCommitment(const QString& draftJson,
                         const QString& keySource,
                         const QString& keyData,
-                        bool broadcast);
+                        bool broadcast,
+                        const QString& walletPassword = QString());
 };
 
 #endif // GEOCOIN_QT_WALLETMODEL_H

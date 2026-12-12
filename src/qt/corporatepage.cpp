@@ -66,6 +66,8 @@ void CorporatePage::setWalletModel(WalletModel *model)
         return;
     }
 
+    setCommitmentInProgress(false);
+
     if (autoScanDelegationCheck_ && autoScanDelegationCheck_->isChecked()) {
         autoScanDelegationCheck_->setChecked(false);
     }
@@ -148,6 +150,9 @@ void CorporatePage::setWalletModel(WalletModel *model)
                 const QString address = walletModel_->getAddress();
                 if (!address.isEmpty()) walletKeyCombo_->addItem(address);
             }
+            if (keySourceButtons_ && keySourceButtons_->checkedId() == 0) {
+                updateKeySourceState(0);
+            }
         });
     }
 
@@ -158,6 +163,9 @@ void CorporatePage::setWalletModel(WalletModel *model)
             if (!primaryAddress.isEmpty()) {
                 walletKeyCombo_->addItem(primaryAddress);
             }
+        }
+        if (keySourceButtons_ && keySourceButtons_->checkedId() == 0) {
+            updateKeySourceState(0);
         }
     }
 
@@ -589,6 +597,9 @@ void CorporatePage::handleHierarchicalSpendFinalizeFailed(const QString& error)
 
 void CorporatePage::handleCommitmentFailed(const QString& error)
 {
+    if (!commitmentInProgress_) {
+        return;
+    }
     setCommitmentInProgress(false);
     commitmentResultLabel_->setText(tr("Error: %1").arg(error));
 

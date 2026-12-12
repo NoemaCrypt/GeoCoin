@@ -22,6 +22,14 @@ inline bool SyncDebugEnabled() {
     static const bool enabled = (std::getenv("GEOCOIN_SYNC_DEBUG") != nullptr);
     return enabled;
 }
+
+bool within_max_tx_size(const core::Transaction& tx) {
+    try {
+        return tx.serialize().size() <= consensus::params::MAX_TX_SIZE;
+    } catch (...) {
+        return false;
+    }
+}
 }
 
 Amount Wallet::estimate_required_fee(
@@ -123,7 +131,13 @@ bool Wallet::create_transaction_with_change(
         GEO_LOG_ERROR("wallet", "create_transaction_with_change: chain_state is null");
         return false;
     }
-    if (amount <= 0 || fee < 0) {
+    if (!crypto::verify_address(to_address)) {
+        return false;
+    }
+    if (!change_address.empty() && !crypto::verify_address(change_address)) {
+        return false;
+    }
+    if (amount < static_cast<Amount>(consensus::params::DUST_LIMIT) || fee < 0) {
         return false;
     }
 
@@ -144,8 +158,8 @@ bool Wallet::create_transaction_with_change(
     // Выбираем UTXO
     std::map<Address, secure_bytes> used_keys;
     auto utxos = select_utxos(amount, fee, chain_state, &used_keys, pending);
-    if (utxos.empty()) {
-        GEO_LOG_ERROR("wallet", "create_transaction_with_change: No UTXOs selected");
+    if (utxos.empty() || utxos.size() > consensus::params::MAX_TX_INPUTS) {
+        GEO_LOG_ERROR("wallet", "create_transaction_with_change: No valid UTXO set selected");
         return false;
     }
 
@@ -165,57 +179,90 @@ bool Wallet::create_transaction_with_change(
     }
 
     // Создаем транзакцию
-    tx.inputs.clear();
-    tx.outputs.clear();
-    tx.version = 2;
-    tx.type = core::TransactionType::STANDARD;
-    tx.timestamp = std::chrono::duration_cast<std::chrono::seconds>(
+    core::Transaction built;
+    built.version = 2;
+    built.type = core::TransactionType::STANDARD;
+    built.timestamp = std::chrono::duration_cast<std::chrono::seconds>(
         std::chrono::system_clock::now().time_since_epoch()
     ).count();
-    tx.lock_time = 0;
+    built.lock_time = 0;
 
     // Добавляем входы
     for (const auto& utxo : utxos) {
         core::TxInput input;
         input.prev_tx_hash = utxo.tx_hash;
         input.vout = utxo.vout;
-        tx.inputs.push_back(input);
+        built.inputs.push_back(input);
     }
 
     // Добавляем выход получателю
     core::TxOutput output_to;
     output_to.value = amount;
     output_to.address = to_address;
-    tx.outputs.push_back(output_to);
+    built.outputs.push_back(output_to);
 
-    // Добавляем сдачу если нужно
+    // Добавляем сдачу если нужно; пылевая сдача поглощается комиссией
     Amount change = 0;
     if (!checked_sub_amount(total_input, total_required, change)) {
         return false;
     }
+    Amount actual_fee = fee;
+    bool has_change_output = false;
+    Address final_change_address;
     if (change >= static_cast<Amount>(consensus::params::DUST_LIMIT)) {
-        // Определяем адрес для сдачи
-        Address final_change_address;
-
         if (!change_address.empty()) {
-            // Используем указанный адрес для сдачи
             final_change_address = change_address;
         } else {
-            // По умолчанию: тот же адрес источника
             final_change_address = utxos[0].address;
+        }
+        if (!crypto::verify_address(final_change_address)) {
+            return false;
         }
 
         core::TxOutput output_change;
         output_change.value = change;
         output_change.address = final_change_address;
-        tx.outputs.push_back(output_change);
+        built.outputs.push_back(output_change);
+        has_change_output = true;
+    } else if (change > 0) {
+        if (!checked_add_amount(actual_fee, change, actual_fee)) {
+            return false;
+        }
+        change = 0;
+    }
+
+    if (!within_max_tx_size(built)) {
+        return false;
     }
 
     // Подписываем транзакцию
-    if (!sign_transaction(tx, used_keys)) {
+    if (!sign_transaction(built, used_keys)) {
         return false;
     }
-    compact_standard_witnesses_with_cache(tx, chain_state);
+    compact_standard_witnesses_with_cache(built, chain_state);
+    if (!within_max_tx_size(built)) {
+        return false;
+    }
+
+    WalletTransaction wtx;
+    wtx.tx = built;
+    wtx.tx_hash = built.get_hash();
+    if (has_change_output && has_key(final_change_address)) {
+        wtx.change_outputs.push_back(1);
+    }
+    wtx.block_height = 0;  // Еще не в блоке
+    wtx.timestamp = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()
+    ).count();
+    const int64_t credit = get_credit(wtx);
+    if (!checked_sub_amount(credit, total_input, wtx.amount)) {
+        return false;
+    }
+    wtx.fee = static_cast<uint64_t>(actual_fee);
+    wtx.is_coinbase = false;
+    wtx.memo = "";
+
+    tx = std::move(built);
 
     // Отмечаем адреса как использованные
     for (const auto& [address, key] : used_keys) {
@@ -223,21 +270,6 @@ bool Wallet::create_transaction_with_change(
     }
 
     // Добавляем транзакцию в историю кошелька
-    WalletTransaction wtx;
-    wtx.tx = tx;
-    wtx.tx_hash = tx.get_hash();
-    if (tx.outputs.size() > 1) wtx.change_outputs.push_back(1);
-    wtx.block_height = 0;  // Еще не в блоке
-    wtx.timestamp = std::chrono::duration_cast<std::chrono::seconds>(
-        std::chrono::system_clock::now().time_since_epoch()
-    ).count();
-    if (!checked_sub_amount(0, total_required, wtx.amount)) {
-        return false;
-    }
-    wtx.fee = fee;
-    wtx.is_coinbase = false;
-    wtx.memo = "";
-
     const_cast<Wallet*>(this)->add_transaction(wtx);
     return true;
 }
@@ -253,7 +285,7 @@ bool Wallet::move_funds(
     if (!chain_state) {
         return false;
     }
-    if (fee < 0) {
+    if (fee < 0 || !crypto::verify_address(from_address) || !crypto::verify_address(to_address)) {
         return false;
     }
 
@@ -279,7 +311,7 @@ bool Wallet::move_funds(
         mature_utxos.push_back(utxo);
     }
 
-    if (mature_utxos.empty()) {
+    if (mature_utxos.empty() || mature_utxos.size() > consensus::params::MAX_TX_INPUTS) {
         return false;
     }
 
@@ -291,39 +323,43 @@ bool Wallet::move_funds(
         }
     }
 
-    // Проверяем что хватает на комиссию
+    // Проверяем что хватает на комиссию и выход не ниже dust limit
     if (total_input <= fee) {
         return false;
     }
 
     Amount amount_to_send = 0;
-    if (!checked_sub_amount(total_input, fee, amount_to_send)) {
+    if (!checked_sub_amount(total_input, fee, amount_to_send) ||
+        amount_to_send < static_cast<Amount>(consensus::params::DUST_LIMIT)) {
         return false;
     }
 
     // Создаем транзакцию
-    tx.inputs.clear();
-    tx.outputs.clear();
-    tx.version = 2;
-    tx.type = core::TransactionType::STANDARD;
-    tx.timestamp = std::chrono::duration_cast<std::chrono::seconds>(
+    core::Transaction built;
+    built.version = 2;
+    built.type = core::TransactionType::STANDARD;
+    built.timestamp = std::chrono::duration_cast<std::chrono::seconds>(
         std::chrono::system_clock::now().time_since_epoch()
     ).count();
-    tx.lock_time = 0;
+    built.lock_time = 0;
 
     // Добавляем все входы
     for (const auto& utxo : mature_utxos) {
         core::TxInput input;
         input.prev_tx_hash = utxo.tx_hash;
         input.vout = utxo.vout;
-        tx.inputs.push_back(input);
+        built.inputs.push_back(input);
     }
 
     // Один выход: все монеты на to_address
     core::TxOutput output;
     output.value = amount_to_send;
     output.address = to_address;
-    tx.outputs.push_back(output);
+    built.outputs.push_back(output);
+
+    if (!within_max_tx_size(built)) {
+        return false;
+    }
 
     // Получаем приватный ключ
     bytes private_key;
@@ -336,10 +372,15 @@ bool Wallet::move_funds(
     std::map<Address, secure_bytes> used_keys;
     used_keys[from_address].assign(private_key.begin(), private_key.end());
 
-    if (!sign_transaction(tx, used_keys)) {
+    if (!sign_transaction(built, used_keys)) {
         return false;
     }
-    compact_standard_witnesses_with_cache(tx, chain_state);
+    compact_standard_witnesses_with_cache(built, chain_state);
+    if (!within_max_tx_size(built)) {
+        return false;
+    }
+
+    tx = std::move(built);
 
     // Отмечаем адрес как использованный
     const_cast<Wallet*>(this)->mark_address_used(from_address);
@@ -447,26 +488,43 @@ bool Wallet::sign_transaction(
     // Транзакция подписывается ЦЕЛИКОМ одним приватным ключом
     // Все входы должны принадлежать одному владельцу
 
-    if (keys.empty()) {
+    if (keys.empty() || tx.inputs.empty()) {
         return false;
     }
+
+    const auto witnesses_populated = [&tx]() {
+        if (tx.witnesses.size() != tx.inputs.size()) {
+            return false;
+        }
+        for (const auto& w : tx.witnesses) {
+            if (w.signature.empty() || w.public_key.empty()) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    tx.witnesses.clear();
 
     // Используем кэшированную расширенную пару ключей кошелька, если она доступна,
     // чтобы не запускать PQCLEAN_FALCON512_CLEAN_keygen на каждой транзакции.
     const Address& signer_address = keys.begin()->first;
     if (auto cached = get_expanded_keypair(signer_address)) {
         tx.sign(*cached);
-        return true;
+        return witnesses_populated();
     }
 
     // Берем первый приватный ключ (все входы от одного владельца)
+    if (keys.begin()->second.size() != 32) {
+        return false;
+    }
     bytes private_key(keys.begin()->second.begin(), keys.begin()->second.end());
     utils::ScopedContainerCleanser private_key_cleanser(private_key);
 
     // Подписываем транзакцию через Falcon-512
     tx.sign(private_key);
 
-    return true;
+    return witnesses_populated();
 }
 
 } // namespace geocoin::wallet

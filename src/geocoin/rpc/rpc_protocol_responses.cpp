@@ -130,7 +130,8 @@ HTTPResponse create_error_response(const std::string& message) {
     response.status_text = "Internal Server Error";
     response.headers["Content-Type"] = "application/json";
 
-    response.body = make_json_rpc_error(RPC_INTERNAL_ERROR, message, nullptr).dump();
+    response.body = make_json_rpc_error(RPC_INTERNAL_ERROR, message, nullptr)
+        .dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
     return response;
 }
 
@@ -139,13 +140,14 @@ HTTPResponse create_json_response(const json& body) {
     response.status_code = 200;
     response.status_text = "OK";
     response.headers["Content-Type"] = "application/json";
-    response.body = body.dump();
+    response.body = body.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
     if (response.body.size() > kMaxHttpResponseBodyBytes) {
         response.status_code = 500;
         response.status_text = "Response Too Large";
         response.body = make_json_rpc_error(
             RPC_MISC_ERROR, "RPC response exceeds the configured size limit",
-            body.is_object() ? body.value("id", json(nullptr)) : json(nullptr)).dump();
+            body.is_object() ? body.value("id", json(nullptr)) : json(nullptr))
+            .dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
     }
     return response;
 }

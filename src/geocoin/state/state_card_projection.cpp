@@ -1,6 +1,7 @@
 #include "geocoin/state/card_projection.hpp"
 #include "geocoin/state/state_card_internal.hpp"
 
+#include "geocoin/consensus/consensus.hpp"
 #include "geocoin/utils/bytes.hpp"
 
 namespace geocoin::state {
@@ -18,7 +19,11 @@ CardProjection::~CardProjection() = default;
 bool CardProjection::try_apply(const core::Transaction& tx) {
     CardReadView view(impl_->state, &impl_->overlay);
     CardTransition transition;
-    if (!validate_card_transition(view, tx) ||
+    if (!validate_card_transition(
+            view,
+            tx,
+            nullptr,
+            consensus::is_transaction_hardening_active(impl_->height)) ||
         !prepare_card_effects(view, tx, impl_->height, transition)) return false;
 
     // Publish only fully validated effects. A rejected candidate must not

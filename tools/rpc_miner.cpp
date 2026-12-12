@@ -9,8 +9,13 @@
 
 #include "http_post.hpp"
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
+#ifndef _WIN32
+#include <csignal>
+#endif
 #include <cstdint>
 #include <cstring>
 #include <iomanip>
@@ -164,6 +169,20 @@ Options parse_options(int argc, char** argv) {
     return opts;
 }
 
+json decode_rpc_response(const std::string& body, const std::string& method) {
+    const json response = json::parse(body);
+    if (!response.is_object()) {
+        throw std::runtime_error(method + " failed: invalid RPC response object");
+    }
+    if (response.contains("error") && !response["error"].is_null()) {
+        throw std::runtime_error(method + " failed: " + response["error"].dump());
+    }
+    if (!response.contains("result")) {
+        throw std::runtime_error(method + " failed: RPC response missing result");
+    }
+    return response["result"];
+}
+
 json rpc_call(const Options& opts, const std::string& method, const json& params = json::array()) {
     json payload = {
         {"jsonrpc", "2.0"},
@@ -177,11 +196,7 @@ json rpc_call(const Options& opts, const std::string& method, const json& params
         throw std::runtime_error("RPC HTTP error: " + std::to_string(http.status));
     }
 
-    json response = json::parse(http.body);
-    if (response.contains("error")) {
-        throw std::runtime_error(method + " failed: " + response["error"].dump());
-    }
-    return response["result"];
+    return decode_rpc_response(http.body, method);
 }
 
 geocoin::bytes parse_hex_bytes_or_throw(const std::string& hex, const std::string& label) {
@@ -442,12 +457,61 @@ bool is_stale_submit_reject(const json& reject) {
            value.find("stale") != std::string::npos;
 }
 
+struct TemplateNonceTracker {
+    static constexpr size_t kHeaderPrefixSize = HeaderPow::kNonceOffset;
+
+    bool initialized = false;
+    std::array<uint8_t, kHeaderPrefixSize> last_header_prefix{};
+    uint32_t last_bits = 0;
+    uint64_t next_start_nonce = 0;
+
+    uint64_t start_nonce_for(const geocoin::bytes& block_bytes, uint32_t bits) {
+        if (block_bytes.size() < kHeaderPrefixSize) {
+            reset();
+            return 0;
+        }
+        const bool same_template = initialized &&
+            last_bits == bits &&
+            std::memcmp(last_header_prefix.data(), block_bytes.data(), kHeaderPrefixSize) == 0;
+        if (!same_template) {
+            std::memcpy(last_header_prefix.data(), block_bytes.data(), kHeaderPrefixSize);
+            last_bits = bits;
+            next_start_nonce = 0;
+            initialized = true;
+        }
+        return next_start_nonce;
+    }
+
+    void advance(const std::vector<uint64_t>& lane_hashes, uint64_t fallback_total_hashes = 0) {
+        if (!initialized) {
+            return;
+        }
+        uint64_t span = 0;
+        if (!lane_hashes.empty()) {
+            const uint64_t max_lane_hashes = *std::max_element(lane_hashes.begin(), lane_hashes.end());
+            const uint64_t lane_count = static_cast<uint64_t>(lane_hashes.size());
+            span = (max_lane_hashes == 0) ? fallback_total_hashes : (max_lane_hashes * lane_count);
+        } else {
+            span = fallback_total_hashes;
+        }
+        next_start_nonce += span;
+    }
+
+    void reset() {
+        initialized = false;
+        last_header_prefix.fill(0);
+        last_bits = 0;
+        next_start_nonce = 0;
+    }
+};
+
 MiningResult mine_block_bytes(
     const geocoin::bytes& block_bytes,
     uint32_t bits,
     size_t threads,
     int timeout_sec,
-    const std::atomic<bool>* keep_running = nullptr
+    const std::atomic<bool>* keep_running = nullptr,
+    uint64_t start_nonce = 0
 ) {
     static constexpr size_t kHeaderSize = 124;
     if (block_bytes.size() < kHeaderSize) {
@@ -478,7 +542,7 @@ MiningResult mine_block_bytes(
 
     const auto started = geocoin::node::start_cpu_workers(workers, running, threads, topology,
         [&](size_t tid) {
-            uint64_t nonce = static_cast<uint64_t>(tid);
+            uint64_t nonce = start_nonce + static_cast<uint64_t>(tid);
             uint64_t local_hashes = 0;
             const uint64_t stride = static_cast<uint64_t>(threads);
             constexpr uint64_t kCheckEvery = 4096;
@@ -687,6 +751,9 @@ json run_cpu_benchmark(const Options& opts) {
 } // namespace
 
 int main(int argc, char** argv) {
+#ifndef _WIN32
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
     try {
         const Options opts = parse_options(argc, argv);
         if (opts.benchmark) {
@@ -700,6 +767,7 @@ int main(int argc, char** argv) {
             const auto block_start = std::chrono::steady_clock::now();
             uint64_t block_hashes = 0;
             bool accepted = false;
+            TemplateNonceTracker nonce_tracker;
 
             while (!accepted) {
                 const int remaining_sec = remaining_seconds_until(block_deadline);
@@ -732,12 +800,16 @@ int main(int argc, char** argv) {
                     "getblocktemplate.blockhex"
                 );
 
+                const uint64_t start_nonce = nonce_tracker.start_nonce_for(block_bytes, bits);
                 MiningResult mining = mine_block_bytes(
                     block_bytes,
                     bits,
                     opts.threads,
-                    std::min(remaining_sec, kTemplateRefreshSeconds)
+                    std::min(remaining_sec, kTemplateRefreshSeconds),
+                    nullptr,
+                    start_nonce
                 );
+                nonce_tracker.advance(mining.worker_hashes, mining.hashes);
                 block_hashes += mining.hashes;
                 if (!mining.found) {
                     if (mining.timed_out) {

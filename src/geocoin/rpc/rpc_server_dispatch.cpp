@@ -135,7 +135,8 @@ std::optional<HTTPResponse> RPCServer::preflight_http_request(
         return create_unauthorized_response();
     }
 
-    if (authenticate(request) == RPCAuthRole::NONE) {
+    const RPCAuthRole auth_role = authenticate(request);
+    if (auth_role == RPCAuthRole::NONE) {
         record_auth_failure(auth_key);
         record_auth_failure_rate(client_key);
         GEO_LOG_WARN(
@@ -148,9 +149,25 @@ std::optional<HTTPResponse> RPCServer::preflight_http_request(
 
     size_t content_length = 0;
     const auto content_length_header = request.headers.find("content-length");
-    if (content_length_header != request.headers.end() &&
-        !parse_rpc_content_length(content_length_header->second, content_length)) {
-        return make_plain_http_error(400, "Bad Request", "Invalid Content-Length");
+    if (content_length_header != request.headers.end()) {
+        if (!parse_rpc_content_length(content_length_header->second, content_length)) {
+            return make_plain_http_error(400, "Bad Request", "Invalid Content-Length");
+        }
+        const size_t role_body_limit = max_http_body_bytes_for_role(auth_role);
+        if (content_length > role_body_limit) {
+            GEO_LOG_WARN(
+                "audit",
+                "rpc_body_too_large_for_role role=" << rpc_role_name(auth_role)
+                    << " client=" << sanitize_for_log(client_key)
+                    << " content_length=" << content_length
+                    << " limit=" << role_body_limit
+            );
+            return make_plain_http_error(
+                413,
+                "Payload Too Large",
+                "Request body exceeds limit for RPC role"
+            );
+        }
     }
 
     const uint32_t preflight_cost = 1u + rpc_body_rate_limit_cost(content_length);
@@ -237,6 +254,22 @@ HTTPResponse RPCServer::handle_http_request(const HTTPRequest& request) {
         return create_unauthorized_response();
     }
     record_auth_success(auth_key);
+
+    const size_t role_body_limit = max_http_body_bytes_for_role(auth_role);
+    if (request.body.size() > role_body_limit) {
+        GEO_LOG_WARN(
+            "audit",
+            "rpc_body_too_large_for_role role=" << rpc_role_name(auth_role)
+                << " client=" << sanitize_for_log(client_key)
+                << " body_bytes=" << request.body.size()
+                << " limit=" << role_body_limit
+        );
+        return make_plain_http_error(
+            413,
+            "Payload Too Large",
+            "Request body exceeds limit for RPC role"
+        );
+    }
 
     uint32_t retry_after_sec = 0;
     if (!request.rate_limit_charged) {

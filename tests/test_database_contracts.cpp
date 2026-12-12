@@ -409,14 +409,19 @@ void pruned_fork_restart(bool long_fork) {
     Scratch scratch;
     test::TestChain fixture(persistent(scratch));
     const auto* genesis = fixture.chain->get_tip();
+    // Retain at least 11 blocks (anchor height 3 through tip height 13) so
+    // post-restart consensus checks have complete median-time-past context.
+    constexpr int kActiveBlocks = 13;
+    constexpr Height kRetention = 10;
     std::vector<core::Block> active;
-    for (int i = 0; i < 6; ++i) {
+    for (int i = 0; i < kActiveBlocks; ++i) {
         active.push_back(fixture.make_block());
         fixture.append(active.back());
     }
     std::vector<core::Block> discarded;
     const auto* parent = genesis;
-    for (int i = 0; i < (long_fork ? 7 : 2); ++i) {
+    const int discarded_len = long_fork ? (kActiveBlocks + 1) : 2;
+    for (int i = 0; i < discarded_len; ++i) {
         discarded.push_back(alternate_block(fixture, parent));
         parent = fixture.accept(discarded.back());
     }
@@ -431,10 +436,12 @@ void pruned_fork_restart(bool long_fork) {
     fixture.accept(retained);
     const auto first_tx = active.front().transactions.front().get_hash();
     uint64_t body_count = 0, index_count = 0;
-    expect(fixture.chain->prune_history(3, true, &body_count, &index_count), "prune history containing alternate branches");
+    expect(fixture.chain->prune_history(kRetention, true, &body_count, &index_count), "prune history containing alternate branches");
     restart(fixture, scratch);
     expect(fixture.chain->initialize(), "pruned node restarts with a connected retained block graph");
-    expect(body_count == (long_fork ? 8u : 6u) && index_count == (long_fork ? 10u : 5u),
+    const uint64_t expected_bodies = long_fork ? (4u + static_cast<uint64_t>(discarded_len - 3)) : 6u;
+    const uint64_t expected_indexes = long_fork ? (3u + static_cast<uint64_t>(discarded_len)) : 5u;
+    expect(body_count == expected_bodies && index_count == expected_indexes,
            "pruning counters include discarded fork bodies and all removed indexes");
     expect(fixture.chain->get_tip()->get_block_hash() == active.back().get_hash(), "restart preserves active tip");
     expect(fixture.state->get_transaction(first_tx) != nullptr, "active transaction archive survives fork cleanup");
@@ -450,12 +457,96 @@ void pruned_fork_restart(bool long_fork) {
     expect(fixture.blocks->get_best_block(best) && best.get_hash() == active.back().get_hash(),
            "best-body metadata does not point to the discarded higher branch");
     fixture.append(fixture.make_block());
-    expect(fixture.chain->prune_history(3, true), "advance the pruning anchor");
+    expect(fixture.chain->prune_history(kRetention, true), "advance the pruning anchor");
     restart(fixture, scratch);
-    expect(fixture.chain->initialize() && fixture.chain->get_height() == 7, "chain restarts after a second pruning cycle");
+    expect(fixture.chain->initialize() && fixture.chain->get_height() == kActiveBlocks + 1,
+           "chain restarts after a second pruning cycle");
     expect(!fixture.blocks->has_block(retained.get_hash()) && !fixture.chain->find_block_index(retained.get_hash()),
            "formerly retained branch is removed once it diverges below the new anchor");
     expect(fixture.state->get_transaction(first_tx) != nullptr, "archived active history remains accessible");
+}
+
+void pruned_truncated_mtp_and_difficulty_fail_closed() {
+    // Part 1: Pruned chain with < 11 headers above non-genesis anchor fails closed
+    // with state.error("missing-mtp-context"), NOT state.invalid(...).
+    {
+        Scratch scratch;
+        test::TestChain fixture(persistent(scratch));
+        for (int i = 0; i < 6; ++i) {
+            fixture.append(fixture.make_block());
+        }
+        expect(fixture.chain->prune_history(3, true), "prune history below MTP window");
+        restart(fixture, scratch);
+        expect(fixture.chain->initialize(), "reopen truncated pruned chain");
+        const auto* tip = fixture.chain->get_tip();
+        Timestamp mtp = 0;
+        expect(tip && !tip->try_get_median_time_past(mtp),
+               "try_get_median_time_past rejects truncated ancestry above non-genesis anchor");
+
+        const auto next = fixture.make_block();
+        consensus::ValidationState header_state;
+        expect(!consensus::contextual_check_block_header(next.header, header_state, tip),
+               "contextual_check_block_header fails closed on truncated MTP");
+        expect(header_state.is_error() && !header_state.is_invalid() &&
+                   header_state.get_reject_reason() == "missing-mtp-context",
+               "truncated MTP reports missing-mtp-context error (not consensus invalid)");
+
+        consensus::ValidationState block_state;
+        expect(!fixture.chain->process_new_block(next, block_state),
+               "process_new_block rejects block when MTP context is truncated");
+        expect(block_state.is_error() && !block_state.is_invalid() &&
+                   block_state.get_reject_reason() == "missing-mtp-context",
+               "process_new_block surfaces missing-mtp-context error");
+    }
+
+    // Part 2: Truncated difficulty window (enough headers for tip MTP, but missing
+    // DAA window ancestors) fails closed with state.error("missing-difficulty-context").
+    {
+        struct NetworkRestore {
+            consensus::Network prev;
+            ~NetworkRestore() { consensus::SelectParams(prev); }
+        } restore{consensus::Params().get_network()};
+        consensus::SelectParams(consensus::Network::MAIN);
+
+        // Build 15 headers anchored at height 80 (anchor.prev == nullptr):
+        // tip height = 94 has 11+ headers for MTP, but DAA window needs height 34.
+        std::vector<std::unique_ptr<chain::BlockIndex>> truncated_chain;
+        constexpr Height kAnchorHeight = 80;
+        constexpr Height kCount = 15;
+        for (Height i = 0; i < kCount; ++i) {
+            core::BlockHeader header;
+            header.version = 1;
+            header.timestamp = static_cast<uint32_t>(1'700'000'000 + (kAnchorHeight + i) * consensus::params::TARGET_BLOCK_TIME);
+            header.bits = consensus::Params().initial_bits();
+            header.prev_block_hash = truncated_chain.empty() ? Hash256{} : truncated_chain.back()->get_block_hash();
+            auto idx = std::make_unique<chain::BlockIndex>(header);
+            idx->height = kAnchorHeight + i;
+            idx->prev = truncated_chain.empty() ? nullptr : truncated_chain.back().get();
+            idx->build_skip();
+            truncated_chain.push_back(std::move(idx));
+        }
+
+        const chain::BlockIndex* tip = truncated_chain.back().get();
+        Timestamp tip_mtp = 0;
+        expect(tip->try_get_median_time_past(tip_mtp),
+               "tip with 15 retained headers has complete MTP context");
+        uint32_t next_bits = 0;
+        const Timestamp next_time = tip->get_block_time() + consensus::params::TARGET_BLOCK_TIME;
+        expect(!consensus::try_calculate_next_difficulty(tip, next_time, next_bits),
+               "try_calculate_next_difficulty returns false on missing DAA ancestors");
+
+        core::BlockHeader child;
+        child.version = 1;
+        child.prev_block_hash = tip->get_block_hash();
+        child.timestamp = static_cast<uint32_t>(next_time);
+        child.bits = tip->get_bits();
+        consensus::ValidationState diff_state;
+        expect(!consensus::contextual_check_block_header(child, diff_state, tip),
+               "contextual_check_block_header fails closed on missing difficulty ancestors");
+        expect(diff_state.is_error() && !diff_state.is_invalid() &&
+                   diff_state.get_reject_reason() == "missing-difficulty-context",
+               "missing difficulty ancestors report missing-difficulty-context error (not invalid)");
+    }
 }
 
 void pruned_late_branch() {
@@ -555,6 +646,7 @@ int main(int argc, char** argv) {
         archive_before_pruning();
         pruned_fork_restart(false);
         pruned_fork_restart(true);
+        pruned_truncated_mtp_and_difficulty_fail_closed();
         pruned_late_branch();
         witness_retry_progress();
         witness_after_body_pruning();

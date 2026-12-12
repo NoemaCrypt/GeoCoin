@@ -73,11 +73,10 @@ fi
 
 for binary in geocoin-core geocoin-node geocoin-rpc-miner geocoin-gpu-miner geocoin-db; do
   if [[ ! -x "$OUT_DIR/bin/$binary" ]]; then continue; fi
-  cat > "$OUT_DIR/$binary" <<EOF
+  cat > "$OUT_DIR/$binary" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-SELF_DIR="\$(cd "\$(dirname "\${BASH_SOURCE[0]}")" && pwd)"
-export LD_LIBRARY_PATH="\$SELF_DIR/lib\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 EOF
   if [[ "$binary" == geocoin-core ]]; then
     cat >> "$OUT_DIR/$binary" <<'EOF'
@@ -99,9 +98,10 @@ should_skip_dep() {
     linux-vdso.so.*|ld-linux*.so*|libc.so.*|libpthread.so.*|libm.so.*|libdl.so.*|librt.so.*|libutil.so.*|libresolv.so.*|libnsl.so.*|libcrypt.so.*)
       return 0
       ;;
-    # GPU driver libraries must come from the target host driver stack, not from
-    # the build machine. Bundling them can hide the installed NVIDIA driver.
-    libcuda.so*|libnvidia-*.so*)
+    # GPU driver and host graphics/windowing ABI libraries must come from the
+    # target host stack, not from the build machine. Bundling them can conflict
+    # with the installed GPU driver or display server ABI.
+    libcuda.so*|libnvidia-*.so*|libGL.so*|libGLX.so*|libGLdispatch.so*|libEGL.so*|libOpenCL.so*|libdrm.so*|libgbm.so*|libwayland-*.so*|libX11*.so*|libxcb*.so*)
       return 0
       ;;
   esac

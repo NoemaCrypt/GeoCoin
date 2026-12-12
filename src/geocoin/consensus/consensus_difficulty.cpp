@@ -146,7 +146,10 @@ bool check_difficulty(
     }
 
     // Per-block DAA: пересчитываем ожидаемую сложность для каждого блока
-    uint32_t expected_bits = calculate_next_difficulty(prev_index, block_timestamp);
+    uint32_t expected_bits = 0;
+    if (!try_calculate_next_difficulty(prev_index, block_timestamp, expected_bits)) {
+        return state.error("missing-difficulty-context");
+    }
     if (bits != expected_bits) {
         return state.invalid(RejectCode::INVALID, "bad-diffbits", "incorrect difficulty adjustment");
     }
@@ -154,18 +157,21 @@ bool check_difficulty(
     return true;
 }
 
-uint32_t calculate_next_difficulty(
+bool try_calculate_next_difficulty(
     const chain::BlockIndex* prev_index,
-    Timestamp block_timestamp
+    Timestamp block_timestamp,
+    uint32_t& out_bits
 ) {
     if (!prev_index) {
-        return Params().initial_bits();
+        out_bits = Params().initial_bits();
+        return true;
     }
 
     // The isolated load network deliberately keeps a trivial target so stress
     // tests exercise full PoW validation without depending on host hash rate.
     if (Params().fixed_difficulty()) {
-        return Params().initial_bits();
+        out_bits = Params().initial_bits();
+        return true;
     }
 
     // Минимальная сложность после долгой паузы допустима только в testnet.
@@ -175,7 +181,8 @@ uint32_t calculate_next_difficulty(
         const uint64_t min_gap = static_cast<uint64_t>(params::TARGET_BLOCK_TIME) * 2ULL;
         const uint64_t tip_time = prev_index->get_block_time();
         if (static_cast<uint64_t>(block_timestamp) > tip_time + min_gap) {
-            return Params().pow_limit_bits();
+            out_bits = Params().pow_limit_bits();
+            return true;
         }
     }
 
@@ -184,7 +191,8 @@ uint32_t calculate_next_difficulty(
     // стартового hashrate в течение первых 60 блоков.
     const Height window = std::min(prev_index->height, params::DIFFICULTY_DAA_WINDOW);
     if (window == 0) {
-        return prev_index->get_bits();
+        out_bits = prev_index->get_bits();
+        return true;
     }
 
     // LWMA: усредняем targets последних N блоков и взвешиваем более свежие
@@ -193,21 +201,29 @@ uint32_t calculate_next_difficulty(
     const Height start_height = prev_index->height - window;
     const chain::BlockIndex* previous = prev_index->get_ancestor(start_height);
     if (!previous) {
-        return prev_index->get_bits();
+        return false;
     }
 
     uint64_t weighted_solvetime = 0;
     uint64_t target_sum[5] = {0, 0, 0, 0, 0};
-    int64_t previous_mtp = static_cast<int64_t>(previous->get_median_time_past());
+    Timestamp previous_mtp_ts = 0;
+    if (!previous->try_get_median_time_past(previous_mtp_ts)) {
+        return false;
+    }
+    int64_t previous_mtp = static_cast<int64_t>(previous_mtp_ts);
     const int64_t max_solvetime = static_cast<int64_t>(params::TARGET_BLOCK_TIME) * 6;
 
     for (Height i = 1; i <= window; ++i) {
         const chain::BlockIndex* current = prev_index->get_ancestor(start_height + i);
         if (!current) {
-            return prev_index->get_bits();
+            return false;
         }
 
-        const int64_t current_mtp = static_cast<int64_t>(current->get_median_time_past());
+        Timestamp current_mtp_ts = 0;
+        if (!current->try_get_median_time_past(current_mtp_ts)) {
+            return false;
+        }
+        const int64_t current_mtp = static_cast<int64_t>(current_mtp_ts);
         int64_t solvetime = current_mtp - previous_mtp;
         solvetime = std::clamp<int64_t>(solvetime, 1, max_solvetime);
         weighted_solvetime += static_cast<uint64_t>(i) * static_cast<uint64_t>(solvetime);
@@ -249,7 +265,19 @@ uint32_t calculate_next_difficulty(
         new_target = max_target;
     }
 
-    return ProofOfWork::target_to_bits(new_target);
+    out_bits = ProofOfWork::target_to_bits(new_target);
+    return true;
+}
+
+uint32_t calculate_next_difficulty(
+    const chain::BlockIndex* prev_index,
+    Timestamp block_timestamp
+) {
+    uint32_t bits = 0;
+    if (try_calculate_next_difficulty(prev_index, block_timestamp, bits)) {
+        return bits;
+    }
+    return prev_index ? prev_index->get_bits() : Params().initial_bits();
 }
 
 uint256 calculate_chainwork(

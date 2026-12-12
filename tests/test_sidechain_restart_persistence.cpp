@@ -209,6 +209,7 @@ int main() {
             expect(miner_spendable > 0, "coinbase miner output is zero");
 
             const Height lock_height = consensus::params::COINBASE_MATURITY + 2;
+            expect(st.set_height(lock_height - 1), "advance height before lock failed");
             const Amount lock_sidechain_amount = (miner_spendable * 2) / 3;
             const Amount lock_change_amount = miner_spendable / 6;
             expect(lock_sidechain_amount > 0, "lock sidechain amount is zero");
@@ -228,6 +229,7 @@ int main() {
             lock.sign_input(0, owner_key);
             expect(st.validate_transaction(lock), "lock validate failed");
             expect(st.apply_transaction(lock, lock_height, false), "lock apply failed");
+            expect(st.set_height(lock_height), "advance height after lock failed");
 
             core::Transaction issue;
             issue.version = 2;
@@ -249,6 +251,7 @@ int main() {
             issue.sidechain_signature = sign_sidechain_payload(issue, owner_key);
             expect(st.validate_transaction(issue), "issue validate failed");
             expect(st.apply_transaction(issue, lock_height + 1, false), "issue apply failed");
+            expect(st.set_height(lock_height + 1), "advance height after issue failed");
 
             const CheckpointProofV2Fixture fixture = make_checkpoint_fixture(sidechain_id, 1, 0);
             core::Transaction batch;

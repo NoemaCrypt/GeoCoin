@@ -270,9 +270,9 @@ bool ChainState::apply_transaction(
         // The activation manifest is operator-controlled local policy. It
         // may keep a transaction out of this node's mempool/RPC, but it must
         // never change validity of a block accepted from the network.
-        if (!validate_transaction_impl(tx, false, height, known_txid, prevalidated)) {
+        if (!validate_transaction_impl(tx, false, height, known_txid, prevalidated, validation)) {
             GEO_LOG_ERROR("chainstate", "apply_transaction: validate_transaction failed");
-            if (validation) {
+            if (validation && !validation->is_invalid()) {
                 validation->invalid(consensus::RejectCode::INVALID, "bad-txns-state-validation");
             }
             return false;
@@ -355,20 +355,35 @@ bool ChainState::apply_transaction(
         return finish(apply_interest_distribution_(tx, height));
     }
 
+    if (core::is_card_transition_type(tx.type) && !preflight_card_transaction_(tx, height)) {
+        return false;
+    }
+    if (tx.type == core::TransactionType::MULTISIG_SPEND && !preflight_multisig_spend_effects_(tx)) {
+        return false;
+    }
+
     Amount spent_input_total = 0;
     if (!apply_standard_utxo_effects_(tx, height, is_coinbase, validation, &spent_input_total)) {
         return false;
     }
 
     if (core::is_card_transition_type(tx.type)) {
-        return finish(apply_card_transaction_(tx, height));
+        if (!apply_card_transaction_(tx, height)) {
+            transition_persistence_ok_ = false;
+            return finish(false);
+        }
+        return finish(true);
     }
 
     if (tx.type == core::TransactionType::MULTISIG_SPEND) {
-        return finish(apply_multisig_spend_effects_(tx, spent_input_total));
+        if (!apply_multisig_spend_effects_(tx, spent_input_total)) {
+            transition_persistence_ok_ = false;
+            return finish(false);
+        }
+        return finish(true);
     }
 
-      return finish(true);
+    return finish(true);
     } catch (const std::exception& error) {
         derived_state_storage_valid_ = false;
         state_transition_poisoned_ = true;
@@ -401,7 +416,8 @@ bool ChainState::validate_transaction_impl(
     bool enforce_local_feature_policy,
     std::optional<Height> applying_height,
     const Hash256* known_txid,
-    bool syntax_already_checked
+    bool syntax_already_checked,
+    consensus::ValidationState* validation
 ) const {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
 
@@ -471,22 +487,22 @@ bool ChainState::validate_transaction_impl(
         return validate_revoke_delegation_(tx, evaluation_height, require_canonical);
     }
     if (core::is_nft_transition_type(tx.type)) {
-        return validate_nft_transaction_(tx, evaluation_height, require_canonical);
+        return validate_nft_transaction_(tx, evaluation_height, require_canonical, validation);
     }
     if (core::is_card_transition_type(tx.type)) {
-        return validate_card_transaction_(tx, evaluation_height, require_canonical);
+        return validate_card_transaction_(tx, evaluation_height, require_canonical, validation);
     }
     if (tx.type == core::TransactionType::UPDATE_FOUNDATION_ADDRESS) {
         return validate_foundation_transaction_(tx, evaluation_height, relay_hardening);
     }
     if (tx.type == core::TransactionType::INTEREST_DISTRIBUTION) {
-        return validate_interest_distribution_(tx);
+        return validate_interest_distribution_(tx, evaluation_height);
     }
     if (core::is_sidechain_transition_type(tx.type)) {
-        return validate_sidechain_transaction_(tx, relay_hardening, evaluation_height);
+        return validate_sidechain_transaction_(tx, relay_hardening, evaluation_height, validation);
     }
     if (tx.type == core::TransactionType::MULTISIG_SPEND) {
-        return validate_multisig_spend_(tx, evaluation_height, require_canonical);
+        return validate_multisig_spend_(tx, evaluation_height, require_canonical, validation);
     }
 
     if (tx.type == core::TransactionType::CADASTRAL_DOC) {
@@ -503,7 +519,7 @@ bool ChainState::validate_transaction_impl(
         if (!owner_authorized) return false;
     }
     // === STANDARD / CADASTRAL_DOC and other ordinary UTXO transactions ===
-    return verify_owned_utxo_inputs_(tx, nullptr, evaluation_height, require_canonical);
+    return verify_owned_utxo_inputs_(tx, nullptr, evaluation_height, require_canonical, validation);
 }
 
 } // namespace geocoin::state

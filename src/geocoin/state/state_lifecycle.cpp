@@ -23,11 +23,7 @@ bool is_utxo_metadata_key_lifecycle(const std::string& key) {
 
 bool has_archive_witness(const core::Transaction& tx) {
     if (tx.is_coinbase()) return true;
-    const auto type = tx.type;
-    const bool needs_witness = type == core::TransactionType::STANDARD || type == core::TransactionType::NFT_CREATE ||
-        type == core::TransactionType::NFT_TRANSFER || type == core::TransactionType::NFT_BURN ||
-        type == core::TransactionType::CADASTRAL_DOC;
-    if (!needs_witness) return true;
+    if (!core::transaction_requires_input_witness(tx.type)) return true;
     return !tx.witnesses.empty() && tx.witnesses.size() == tx.inputs.size() &&
         std::all_of(tx.witnesses.begin(), tx.witnesses.end(),
                     [](const core::TxWitness& witness) { return !witness.signature.empty(); });

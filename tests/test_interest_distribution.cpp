@@ -310,6 +310,30 @@ void test_integer_shares() {
     }
 }
 
+void test_evaluation_height_validation() {
+    // F-STATE-11: validate_interest_distribution_() must evaluate against the
+    // forwarded evaluation_height rather than hardcoding current_height_ + 1.
+    {
+        Fixture f;
+        const auto tx = f.distribution();
+        expect(f.state->set_height(due_height - 2), "rewind height below due_height - 1");
+        check(!f.state->validate_transaction(tx),
+              "F-STATE-11 mempool validate_transaction rejects distribution when current_height_+1 is not due");
+        check(f.state->apply_transaction(tx, due_height, false) &&
+                  f.state->get_interest_pool_balance() < f.initial_pool,
+              "F-STATE-11 apply_transaction validates against explicit due_height even when current_height_+1 != due_height");
+    }
+    {
+        Fixture f;
+        const auto tx = f.distribution();
+        // current_height_ is due_height - 1 (so current_height_ + 1 IS due_height),
+        // but apply_transaction targets due_height + 1 (NOT due).
+        check(!f.state->apply_transaction(tx, due_height + 1, false) &&
+                  f.state->get_interest_pool_balance() == f.initial_pool,
+              "F-STATE-11 apply_transaction rejects distribution at non-due explicit height even when current_height_+1 is due");
+    }
+}
+
 void run() {
     test_mempool();
     validation_case("extra input", [](auto& tx) { tx.inputs.push_back({test::hash_from_seed(94), 0}); });
@@ -330,6 +354,7 @@ void run() {
     test_block_rejection("distribution outside schedule", 5);
     test_payout_spent_in_same_block();
     test_integer_shares();
+    test_evaluation_height_validation();
 }
 }
 

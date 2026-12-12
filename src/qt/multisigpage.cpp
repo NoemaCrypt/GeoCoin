@@ -80,9 +80,11 @@ MultisigPage::MultisigPage(QWidget *parent)
             this, [this](const QString& draftJson,
                          const QString& privateKeySource,
                          const QString& keyPath,
-                         bool broadcastImmediately) {
+                         bool broadcastImmediately,
+                         const QString& walletPassword) {
         if (walletModel_) {
-            walletModel_->signMultisigCommitment(draftJson, privateKeySource, keyPath, broadcastImmediately);
+            walletModel_->signMultisigCommitment(
+                draftJson, privateKeySource, keyPath, broadcastImmediately, walletPassword);
         }
     });
     connect(this, &MultisigPage::requestCreateAndSignMultisig,
@@ -160,6 +162,7 @@ void MultisigPage::setWalletModel(WalletModel *model)
     if (walletModel_ == model) {
         return;
     }
+    setCommitmentInProgress(false);
     if (autoScanMultisigCheck_ && autoScanMultisigCheck_->isChecked()) {
         autoScanMultisigCheck_->setChecked(false);
     }
@@ -292,10 +295,13 @@ void MultisigPage::handleCreateAndSignFailed(const QString& error)
 
 void MultisigPage::handleCommitmentFailed(const QString& error)
 {
+    if (!commitmentInProgress_) {
+        return;
+    }
+    setCommitmentInProgress(false);
     GUIUtil::showStyledMessageBox(this, QMessageBox::Critical, tr("Could not create the commitment"), error);
 
     logError(tr("Could not sign the commitment: %1").arg(error));
-    setCommitmentInProgress(false);
     addHistoryEntry("Commitment", tr("Error"), error);
 }
 

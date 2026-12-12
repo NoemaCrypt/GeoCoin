@@ -335,6 +335,7 @@ private:
      * @brief Проверить таймауты запросов
      */
     void check_timeouts();
+    void prune_disconnected_peers();
     void record_block_download_success(const BlockDownloadInfo& info, uint64_t elapsed_ms);
     void record_block_download_failure(const BlockDownloadInfo& info, bool invalid_block);
     // Retry a missing body or unapplied stored candidate on the best header path.

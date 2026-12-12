@@ -261,7 +261,7 @@ HTTPResponse RPCServer::create_rate_limited_response(uint32_t retry_after_sec) c
         RPC_MISC_ERROR,
         "Too many RPC requests from this client",
         nullptr
-    ).dump();
+    ).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
     return response;
 }
 

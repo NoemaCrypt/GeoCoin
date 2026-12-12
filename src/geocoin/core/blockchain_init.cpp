@@ -109,7 +109,6 @@ bool Blockchain::initialize() try {
         auto index = std::make_unique<chain::BlockIndex>(record.header);
         index->hash = record.hash;
         index->sequence_id = next_sequence_id_++;
-
         index->height = UNSET_HEIGHT;
         if (record.has_chain_work) {
             index->chain_work = record.chain_work;
@@ -423,6 +422,9 @@ bool Blockchain::initialize() try {
             GEO_LOG_ERROR("blockchain", "Failed to persist active chain index");
             return false;
         }
+        if (chain_state_) {
+            (void)chain_state_->revalidate_active_tx_index();
+        }
     }
 
     // Синхронизируем ChainState с активной цепью
@@ -487,6 +489,20 @@ bool Blockchain::initialize() try {
             GEO_LOG_INFO("blockchain", "Rebuilding ChainState from blocks...");
         }
 
+        const auto missing_required_witness = [](const Transaction& tx) {
+            if (!core::transaction_requires_input_witness(tx.type)) {
+                return false;
+            }
+            if (tx.witnesses.empty() || tx.witnesses.size() != tx.inputs.size()) {
+                return true;
+            }
+            return std::any_of(
+                tx.witnesses.begin(),
+                tx.witnesses.end(),
+                [](const TxWitness& witness) { return witness.signature.empty(); }
+            );
+        };
+
         // Verify the entire replay source before touching the saved snapshot.
         // In particular, a missing body is not permission to clear pruned state.
         for (Height h = 0;; ++h) {
@@ -498,11 +514,7 @@ bool Blockchain::initialize() try {
                 return false;
             }
             for (size_t ti = 1; ti < candidate.transactions.size(); ++ti) {
-                const auto& tx = candidate.transactions[ti];
-                const bool required = tx.type == TransactionType::STANDARD ||
-                    tx.type == TransactionType::NFT_CREATE || tx.type == TransactionType::NFT_TRANSFER ||
-                    tx.type == TransactionType::NFT_BURN || tx.type == TransactionType::CADASTRAL_DOC;
-                if (required && tx.witnesses.empty()) {
+                if (missing_required_witness(candidate.transactions[ti])) {
                     GEO_LOG_ERROR("blockchain", "Recovery witness unavailable at height " << h
                         << "; saved state and journal retained");
                     return false;
@@ -541,14 +553,7 @@ bool Blockchain::initialize() try {
 
             bool has_missing_witness = false;
             for (size_t ti = 1; ti < block.transactions.size(); ++ti) {
-                const auto tx_type = block.transactions[ti].type;
-                const bool witness_required =
-                    (tx_type == TransactionType::STANDARD) ||
-                    (tx_type == TransactionType::NFT_CREATE) ||
-                    (tx_type == TransactionType::NFT_TRANSFER) ||
-                    (tx_type == TransactionType::NFT_BURN) ||
-                    (tx_type == TransactionType::CADASTRAL_DOC);
-                if (witness_required && block.transactions[ti].witnesses.empty()) {
+                if (missing_required_witness(block.transactions[ti])) {
                     has_missing_witness = true;
                     break;
                 }
@@ -687,7 +692,7 @@ bool Blockchain::apply_genesis() {
     policy_checkpoint_hash_ = genesis_hash;
 
     // Помечаем Genesis как валидный
-    index->status |= chain::BlockStatus::VALID_SCRIPTS;
+    index->raise_validity(chain::BlockStatus::VALID_SCRIPTS);
 
     GEO_LOG_INFO("blockchain", "Genesis block applied successfully");
     return true;

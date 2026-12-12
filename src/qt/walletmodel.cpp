@@ -33,7 +33,6 @@
 #include <QJsonObject>
 #include <QJsonArray>
 #include <QJsonParseError>
-#include <QInputDialog>
 #include <QStandardPaths>
 #include <QDir>
 #include <QDateTime>
@@ -2092,9 +2091,10 @@ void WalletModel::createAndSignMultisigWithWalletKey(const QString& configJson,
 void WalletModel::signMultisigCommitment(const QString& draftJson,
                                          const QString& keySource,
                                          const QString& keyData,
-                                         bool broadcast)
+                                         bool broadcast,
+                                         const QString& walletPassword)
 {
-    signCommitment(draftJson, keySource, keyData, broadcast);
+    signCommitment(draftJson, keySource, keyData, broadcast, walletPassword);
 }
 
 void WalletModel::finalizeMultisigSpend(const QString& draftJson,
@@ -2701,7 +2701,8 @@ void WalletModel::finalizeHierarchicalSpend(const QString& draftJson,
 void WalletModel::signCommitment(const QString& draftJson,
                                  const QString& keySource,
                                  const QString& keyData,
-                                 bool broadcast)
+                                 bool broadcast,
+                                 const QString& walletPassword)
 {
     ParsedCommitmentDraft parsed;
     QString error;
@@ -2722,20 +2723,14 @@ void WalletModel::signCommitment(const QString& draftJson,
         }
 
         // ВАЖНО (безопасность): требуем пароль при подписи ключом из кошелька.
-        // Это защищает от ситуации, когда пароль был "закэширован" ранее и подпись
-        // могла бы выполниться без участия пользователя.
+        // Пароль запрашивается в вызывающем UI-компоненте до входа в WalletModel,
+        // чтобы не открывать модальный диалог из модельного слоя.
         if (isWalletEncrypted()) {
-            QString password;
-            GUIUtil::ScopedQStringCleanser passwordCleanser(password);
-            if (!GUIUtil::getStyledText(nullptr,
-                                        tr("Password wallet"),
-                                        tr("Enter the wallet password to sign:"),
-                                        password,
-                                        QLineEdit::Password) || password.isEmpty()) {
-                emit multisigCommitmentFailed(tr("Signing cancelled: password was not entered"));
+            if (walletPassword.isEmpty()) {
+                emit multisigCommitmentFailed(tr("Wallet password is required to sign"));
                 return;
             }
-            if (!authorizeSigningPassword(password)) {
+            if (!authorizeSigningPassword(walletPassword)) {
                 emit multisigCommitmentFailed(tr("Invalid password"));
                 return;
             }
@@ -2830,10 +2825,13 @@ QString WalletModel::exportPrivateKey(const QString &password)
         return QString();
     }
 
-    // Convert to hex string
+    // Convert to hex string without intermediate allocations
+    static constexpr char kHexDigits[] = "0123456789abcdef";
     QString hex;
+    hex.reserve(static_cast<int>(private_key.size() * 2));
     for (uint8_t byte : private_key) {
-        hex += QString("%1").arg(byte, 2, 16, QChar('0'));
+        hex.append(QLatin1Char(kHexDigits[(byte >> 4) & 0x0F]));
+        hex.append(QLatin1Char(kHexDigits[byte & 0x0F]));
     }
 
     return hex;
@@ -2841,22 +2839,28 @@ QString WalletModel::exportPrivateKey(const QString &password)
 
 bool WalletModel::importPrivateKey(const QString &privateKeyHex, const QString &password, bool addToExisting)
 {
+    Q_ASSERT(QThread::currentThread() == thread());
+    walletOperationError_.clear();
+    walletOperationCode_.clear();
     if (!wallet_) {
         wallet_ = std::make_shared<geocoin::wallet::Wallet>();
     }
-    if (walletFilePath_.isEmpty()) return false;
-    std::unique_ptr<QLockFile> backupLock;
-    if (!addToExisting) {
-        QString error;
-        backupLock = lockBackupDestination(walletFilePath_, &error);
-        if (!backupLock) { emit walletSaveError(error); return false; }
+    if (walletFilePath_.isEmpty()) {
+        return walletFailure(QStringLiteral("invalid_path"), walletFilePath_,
+            tr("Wallet path is not configured."));
+    }
+
+    if (!addToExisting && isWalletLoaded() && !isQuiesced()) {
+        return walletFailure(QStringLiteral("wallet_busy"), walletFilePath_,
+            tr("Stop mining and wallet synchronization before replacing the active wallet."));
     }
 
     geocoin::bytes private_key;
     geocoin::utils::ScopedContainerCleanser<geocoin::bytes> privateKeyCleanser(private_key);
 
     if (!hexStringToBytes(privateKeyHex, private_key) || private_key.size() != 32) {
-        return false;
+        return walletFailure(QStringLiteral("invalid_key"), walletFilePath_,
+            tr("Invalid private key format (expected 32 bytes hex)."));
     }
 
     if (addToExisting) {
@@ -2869,32 +2873,44 @@ bool WalletModel::importPrivateKey(const QString &privateKeyHex, const QString &
         if (!wallet_->import_private_key(private_key, "Imported")) {
             return false;
         }
-    } else {
-        // Replacement is explicit: remove every existing key and all derived
-        // wallet state before initializing the imported key.
-        clearWalletInPlace();
-        if (!wallet_->initialize(private_key)) {
-            return false;
-        }
-    }
-
-    walletDirty_ = true;
-    if (addToExisting) {
+        walletDirty_ = true;
         QString saveError;
         if (!saveWallet(password, &saveError)) {
             emit walletSaveError(saveError);
             return false;
         }
     } else {
+        QString lockError;
+        auto backupLock = lockBackupDestination(walletFilePath_, &lockError);
+        if (!backupLock) {
+            emit walletSaveError(lockError);
+            return walletFailure(QStringLiteral("backup_lock"), walletFilePath_, lockError);
+        }
+
+        auto candidate = std::make_shared<geocoin::wallet::Wallet>();
+        if (!candidate->initialize(private_key)) {
+            const QString error = tr("Failed to initialize wallet from private key");
+            emit walletSaveError(error);
+            return walletFailure(QStringLiteral("import_init_failed"), walletFilePath_, error);
+        }
+
         std::string pwd = password.toStdString();
         GUIUtil::ScopedStringCleanser passwordCleanser(pwd);
-        const bool saved = wallet_->save_to_file(
+        const bool saved = candidate->save_to_file(
             walletFilePath_.toStdString(), pwd, /*preserve_backup=*/false);
         if (!saved) {
-            emit walletSaveError(tr("Failed to save imported wallet to %1").arg(walletFilePath_));
-            return false;
+            const QString error = tr("Failed to save imported wallet to %1").arg(walletFilePath_);
+            emit walletSaveError(error);
+            return walletFailure(QStringLiteral("import_save_failed"), walletFilePath_, error);
         }
+
+        unsubscribeFromCoreSignals();
+        syncWorker_.reset();
+        wallet_ = std::move(candidate);
         walletDirty_ = false;
+        haveCachedBestBlockHash_ = false;
+        applyWalletRefresh(RefreshSnapshot{});
+        resumeWalletActivity();
     }
 
     // Rescan blockchain for transactions

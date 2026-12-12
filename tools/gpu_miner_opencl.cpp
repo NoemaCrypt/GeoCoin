@@ -464,6 +464,30 @@ void check_cl(cl_int error, const char* operation)
     }
 }
 
+template <typename Handle, typename Releaser>
+class ScopedCl {
+    Handle handle_ = nullptr;
+public:
+    ScopedCl() = default;
+    explicit ScopedCl(Handle handle) : handle_(handle) {}
+    ~ScopedCl()
+    {
+        if (handle_ != nullptr) {
+            Releaser::release(handle_);
+        }
+    }
+    ScopedCl(const ScopedCl&) = delete;
+    ScopedCl& operator=(const ScopedCl&) = delete;
+    Handle get() const { return handle_; }
+    const Handle* ptr() const { return &handle_; }
+};
+
+struct ClContextReleaser { static void release(cl_context h) { (void)clReleaseContext(h); } };
+struct ClQueueReleaser { static void release(cl_command_queue h) { (void)clReleaseCommandQueue(h); } };
+struct ClProgramReleaser { static void release(cl_program h) { (void)clReleaseProgram(h); } };
+struct ClKernelReleaser { static void release(cl_kernel h) { (void)clReleaseKernel(h); } };
+struct ClMemReleaser { static void release(cl_mem h) { (void)clReleaseMemObject(h); } };
+
 #ifndef GEOCOIN_MACOS_ARM64
 geocoin::uint256 bits_to_target(uint32_t bits)
 {
@@ -727,9 +751,8 @@ MiningResult mine_opencl(const MiningJob& job, const std::vector<int>& device_id
     const auto work = make_opencl_work(job.block_bytes, job.bits);
 #endif
 
-    std::atomic<bool> found{false};
+    MultiGpuCoordinator coordinator;
     std::atomic<uint64_t> total_hashes{0};
-    std::mutex result_mutex;
     std::mutex progress_mutex;
     auto next_progress = std::chrono::steady_clock::now();
     const auto progress_interval = std::chrono::milliseconds(
@@ -742,37 +765,45 @@ MiningResult mine_opencl(const MiningJob& job, const std::vector<int>& device_id
             const auto device = all_devices[lane];
             uint64_t lane_hashes = 0;
             try {
-                if (job_cancelled(job)) return;
+                if (job_cancelled(job) || coordinator.should_stop()) return;
                 cl_int rc = CL_SUCCESS;
-                cl_context context = clCreateContext(nullptr, 1, &device.device, nullptr, nullptr, &rc);
+                ScopedCl<cl_context, ClContextReleaser> context(
+                    clCreateContext(nullptr, 1, &device.device, nullptr, nullptr, &rc));
                 check_cl(rc, "clCreateContext");
-                cl_command_queue queue = clCreateCommandQueue(context, device.device, 0, &rc);
+                ScopedCl<cl_command_queue, ClQueueReleaser> queue(
+                    clCreateCommandQueue(context.get(), device.device, 0, &rc));
                 check_cl(rc, "clCreateCommandQueue");
                 const char* source = kOpenClKernel;
                 const size_t source_len = std::strlen(kOpenClKernel);
-                cl_program program = clCreateProgramWithSource(context, 1, &source, &source_len, &rc);
+                ScopedCl<cl_program, ClProgramReleaser> program(
+                    clCreateProgramWithSource(context.get(), 1, &source, &source_len, &rc));
                 check_cl(rc, "clCreateProgramWithSource");
-                rc = clBuildProgram(program, 1, &device.device, "", nullptr, nullptr);
+                rc = clBuildProgram(program.get(), 1, &device.device, "", nullptr, nullptr);
                 if (rc != CL_SUCCESS) {
                     size_t log_size = 0;
-                    clGetProgramBuildInfo(program, device.device, CL_PROGRAM_BUILD_LOG, 0, nullptr, &log_size);
+                    clGetProgramBuildInfo(program.get(), device.device, CL_PROGRAM_BUILD_LOG, 0, nullptr, &log_size);
                     std::string log(log_size, '\0');
                     if (log_size > 0) {
-                        clGetProgramBuildInfo(program, device.device, CL_PROGRAM_BUILD_LOG, log_size, log.data(), nullptr);
+                        clGetProgramBuildInfo(program.get(), device.device, CL_PROGRAM_BUILD_LOG, log_size, log.data(), nullptr);
                     }
                     throw std::runtime_error("clBuildProgram failed: " + log);
                 }
-                cl_kernel kernel = clCreateKernel(program, "geocoin_mine_fast", &rc);
+                ScopedCl<cl_kernel, ClKernelReleaser> kernel(
+                    clCreateKernel(program.get(), "geocoin_mine_fast", &rc));
                 check_cl(rc, "clCreateKernel");
 
-                cl_mem d_work = clCreateBuffer(context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
-                    work.size() * sizeof(uint32_t), const_cast<uint32_t*>(work.data()), &rc);
+                ScopedCl<cl_mem, ClMemReleaser> d_work(
+                    clCreateBuffer(context.get(), CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
+                        work.size() * sizeof(uint32_t), const_cast<uint32_t*>(work.data()), &rc));
                 check_cl(rc, "clCreateBuffer(work)");
-                cl_mem d_found = clCreateBuffer(context, CL_MEM_READ_WRITE, sizeof(cl_int), nullptr, &rc);
+                ScopedCl<cl_mem, ClMemReleaser> d_found(
+                    clCreateBuffer(context.get(), CL_MEM_READ_WRITE, sizeof(cl_int), nullptr, &rc));
                 check_cl(rc, "clCreateBuffer(found)");
-                cl_mem d_nonce = clCreateBuffer(context, CL_MEM_READ_WRITE, sizeof(cl_ulong), nullptr, &rc);
+                ScopedCl<cl_mem, ClMemReleaser> d_nonce(
+                    clCreateBuffer(context.get(), CL_MEM_READ_WRITE, sizeof(cl_ulong), nullptr, &rc));
                 check_cl(rc, "clCreateBuffer(nonce)");
-                cl_mem d_hash = clCreateBuffer(context, CL_MEM_READ_WRITE, 32, nullptr, &rc);
+                ScopedCl<cl_mem, ClMemReleaser> d_hash(
+                    clCreateBuffer(context.get(), CL_MEM_READ_WRITE, 32, nullptr, &rc));
                 check_cl(rc, "clCreateBuffer(hash)");
 
                 const size_t local = 256;
@@ -780,10 +811,10 @@ MiningResult mine_opencl(const MiningJob& job, const std::vector<int>& device_id
                 NonceCursor nonces(job.start_nonce, lane, nonce_stride);
                 cl_int zero = 0;
                 cl_ulong zero_nonce = 0;
-                check_cl(clEnqueueWriteBuffer(queue, d_found, CL_TRUE, 0, sizeof(zero), &zero, 0, nullptr, nullptr), "clEnqueueWriteBuffer(found)");
-                check_cl(clEnqueueWriteBuffer(queue, d_nonce, CL_TRUE, 0, sizeof(zero_nonce), &zero_nonce, 0, nullptr, nullptr), "clEnqueueWriteBuffer(nonce)");
+                check_cl(clEnqueueWriteBuffer(queue.get(), d_found.get(), CL_TRUE, 0, sizeof(zero), &zero, 0, nullptr, nullptr), "clEnqueueWriteBuffer(found)");
+                check_cl(clEnqueueWriteBuffer(queue.get(), d_nonce.get(), CL_TRUE, 0, sizeof(zero_nonce), &zero_nonce, 0, nullptr, nullptr), "clEnqueueWriteBuffer(nonce)");
 
-                while (!found.load(std::memory_order_relaxed) &&
+                while (!coordinator.should_stop() &&
                        !job_cancelled(job) &&
                        std::chrono::steady_clock::now() < deadline) {
                     const uint64_t per_launch = sizing.attempts();
@@ -792,16 +823,16 @@ MiningResult mine_opencl(const MiningJob& job, const std::vector<int>& device_id
                     const cl_ulong stride = static_cast<cl_ulong>(nonce_stride);
                     const cl_ulong attempts = static_cast<cl_ulong>(per_launch);
 
-                    check_cl(clSetKernelArg(kernel, 0, sizeof(cl_mem), &d_work), "clSetKernelArg(work)");
-                    check_cl(clSetKernelArg(kernel, 1, sizeof(base_nonce), &base_nonce), "clSetKernelArg(base_nonce)");
-                    check_cl(clSetKernelArg(kernel, 2, sizeof(stride), &stride), "clSetKernelArg(stride)");
-                    check_cl(clSetKernelArg(kernel, 3, sizeof(attempts), &attempts), "clSetKernelArg(attempts)");
-                    check_cl(clSetKernelArg(kernel, 4, sizeof(cl_mem), &d_found), "clSetKernelArg(found)");
-                    check_cl(clSetKernelArg(kernel, 5, sizeof(cl_mem), &d_nonce), "clSetKernelArg(nonce)");
-                    check_cl(clSetKernelArg(kernel, 6, sizeof(cl_mem), &d_hash), "clSetKernelArg(hash)");
+                    check_cl(clSetKernelArg(kernel.get(), 0, sizeof(cl_mem), d_work.ptr()), "clSetKernelArg(work)");
+                    check_cl(clSetKernelArg(kernel.get(), 1, sizeof(base_nonce), &base_nonce), "clSetKernelArg(base_nonce)");
+                    check_cl(clSetKernelArg(kernel.get(), 2, sizeof(stride), &stride), "clSetKernelArg(stride)");
+                    check_cl(clSetKernelArg(kernel.get(), 3, sizeof(attempts), &attempts), "clSetKernelArg(attempts)");
+                    check_cl(clSetKernelArg(kernel.get(), 4, sizeof(cl_mem), d_found.ptr()), "clSetKernelArg(found)");
+                    check_cl(clSetKernelArg(kernel.get(), 5, sizeof(cl_mem), d_nonce.ptr()), "clSetKernelArg(nonce)");
+                    check_cl(clSetKernelArg(kernel.get(), 6, sizeof(cl_mem), d_hash.ptr()), "clSetKernelArg(hash)");
                     const auto launch_start = std::chrono::steady_clock::now();
-                    check_cl(clEnqueueNDRangeKernel(queue, kernel, 1, nullptr, &global, &local, 0, nullptr, nullptr), "clEnqueueNDRangeKernel");
-                    check_cl(clFinish(queue), "clFinish");
+                    check_cl(clEnqueueNDRangeKernel(queue.get(), kernel.get(), 1, nullptr, &global, &local, 0, nullptr, nullptr), "clEnqueueNDRangeKernel");
+                    check_cl(clFinish(queue.get()), "clFinish");
                     sizing.completed(per_launch, std::chrono::steady_clock::now() - launch_start);
                     lane_hashes += per_launch;
                     const uint64_t total_after =
@@ -823,32 +854,18 @@ MiningResult mine_opencl(const MiningJob& job, const std::vector<int>& device_id
                     }
 
                     cl_int host_found = 0;
-                    check_cl(clEnqueueReadBuffer(queue, d_found, CL_TRUE, 0, sizeof(host_found), &host_found, 0, nullptr, nullptr), "clEnqueueReadBuffer(found)");
+                    check_cl(clEnqueueReadBuffer(queue.get(), d_found.get(), CL_TRUE, 0, sizeof(host_found), &host_found, 0, nullptr, nullptr), "clEnqueueReadBuffer(found)");
                     if (host_found != 0) {
-                        bool expected = false;
-                        if (found.compare_exchange_strong(expected, true)) {
-                            std::lock_guard<std::mutex> lock(result_mutex);
-                            final_result.found = true;
-                            final_result.device_id = device.id;
-                            check_cl(clEnqueueReadBuffer(queue, d_nonce, CL_TRUE, 0, sizeof(cl_ulong), &final_result.nonce, 0, nullptr, nullptr), "clEnqueueReadBuffer(nonce)");
-                            check_cl(clEnqueueReadBuffer(queue, d_hash, CL_TRUE, 0, 32, final_result.hash.data(), 0, nullptr, nullptr), "clEnqueueReadBuffer(hash)");
-                        }
+                        cl_ulong winning_nonce = 0;
+                        Hash256 winning_hash{};
+                        check_cl(clEnqueueReadBuffer(queue.get(), d_nonce.get(), CL_TRUE, 0, sizeof(cl_ulong), &winning_nonce, 0, nullptr, nullptr), "clEnqueueReadBuffer(nonce)");
+                        check_cl(clEnqueueReadBuffer(queue.get(), d_hash.get(), CL_TRUE, 0, 32, winning_hash.data(), 0, nullptr, nullptr), "clEnqueueReadBuffer(hash)");
+                        (void)coordinator.record_solution(final_result, device.id, static_cast<uint64_t>(winning_nonce), winning_hash);
                         break;
                     }
                 }
-
-                clReleaseMemObject(d_work);
-                clReleaseMemObject(d_found);
-                clReleaseMemObject(d_nonce);
-                clReleaseMemObject(d_hash);
-                clReleaseKernel(kernel);
-                clReleaseProgram(program);
-                clReleaseCommandQueue(queue);
-                clReleaseContext(context);
             } catch (const std::exception& e) {
-                found.store(true, std::memory_order_relaxed);
-                std::lock_guard<std::mutex> lock(result_mutex);
-                final_result.error = e.what();
+                coordinator.record_error(final_result, e.what());
             }
             if (lane < final_result.device_hashes.size()) {
                 final_result.device_hashes[lane] = lane_hashes;

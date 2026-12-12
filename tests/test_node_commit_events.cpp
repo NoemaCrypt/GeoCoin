@@ -337,6 +337,32 @@ void mempool_event_failures() {
           "confirmed-payment cleanup failure is announced with the committed height");
     probe->armed = false;
     check(!coordinator.admit_transaction(tx).is_accepted(), "already confirmed payment remains rejected after recovery");
+
+    // F-NODE-06: Missing connected block body (body_available == false, no thrown exception)
+    // must still clear the mempool instead of marking mempool_reconciled = true and leaving
+    // spent/confirmed transactions in the mempool.
+    const auto mature_block2 = fixture.make_block();
+    // Use height-2 coinbase (which is mature at height >= 102) to create a second payment.
+    core::Block height2_block;
+    expect(fixture.blocks->get_block_by_height(2, height2_block), "load mature height-2 coinbase");
+    const auto tx2 = payment(height2_block.transactions.front());
+    expect(coordinator.admit_transaction(tx2).is_accepted(), "admit second payment for F-NODE-06");
+    auto confirmed2 = fixture.make_block(nullptr, 10000);
+    confirmed2.transactions.push_back(tx2);
+    test::TestChain::seal(confirmed2, fixture.chain->get_tip());
+    const auto missing_seq = coordinator.latest_event_sequence() + 1;
+    const auto expected_missing_height = fixture.chain->get_height() + 1;
+    probe->arm(Fault::MISSING, confirmed2.get_hash());
+    const auto missing_result = coordinator.process_block(confirmed2);
+    check(missing_result.is_accepted() && missing_result.block_is_active &&
+              !pool->has_transaction(tx2.get_hash()) && pool->empty() &&
+              pool->get_transactions_for_relay().empty(),
+          "F-NODE-06 missing connected block body clears mempool instead of leaving confirmed tx");
+    check(missing_result.event_sequence == missing_seq && !events.empty() &&
+              matches_gap(events.back(), missing_seq, expected_missing_height),
+          "F-NODE-06 missing connected block body emits ordered RESCAN_REQUIRED event");
+    probe->armed = false;
+    (void)mature_block2;
     coordinator.stop();
 }
 }

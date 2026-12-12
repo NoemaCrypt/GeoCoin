@@ -2,6 +2,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <stdexcept>
 #include <string>
 #include <utility>
 
@@ -12,7 +14,11 @@ inline size_t base64_decoded_size(size_t encoded_size) {
 }
 
 inline size_t base64_encoded_size(size_t raw_size) {
-    return (raw_size + 2) / 3 * 4;
+    constexpr size_t kMaxRawSize = ((std::numeric_limits<size_t>::max)() / 4) * 3;
+    if (raw_size > kMaxRawSize) {
+        throw std::length_error("base64_encoded_size input too large");
+    }
+    return ((raw_size / 3) + (raw_size % 3 != 0 ? 1 : 0)) * 4;
 }
 
 inline size_t base64_encode(char* output, const void* input, size_t input_size) {
@@ -47,7 +53,15 @@ inline size_t base64_encode(char* output, const void* input, size_t input_size) 
 }
 
 // Returns {decoded bytes, consumed input}. A failed decode returns {0, 0}.
+// Enforces strict RFC 4648 padded quartets with zero unused padding bits.
 inline std::pair<size_t, size_t> base64_decode(void* output, const char* input, size_t input_size) {
+    if (input_size == 0) {
+        return {0, 0};
+    }
+    if (input_size % 4 != 0 || input == nullptr || output == nullptr) {
+        return {0, 0};
+    }
+
     auto value_of = [](unsigned char c) -> int {
         if (c >= 'A' && c <= 'Z') return c - 'A';
         if (c >= 'a' && c <= 'z') return c - 'a' + 26;
@@ -59,38 +73,42 @@ inline std::pair<size_t, size_t> base64_decode(void* output, const char* input, 
 
     auto* raw = static_cast<uint8_t*>(output);
     size_t written = 0;
-    size_t i = 0;
-    while (i < input_size) {
-        if (input[i] == '=') break;
-        if (i + 2 > input_size) return {0, 0};
+    for (size_t i = 0; i < input_size; i += 4) {
         const int a = value_of(static_cast<unsigned char>(input[i]));
         const int b = value_of(static_cast<unsigned char>(input[i + 1]));
-        if (a < 0 || b < 0) return {0, 0};
-        if (i + 2 == input_size || input[i + 2] == '=') {
-            if ((b & 0x0f) != 0) return {0, 0};
+        if (a < 0 || b < 0) {
+            return {0, 0};
+        }
+
+        if (input[i + 2] == '=') {
+            if (i + 4 != input_size || input[i + 3] != '=' || (b & 0x0f) != 0) {
+                return {0, 0};
+            }
             raw[written++] = static_cast<uint8_t>((a << 2) | (b >> 4));
-            i += 2;
             break;
         }
+
         const int c = value_of(static_cast<unsigned char>(input[i + 2]));
-        if (c < 0) return {0, 0};
-        if (i + 3 == input_size || input[i + 3] == '=') {
-            if ((c & 0x03) != 0) return {0, 0};
+        if (c < 0) {
+            return {0, 0};
+        }
+
+        if (input[i + 3] == '=') {
+            if (i + 4 != input_size || (c & 0x03) != 0) {
+                return {0, 0};
+            }
             raw[written++] = static_cast<uint8_t>((a << 2) | (b >> 4));
             raw[written++] = static_cast<uint8_t>((b << 4) | (c >> 2));
-            i += 3;
             break;
         }
+
         const int d = value_of(static_cast<unsigned char>(input[i + 3]));
-        if (d < 0) return {0, 0};
+        if (d < 0) {
+            return {0, 0};
+        }
         raw[written++] = static_cast<uint8_t>((a << 2) | (b >> 4));
         raw[written++] = static_cast<uint8_t>((b << 4) | (c >> 2));
         raw[written++] = static_cast<uint8_t>((c << 6) | d);
-        i += 4;
-    }
-    while (i < input_size) {
-        if (input[i] != '=') return {0, 0};
-        ++i;
     }
     return {written, input_size};
 }

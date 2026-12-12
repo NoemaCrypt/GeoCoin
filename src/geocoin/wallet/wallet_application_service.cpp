@@ -1,6 +1,7 @@
 #include "geocoin/wallet/wallet_application_service.hpp"
 
 #include "geocoin/consensus/consensus.hpp"
+#include "geocoin/crypto/addresses.hpp"
 #include "geocoin/nft/geodesy.hpp"
 #include "geocoin/state/state.hpp"
 #include "geocoin/wallet/wallet.hpp"
@@ -40,7 +41,10 @@ WalletTransactionResult WalletApplicationService::create_payment(
     if (!wallet_ || !chain_state_) {
         return unavailable_result();
     }
-    if (amount <= 0 || fee < consensus::params::MIN_TX_FEE) {
+    if (!crypto::verify_address(recipient)) {
+        return {WalletUseCaseError::INVALID_ARGUMENT, "Invalid recipient address"};
+    }
+    if (amount < static_cast<Amount>(consensus::params::DUST_LIMIT) || fee < consensus::params::MIN_TX_FEE) {
         return {WalletUseCaseError::INVALID_ARGUMENT, "Invalid payment amount or fee"};
     }
 
@@ -69,6 +73,9 @@ WalletTransactionResult WalletApplicationService::create_nft(
     }
     if (fee < consensus::params::MIN_TX_FEE) {
         return {WalletUseCaseError::INVALID_ARGUMENT, "Invalid NFT fee"};
+    }
+    if (royalty_percent > 10000) {
+        return {WalletUseCaseError::INVALID_ARGUMENT, "Invalid NFT royalty percent"};
     }
 
     try {
@@ -119,6 +126,9 @@ WalletTransactionResult WalletApplicationService::transfer_nft(
     }
     if (fee < consensus::params::MIN_TX_FEE) {
         return {WalletUseCaseError::INVALID_ARGUMENT, "Invalid NFT transfer fee"};
+    }
+    if (!crypto::verify_address(recipient)) {
+        return {WalletUseCaseError::INVALID_ARGUMENT, "Invalid NFT recipient address"};
     }
 
     try {
@@ -171,17 +181,25 @@ WalletTransactionResult WalletApplicationService::submit(
         };
     }
 
+    const Hash256 txid = transaction.get_hash();
     const auto submission = mutations_->admit_transaction(transaction);
     if (!submission.is_accepted()) {
+        if (wallet_) {
+            wallet_->discard_unconfirmed_transaction(txid);
+        }
         return {
             WalletUseCaseError::SUBMISSION_REJECTED,
             submission.reject_reason.empty() ? "Transaction was rejected" : submission.reject_reason
         };
     }
 
+    if (wallet_) {
+        wallet_->mark_broadcast_transaction(txid);
+    }
+
     WalletTransactionResult result;
     result.transaction = transaction;
-    result.txid = transaction.get_hash();
+    result.txid = txid;
     return result;
 }
 

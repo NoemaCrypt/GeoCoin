@@ -534,21 +534,28 @@ uint64_t ChainCoordinator::publish_active_chain_transition_(
             // These are post-commit effects; failure must not change the result
             // of the chain mutation or escape onto the caller's thread.
             build_transition(*blockchain_, before, after, transition);
-            reconcile_mempool_(transition);
-            mempool_reconciled = true;
             const auto bodies_available = [](const auto& changes) {
                 return std::all_of(changes.begin(), changes.end(), [](const auto& change) {
                     return change.body_available;
                 });
             };
-            if (bodies_available(transition.connected) && bodies_available(transition.disconnected)) {
-                services::ChainMutationEvent event;
-                event.sequence = sequence;
-                event.kind = services::ChainMutationEventKind::ACTIVE_CHAIN_CHANGED;
-                event.approximate_bytes = transition.approximate_bytes;
-                event.transition = std::move(transition);
-                emit_event_(std::move(event));
-                return sequence;
+            if (bodies_available(transition.connected)) {
+                reconcile_mempool_(transition);
+                mempool_reconciled = true;
+                if (bodies_available(transition.disconnected)) {
+                    services::ChainMutationEvent event;
+                    event.sequence = sequence;
+                    event.kind = services::ChainMutationEventKind::ACTIVE_CHAIN_CHANGED;
+                    event.approximate_bytes = transition.approximate_bytes;
+                    event.transition = std::move(transition);
+                    emit_event_(std::move(event));
+                    return sequence;
+                }
+            } else {
+                GEO_LOG_ERROR(
+                    "chain-coordinator",
+                    "Connected block body unavailable during mempool reconciliation; clearing mempool"
+                );
             }
         }
     } catch (const std::exception& error) {

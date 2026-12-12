@@ -72,9 +72,19 @@ def find_free_port() -> int:
 
 
 def write_secret(path: Path, value: str) -> None:
-    path.write_text(value + "\n", encoding="utf-8")
-    if os.name != "nt":
-        path.chmod(0o600)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(path, flags, 0o600)
+    try:
+        if os.name != "nt" and hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            fd = -1
+            handle.write(value + "\n")
+    finally:
+        if fd >= 0:
+            os.close(fd)
 
 
 def tail(path: Path, lines: int = 160) -> str:

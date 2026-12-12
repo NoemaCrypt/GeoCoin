@@ -33,26 +33,46 @@ void MultisigPage::onSignCommitment()
 
     QString keyPath;
     GUIUtil::ScopedQStringCleanser keyPathCleanser(keyPath);
+    QString walletPassword;
+    GUIUtil::ScopedQStringCleanser walletPasswordCleanser(walletPassword);
     QString source;
     if (sourceId == 0) {
+        if (!walletModel_ || !walletModel_->isWalletLoaded()) {
+            GUIUtil::showStyledMessageBox(
+                this,
+                QMessageBox::Warning,
+                tr("Error"),
+                tr("Wallet not loaded."));
+            return;
+        }
         source = "wallet";
         keyPath = walletKeyCombo_->currentText();
+        if (walletModel_->isWalletEncrypted()) {
+            if (!GUIUtil::getStyledText(this,
+                                        tr("Password wallet"),
+                                        tr("Enter the wallet password to sign:"),
+                                        walletPassword,
+                                        QLineEdit::Password) || walletPassword.isEmpty()) {
+                return;
+            }
+        }
     } else if (sourceId == 1) {
         source = "file";
         keyPath = fileKeyPathEdit_->text().trimmed();
     } else {
         source = "manual";
-        keyPath = manualKeyEdit_->text().trimmed();
+        QString rawManualKey = manualKeyEdit_->text();
+        GUIUtil::ScopedQStringCleanser rawManualKeyCleanser(rawManualKey);
+        GUIUtil::scrubLineEdit(manualKeyEdit_);
+        keyPath = rawManualKey.trimmed();
     }
 
     logInfo(tr("Signing the commitment from the verified JSON draft (%1)...").arg(source));
     setCommitmentInProgress(true);
     emit requestCommitmentSign(
         signerDraftEdit_->toPlainText(), source, keyPath,
-        broadcastCheck_ && broadcastCheck_->isChecked());
-    if (sourceId == 2 && manualKeyEdit_) {
-        manualKeyEdit_->clear();
-    }
+        broadcastCheck_ && broadcastCheck_->isChecked(),
+        walletPassword);
 }
 
 void MultisigPage::updateSignerState()
@@ -144,8 +164,20 @@ bool MultisigPage::isKeyInputReady(int sourceId) const
         case 1:
             return fileKeyPathEdit_ && !fileKeyPathEdit_->text().trimmed().isEmpty();
         case 2: {
-            QString key = manualKeyEdit_ ? manualKeyEdit_->text().trimmed() : QString();
-            return !key.isEmpty() && key.size() >= 32;
+            if (!manualKeyEdit_) {
+                return false;
+            }
+            QString raw = manualKeyEdit_->text();
+            GUIUtil::ScopedQStringCleanser rawCleanser(raw);
+            int start = 0;
+            int end = raw.size();
+            while (start < end && raw.at(start).isSpace()) {
+                ++start;
+            }
+            while (end > start && raw.at(end - 1).isSpace()) {
+                --end;
+            }
+            return (end - start) >= 32;
         }
         default:
             return false;
@@ -156,6 +188,9 @@ void MultisigPage::handleCommitmentReady(const QString& commitmentHex,
                                          const QString& commitmentHash,
                                          const QString& broadcastTxid)
 {
+    if (!commitmentInProgress_) {
+        return;
+    }
     setCommitmentInProgress(false);
     QString txid = broadcastTxid.isEmpty() ? commitmentHash : broadcastTxid;
     QString message = tr("Commitment created.\n\nHash: %1\nChain TXID: %2")

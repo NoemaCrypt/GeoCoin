@@ -4,7 +4,9 @@
 #include <stdint.h>
 
 #ifdef _WIN32
-  #ifdef LIBGEO_EXPORTS
+  #if defined(LIBGEO_STATIC)
+    #define LIBGEO_API
+  #elif defined(LIBGEO_EXPORTS)
     #define LIBGEO_API __declspec(dllexport)
   #else
     #define LIBGEO_API __declspec(dllimport)
@@ -86,6 +88,12 @@ LIBGEO_API geo_status_t geo_tx_hash_from_raw(
     const uint8_t* raw_tx,
     size_t raw_tx_len,
     uint8_t out_tx_hash32[32]
+);
+
+LIBGEO_API geo_status_t geo_tx_signing_hash_from_raw(
+    const uint8_t* raw_tx,
+    size_t raw_tx_len,
+    uint8_t out_hash32[32]
 );
 
 LIBGEO_API geo_status_t geo_tx_sign_input(
@@ -171,6 +179,11 @@ LIBGEO_API geo_status_t geo_tx_sign_input_inplace(
 LIBGEO_API geo_status_t geo_tx_hash(
     const geo_tx_t* tx,
     uint8_t out_tx_hash32[32]
+);
+
+LIBGEO_API geo_status_t geo_tx_signing_hash(
+    const geo_tx_t* tx,
+    uint8_t out_hash32[32]
 );
 
 LIBGEO_API geo_status_t geo_tx_verify(

@@ -5,6 +5,7 @@
 #include "geocoin/consensus/geo_tag.hpp"
 #include "geocoin/consensus/optimized_miner.hpp"
 #include "geocoin/core/merkle.hpp"
+#include "geocoin/crypto/addresses.hpp"
 #include "geocoin/node/node_runtime.hpp"
 #include "geocoin/node/cpu_workers.hpp"
 #include "geocoin/node/node_status_utils.hpp"
@@ -53,6 +54,13 @@ bool Node::start_mining_unlocked() {
     if (config_.mining_address.empty()) {
         start_failure("Mining address not set");
         LogPrintf("Mining address not set\n");
+        GEO_METRIC_INC("node.mining_start_fail_total", 1);
+        return false;
+    }
+
+    if (!crypto::verify_address(config_.mining_address)) {
+        start_failure("Invalid mining address");
+        LogPrintf("Invalid mining address\n");
         GEO_METRIC_INC("node.mining_start_fail_total", 1);
         return false;
     }
@@ -172,6 +180,19 @@ bool Node::start_mining(size_t threads, const Address& mining_address) {
     std::lock_guard<std::mutex> lock(mining_control_mutex_);
 
     if (mining_ || !running_) {
+        GEO_METRIC_INC("node.mining_start_fail_total", 1);
+        return false;
+    }
+
+    if (mining_address.empty() || !crypto::verify_address(mining_address)) {
+        const char* error_msg = mining_address.empty()
+            ? "Mining address not set"
+            : "Invalid mining address";
+        {
+            std::lock_guard stats_lock(mining_stats_mutex_);
+            mining_error_ = error_msg;
+        }
+        LogPrintf("%s\n", error_msg);
         GEO_METRIC_INC("node.mining_start_fail_total", 1);
         return false;
     }

@@ -48,33 +48,15 @@ void RPCServer::register_wallet_sidechain_checkpoint_single_methods() {
             tx.sidechain_checkpoint = checkpoint;
             tx.sidechain_checkpoint_height = checkpoint_height;
 
-            if (p.contains("committee_id")) {
-
-                if (!p["committee_id"].is_string()) {
-
-                    throw RPCException(RPC_INVALID_PARAMETER, "committee_id must be a string");
-
-                }
-                if (!hex_to_hash256_checked(p["committee_id"].get<std::string>(), tx.sidechain_committee_id)) {
-                    throw RPCException(RPC_INVALID_PARAMETER, "committee_id должен быть 32-байт hex");
-                }
-            } else if (chain_state_) {
-                state::SidechainRegistryEntry entry{};
-                if (!chain_state_->get_sidechain_registry(common.sidechain_id, entry)) {
-                    throw RPCException(RPC_INVALID_PARAMETER, "Sidechain не найден");
-                }
-                tx.sidechain_committee_id = consensus::compute_sidechain_committee_id(
-                    entry.committee_m,
-                    entry.committee_n,
-                    entry.committee_members
-                );
-            } else {
-                throw RPCException(RPC_INVALID_PARAMETER, "committee_id обязателен, если ChainState недоступен");
-            }
+            apply_optional_sidechain_committee_id_from_rpc(p, tx);
 
             const bool validate = get_validate_flag(p, "createsidechaincheckpointpayload");
             if (validate) {
                 auto& chain_state = require_chain_state();
+                state::SidechainRegistryEntry entry{};
+                if (!chain_state.get_sidechain_registry(common.sidechain_id, entry)) {
+                    throw RPCException(RPC_INVALID_PARAMETER, "Sidechain не найден");
+                }
                 state::SidechainDeposit deposit{};
                 if (!chain_state.get_sidechain_deposit(common.sidechain_id, deposit)) {
                     throw RPCException(RPC_INVALID_PARAMETER, "Депозит не найден для sidechain_id");
@@ -96,16 +78,17 @@ void RPCServer::register_wallet_sidechain_checkpoint_single_methods() {
                 if (fee < min_fee) {
                     throw RPCException(RPC_INVALID_PARAMETER, "fee ниже минимального порога для CHECKPOINT");
                 }
-                state::SidechainRegistryEntry entry{};
-                if (!chain_state.get_sidechain_registry(common.sidechain_id, entry)) {
-                    throw RPCException(RPC_INVALID_PARAMETER, "Sidechain не найден");
+                apply_active_sidechain_committee_id_or_throw(tx, entry);
+            } else if (tx.sidechain_committee_id == Hash256{}) {
+                if (chain_state_) {
+                    state::SidechainRegistryEntry entry{};
+                    if (!chain_state_->get_sidechain_registry(common.sidechain_id, entry)) {
+                        throw RPCException(RPC_INVALID_PARAMETER, "Sidechain не найден");
+                    }
+                    apply_active_sidechain_committee_id_or_throw(tx, entry);
+                } else {
+                    throw RPCException(RPC_INVALID_PARAMETER, "committee_id обязателен, если ChainState недоступен");
                 }
-                const Hash256 expected_id = consensus::compute_sidechain_committee_id(
-                    entry.committee_m,
-                    entry.committee_n,
-                    entry.committee_members
-                );
-                tx.sidechain_committee_id = expected_id;
             }
 
             bytes payload = core::build_sidechain_checkpoint_payload_for_signing(tx);

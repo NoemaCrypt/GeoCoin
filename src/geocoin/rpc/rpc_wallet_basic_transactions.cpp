@@ -63,7 +63,8 @@ void RPCServer::register_wallet_basic_transaction_methods() {
     register_method({
         .name = "sendtoaddress",
         .method = [this](const json& params) -> json {
-            auto& wallet = require_wallet();
+            const auto wallet_ptr = require_wallet_ptr();
+            auto& wallet = *wallet_ptr;
             auto& chain_state = require_chain_state();
 
             require_min_params(params, 2, "Отсутствуют обязательные параметры: address и amount");
@@ -84,19 +85,32 @@ void RPCServer::register_wallet_basic_transaction_methods() {
             if (amount <= 0) {
                 throw RPCException(RPC_INVALID_PARAMETER, "Неверная сумма");
             }
+            // Consensus rejects outputs below the dust limit; fail before burning
+            // PBKDF2 rounds or building a transaction that cannot relay.
+            if (amount < static_cast<Amount>(consensus::params::DUST_LIMIT)) {
+                throw RPCException(RPC_INVALID_PARAMETER, "Сумма меньше порога dust");
+            }
+
+            constexpr Amount kMaxSafeRpcFee = 10 * COIN;
+            const bool has_requested_fee = has_param(params, 2);
+            Amount requested_fee = 0;
+            if (has_requested_fee) {
+                requested_fee = rpc_coins_to_positive_amount(params[2], "Неверная комиссия");
+                if (requested_fee > kMaxSafeRpcFee) {
+                    throw RPCException(
+                        RPC_INVALID_PARAMETER,
+                        "Комиссия превышает безопасный лимит (10 GC); проверьте единицы измерения (GC, не angles)"
+                    );
+                }
+            }
 
             std::string password = optional_param<std::string>(params, 3, "");
             utils::ScopedContainerCleanser<std::string> passwordCleanser(password);
-            require_wallet_password(
+            const auto vault_access = require_wallet_password(
                 wallet,
                 password,
                 "Кошелек защищен паролем: укажите password четвертым аргументом"
             );
-            // Consensus rejects outputs below the dust limit; fail before the
-            // wallet builds, signs and records a transaction that cannot relay.
-            if (amount < static_cast<Amount>(consensus::params::DUST_LIMIT)) {
-                throw RPCException(RPC_INVALID_PARAMETER, "Сумма меньше порога dust");
-            }
 
             std::shared_ptr<state::ChainState> chain_state_ptr(&chain_state, [](state::ChainState*){});
             // Outputs already spent by pending mempool transactions must not
@@ -104,15 +118,7 @@ void RPCServer::register_wallet_basic_transaction_methods() {
             const auto pending = pending_mempool_transactions(mempool_.get());
 
             Amount fee = consensus::params::MIN_TX_FEE;
-            constexpr Amount kMaxSafeRpcFee = 10 * COIN;
-            if (has_param(params, 2)) {
-                const Amount requested_fee = rpc_coins_to_positive_amount(params[2], "Неверная комиссия");
-                if (requested_fee > kMaxSafeRpcFee) {
-                    throw RPCException(
-                        RPC_INVALID_PARAMETER,
-                        "Комиссия превышает безопасный лимит (10 GC); проверьте единицы измерения (GC, не angles)"
-                    );
-                }
+            if (has_requested_fee) {
                 // Estimate with the requested fee as the floor: it may need more
                 // inputs than the minimum fee would, and so a larger size fee.
                 const Amount required_fee =

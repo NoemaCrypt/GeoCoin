@@ -649,6 +649,7 @@ void test_transaction_type_coverage() {
         tx.foundation_new_n = 3;
         tx.foundation_new_participants = {addr_b, addr_c, addr_a};
         tx.foundation_signatures.push_back(sign_foundation_update_payload(tx, key_a));
+        tx.foundation_signatures.push_back(sign_foundation_update_payload(tx, key_b));
         check_roundtrip_consensus_and_verify(tx, "UPDATE_FOUNDATION_ADDRESS");
         covered.insert(static_cast<int>(tx.type));
     }
@@ -1505,8 +1506,16 @@ void test_consensus_block_and_header_guards() {
     }
 
     {
+        core::BlockHeader genesis_header = good.header;
+        genesis_header.prev_block_hash = Hash256{};
+        genesis_header.timestamp = good.header.timestamp > 0 ? good.header.timestamp - 1 : 0;
+        chain::BlockIndex genesis_index(genesis_header);
+        genesis_index.height = 0;
+        genesis_index.hash = prev;
+
         chain::BlockIndex prev_index(good.header);
         prev_index.height = 1;
+        prev_index.prev = &genesis_index;
         prev_index.hash = good.get_hash();
         core::BlockHeader header = good.header;
         header.prev_block_hash = hash_from_string("block-guards-wrong-prev");

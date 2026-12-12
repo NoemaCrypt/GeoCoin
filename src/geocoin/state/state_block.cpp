@@ -37,7 +37,7 @@ bool ChainState::apply_block(const core::Block& block,
         return validation.invalid(consensus::RejectCode::INVALID, reason);
     };
 
-    if (!derived_state_storage_valid_) {
+    if (!derived_state_storage_valid_ || !active_tx_index_valid_) {
         GEO_LOG_ERROR(
             "chainstate",
             "Cannot apply block: derived state is invalid and requires a rebuild"
@@ -360,6 +360,13 @@ bool ChainState::apply_block(const core::Block& block,
       }
       mutation_started = true;
 
+      struct ApplyingBlockTxidsScope {
+          std::set<Hash256>& active;
+          void clear() noexcept { active.clear(); }
+          ~ApplyingBlockTxidsScope() { active.clear(); }
+      } applying_txids_scope{applying_block_txids_};
+      applying_block_txids_.insert(txids.begin(), txids.end());
+
     // Применяем все транзакции
     for (size_t i = 0; i < block.transactions.size(); i++) {
         const auto& tx = block.transactions[i];
@@ -522,6 +529,7 @@ bool ChainState::apply_block(const core::Block& block,
 
     // Обновляем active tx-index только после успешного применения всех транзакций.
     // Для persistent storage запись идёт в текущий batch.
+    applying_txids_scope.clear();
     active_tx_index_written = true;
     persist_active_tx_index_for_block(block, applying_height, block_undo.tx_undos, txids);
     if (!transition_persistence_ok_) {

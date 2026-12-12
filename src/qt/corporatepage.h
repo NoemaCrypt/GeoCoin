@@ -94,7 +94,8 @@ signals:
     void requestCommitmentSign(const QString& draftJson,
                               const QString& privateKeySource,
                               const QString& keyPath,
-                              bool broadcastImmediately);
+                              bool broadcastImmediately,
+                              const QString& walletPassword = QString());
 
 private slots:
     void onRoleChanged(int roleId);

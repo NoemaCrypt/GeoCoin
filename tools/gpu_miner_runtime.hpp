@@ -4,7 +4,10 @@
 #include "nlohmann_json.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -135,6 +138,52 @@ inline Json decode_rpc_result(int status, const std::string& body, const std::st
         throw FailureError(Failure::Corrupt, "invalid RPC JSON response");
     }
 }
+
+class TemplateNonceTracker {
+    static constexpr size_t kHeaderPrefixSize = 116;
+    bool initialized_ = false;
+    std::array<byte, kHeaderPrefixSize> last_header_prefix_{};
+    uint32_t last_bits_ = 0;
+    uint64_t next_start_nonce_ = 0;
+public:
+    uint64_t start_nonce_for(const std::vector<byte>& block_bytes, uint32_t bits)
+    {
+        if (block_bytes.size() < kHeaderPrefixSize) {
+            reset();
+            return 0;
+        }
+        const bool same_template = initialized_ &&
+            last_bits_ == bits &&
+            std::memcmp(last_header_prefix_.data(), block_bytes.data(), kHeaderPrefixSize) == 0;
+        if (!same_template) {
+            std::memcpy(last_header_prefix_.data(), block_bytes.data(), kHeaderPrefixSize);
+            last_bits_ = bits;
+            next_start_nonce_ = 0;
+            initialized_ = true;
+        }
+        return next_start_nonce_;
+    }
+    void advance(const std::vector<uint64_t>& lane_hashes, uint64_t fallback_total_hashes = 0)
+    {
+        if (!initialized_) return;
+        uint64_t span = 0;
+        if (!lane_hashes.empty()) {
+            const uint64_t max_lane_hashes = *std::max_element(lane_hashes.begin(), lane_hashes.end());
+            const uint64_t lane_count = static_cast<uint64_t>(lane_hashes.size());
+            span = (max_lane_hashes == 0) ? fallback_total_hashes : (max_lane_hashes * lane_count);
+        } else {
+            span = fallback_total_hashes;
+        }
+        next_start_nonce_ += span;
+    }
+    void reset()
+    {
+        initialized_ = false;
+        last_header_prefix_.fill(0);
+        last_bits_ = 0;
+        next_start_nonce_ = 0;
+    }
+};
 
 class RetryPolicy {
     unsigned attempt_ = 0;

@@ -32,11 +32,34 @@ void test_sync_lag_reason() {
     check(reason.find("best peer height 20") != std::string::npos, "reason includes peer height");
 }
 
+void test_ibd_tip_staleness_clock_underflow_guard() {
+    using node::detail::is_tip_stale_for_ibd;
+    using node::detail::kInitialBlockDownloadMaxTipAgeSeconds;
+
+    check(!is_tip_stale_for_ibd(0, -100), "negative system clock does not underflow");
+    check(!is_tip_stale_for_ibd(1700000000, -1), "pre-epoch clock does not mark tip stale");
+    check(!is_tip_stale_for_ibd(0, 0), "epoch zero clock does not underflow");
+    check(!is_tip_stale_for_ibd(100, 1000), "early-1970 clock <= 86400 does not underflow");
+    check(!is_tip_stale_for_ibd(0, kInitialBlockDownloadMaxTipAgeSeconds),
+          "exact 86400s clock boundary does not mark tip stale");
+    check(is_tip_stale_for_ibd(0, kInitialBlockDownloadMaxTipAgeSeconds + 1),
+          "clock at 86401s marks timestamp 0 stale");
+    check(!is_tip_stale_for_ibd(1, kInitialBlockDownloadMaxTipAgeSeconds + 1),
+          "clock at 86401s keeps timestamp 1 fresh");
+    check(is_tip_stale_for_ibd(1700000000 - 86401, 1700000000),
+          "tip older than 24h is stale");
+    check(!is_tip_stale_for_ibd(1700000000 - 86400, 1700000000),
+          "tip exactly 24h old is not stale");
+    check(!is_tip_stale_for_ibd(1700000600, 1700000000),
+          "future tip timestamp is not stale");
+}
+
 } // namespace
 
 int main() {
     test_height_lag_without_underflow();
     test_sync_lag_reason();
+    test_ibd_tip_staleness_clock_underflow_guard();
 
     if (failures == 0) {
         std::cout << "All node status utility tests passed.\n";

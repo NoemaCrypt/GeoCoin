@@ -9,6 +9,7 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 option(LIBGEO_BUILD_SHARED "Build shared libgeo" ON)
 option(LIBGEO_BUILD_STATIC "Build static libgeo" OFF)
+option(LIBGEO_BUILD_TESTS "Build libgeo unit tests" OFF)
 option(LIBGEO_HARDEN_BUILD "Enable compiler and linker hardening flags for libgeo" ON)
 
 if(LIBGEO_HARDEN_BUILD AND UNIX AND NOT APPLE AND
@@ -61,6 +62,7 @@ endif()
 
 if(LIBGEO_BUILD_STATIC)
     add_library(geo_static STATIC ${LIBGEO_SOURCES} ${LIBGEO_PUBLIC_HEADERS})
+    target_compile_definitions(geo_static PUBLIC LIBGEO_STATIC)
     target_include_directories(geo_static
         PUBLIC
             ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -68,7 +70,25 @@ if(LIBGEO_BUILD_STATIC)
             ${GEOCOIN_ROOT}/include
     )
     target_link_libraries(geo_static PRIVATE geocoin_core geocoin_crypto geocoin_wallet OpenSSL::Crypto)
-    set_target_properties(geo_static PROPERTIES OUTPUT_NAME "geo")
+    if(WIN32)
+        set_target_properties(geo_static PROPERTIES OUTPUT_NAME "geo_static")
+    else()
+        set_target_properties(geo_static PROPERTIES OUTPUT_NAME "geo")
+    endif()
+endif()
+
+if(LIBGEO_BUILD_TESTS)
+    enable_testing()
+    add_executable(test_libgeo tests/test_libgeo.cpp)
+    target_include_directories(test_libgeo PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    if(TARGET geo)
+        target_link_libraries(test_libgeo PRIVATE geo)
+    elseif(TARGET geo_static)
+        target_link_libraries(test_libgeo PRIVATE geo_static)
+    else()
+        message(FATAL_ERROR "LIBGEO_BUILD_TESTS requires LIBGEO_BUILD_SHARED or LIBGEO_BUILD_STATIC")
+    endif()
+    add_test(NAME test_libgeo COMMAND test_libgeo)
 endif()
 
 install(FILES ${LIBGEO_PUBLIC_HEADERS} DESTINATION include/libgeo)

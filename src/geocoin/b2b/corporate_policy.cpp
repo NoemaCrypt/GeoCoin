@@ -13,7 +13,7 @@ namespace {
 
 constexpr uint8_t kPolicyVersion = 1;
 constexpr size_t kMaxPolicyMembers = 64;
-constexpr size_t kMaxAuthorizationSignatures = 128;
+constexpr size_t kMaxAuthorizationSignatures = kMaxPolicyMembers;
 constexpr size_t kMaxOperationSize = 128;
 constexpr size_t kMaxIdentifierSize = 256;
 
@@ -147,7 +147,9 @@ bool verify_corporate_authorizations(
 ) {
     const QuorumPolicy* role_policy = select_role_policy(policy, role);
     if (!validate_corporate_issuer_policy(policy) || role_policy == nullptr || payload.empty() ||
-        signatures.size() < role_policy->quorum || signatures.size() > kMaxAuthorizationSignatures) {
+        signatures.size() < role_policy->quorum ||
+        signatures.size() > role_policy->members.size() ||
+        signatures.size() > kMaxAuthorizationSignatures) {
         return false;
     }
 
@@ -161,11 +163,11 @@ bool verify_corporate_authorizations(
     for (const auto& signature : signatures) {
         Address signer;
         if (!crypto::recover_signer_address_from_signed_message(message, signature, signer)) {
-            continue;
+            return false;
         }
         const std::string address = signer.str();
-        if (allowed_members.count(address) != 0) {
-            approved_members.insert(address);
+        if (allowed_members.count(address) == 0 || !approved_members.insert(address).second) {
+            return false;
         }
     }
     return approved_members.size() >= role_policy->quorum;

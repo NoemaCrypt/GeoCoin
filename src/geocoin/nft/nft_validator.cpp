@@ -32,7 +32,7 @@ bool is_hex_sha256(const std::string& s) {
     return true;
 }
 
-bool validate_cadastral_geometry(const NFTMetadata& metadata) {
+bool validate_cadastral_format(const NFTMetadata& metadata) {
     if (!metadata.cadastral) {
         return true;
     }
@@ -50,7 +50,15 @@ bool validate_cadastral_geometry(const NFTMetadata& metadata) {
         GEO_LOG_ERROR("nft", "Official cadastral area must be > 0");
         return false;
     }
+    return true;
+}
 
+bool validate_cadastral_area(const NFTMetadata& metadata) {
+    if (!metadata.cadastral) {
+        return true;
+    }
+
+    const auto& cadastral = *metadata.cadastral;
     // Official areas are serialized as square centimetres. Quantize the
     // derived WGS84 area to the same unit before the exact integer comparison.
     // The 10% allowance is GeoCoin policy, not a cadastral survey standard.
@@ -162,6 +170,8 @@ bool NFTValidator::validate_nft_creation(
     const NFTRegistryView& registry,
     bool require_canonical
 ) {
+    // 1. Cheap syntax, consensus limits, format, policy, existence, hash, and
+    // signature checks run BEFORE any expensive geodesic or spatial work.
     if (!crypto::verify_address(nft_tx.creator_address)) {
         GEO_LOG_ERROR("nft", "NFT creator address is invalid");
         return false;
@@ -173,6 +183,48 @@ bool NFTValidator::validate_nft_creation(
     if (!metadata_within_consensus_limits(nft_tx.metadata)) {
         return false;
     }
+    if (!is_hex_sha256(nft_tx.metadata.content_hash)) {
+        GEO_LOG_ERROR("nft", "Invalid content_hash (expected 64 hex chars SHA-256)");
+        return false;
+    }
+    if (!validate_cadastral_format(nft_tx.metadata)) {
+        return false;
+    }
+
+    if (nft_tx.pol_data.has_value()) {
+        if constexpr (!consensus::params::ENABLE_NFT_POL) {
+            GEO_LOG_ERROR("nft", "PoL is disabled by consensus");
+            return false;
+        } else {
+            const auto& pol_data = nft_tx.pol_data.value();
+            if (pol_data.source_type > static_cast<uint8_t>(PoLSourceType::HYBRID)) {
+                GEO_LOG_ERROR("nft", "Invalid PoL source_type");
+                return false;
+            }
+            if (pol_data.latitude_ndeg < geography::kMinLatitude ||
+                pol_data.latitude_ndeg > geography::kMaxLatitude ||
+                pol_data.longitude_ndeg < geography::kMinLongitude ||
+                pol_data.longitude_ndeg > geography::kMaxLongitude) {
+                GEO_LOG_ERROR("nft", "PoL coordinates are out of range");
+                return false;
+            }
+            if (!validate_pol_accuracy(pol_data)) {
+                return false;
+            }
+            if (nft_tx.metadata.created_at > (std::numeric_limits<uint64_t>::max)() / 1000ULL) {
+                GEO_LOG_ERROR("nft", "NFT creation timestamp is out of range");
+                return false;
+            }
+            if (!validate_pol_timestamp(pol_data, nft_tx.metadata.created_at * 1000ULL)) {
+                return false;
+            }
+        }
+    }
+
+    if (registry.exists(nft_tx.nft_id)) {
+        GEO_LOG_ERROR("nft", "NFT id already exists");
+        return false;
+    }
 
     // Все условия, при которых каноническая сериализация метаданных может быть
     // отклонена, проверены выше. NFT id должен соответствовать ровно этим
@@ -180,43 +232,6 @@ bool NFTValidator::validate_nft_creation(
     if (nft_tx.nft_id != nft_tx.metadata.calculate_hash()) {
         GEO_LOG_ERROR("nft", "NFT id does not match the canonical metadata hash");
         return false;
-    }
-
-    // 2. Проверить что координаты образуют валидный полигон
-    if (!is_valid_polygon(nft_tx.metadata)) {
-        GEO_LOG_ERROR("nft", "Invalid polygon coordinates");
-        return false;
-    }
-
-    // 2.1 Проверить криптографическую привязку к контенту
-    if (!is_hex_sha256(nft_tx.metadata.content_hash)) {
-        GEO_LOG_ERROR("nft", "Invalid content_hash (expected 64 hex chars SHA-256)");
-        return false;
-    }
-
-    if (!validate_cadastral_geometry(nft_tx.metadata)) {
-        return false;
-    }
-
-    // 3. Проверить что создатель заплатил комиссию
-    // (уже проверена на уровне TxInput/TxOutput в основном валидаторе)
-
-    if (!validate_creation_state(nft_tx, registry)) {
-        GEO_LOG_ERROR("nft", "NFT id or cadastral slot is unavailable");
-        return false;
-    }
-
-    // 4. КЛЮЧЕВОЕ: Если требуется Proof-of-Location
-    if (nft_tx.pol_data.has_value()) {
-        if constexpr (!consensus::params::ENABLE_NFT_POL) {
-            GEO_LOG_ERROR("nft", "PoL is disabled by consensus");
-            return false;
-        } else {
-            if (!validate_proof_of_location(nft_tx.pol_data.value(), nft_tx.metadata)) {
-                GEO_LOG_ERROR("nft", "Invalid Proof-of-Location data");
-                return false;
-            }
-        }
     }
 
     // Один канонический payload связывает создателя, royalty, метаданные и
@@ -232,6 +247,30 @@ bool NFTValidator::validate_nft_creation(
     if (signer != nft_tx.creator_address) {
         GEO_LOG_ERROR("nft", "NFT creation signature signer mismatch");
         return false;
+    }
+
+    // 2. Expensive geometric and spatial checks run only on authenticated payloads.
+    if (!is_valid_polygon(nft_tx.metadata)) {
+        GEO_LOG_ERROR("nft", "Invalid polygon coordinates");
+        return false;
+    }
+
+    if (!validate_cadastral_area(nft_tx.metadata)) {
+        return false;
+    }
+
+    if (!cadastral_slot_available(nft_tx.metadata, registry)) {
+        GEO_LOG_ERROR("nft", "Cadastral slot is unavailable");
+        return false;
+    }
+
+    if (nft_tx.pol_data.has_value()) {
+        if constexpr (consensus::params::ENABLE_NFT_POL) {
+            if (!validate_pol_location(nft_tx.pol_data.value(), nft_tx.metadata)) {
+                GEO_LOG_ERROR("nft", "Invalid Proof-of-Location data");
+                return false;
+            }
+        }
     }
 
     GEO_LOG_INFO("nft", "NFT creation validation passed");
@@ -316,14 +355,14 @@ bool NFTValidator::validate_proof_of_location(
     if (!validate_pol_accuracy(pol_data)) {
         return false;
     }
-    if (!validate_pol_location(pol_data, metadata)) {
-        return false;
-    }
     if (metadata.created_at > (std::numeric_limits<uint64_t>::max)() / 1000ULL) {
         GEO_LOG_ERROR("nft", "NFT creation timestamp is out of range");
         return false;
     }
-    return validate_pol_timestamp(pol_data, metadata.created_at * 1000ULL);
+    if (!validate_pol_timestamp(pol_data, metadata.created_at * 1000ULL)) {
+        return false;
+    }
+    return validate_pol_location(pol_data, metadata);
 }
 
 bool NFTValidator::is_valid_polygon(const NFTMetadata& metadata) {

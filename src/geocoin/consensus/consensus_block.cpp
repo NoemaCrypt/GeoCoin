@@ -13,6 +13,7 @@
 #include <exception>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <thread>
@@ -62,47 +63,78 @@ public:
             }
             return;
         }
-        std::atomic<size_t> next{0};
-        std::atomic<size_t> remaining{item_count};
-        std::mutex done_mutex;
-        std::condition_variable done_cv;
+
+        struct BatchState {
+            size_t item_count{0};
+            const std::function<void(size_t)>* fn{nullptr};
+            std::atomic<size_t> next{0};
+            std::atomic<size_t> remaining{0};
+            std::mutex done_mutex;
+            std::condition_variable done_cv;
+            bool done{false};
+            std::exception_ptr error;
+        };
+
+        auto batch = std::make_shared<BatchState>();
+        batch->item_count = item_count;
+        batch->fn = &fn;
+        batch->remaining.store(item_count, std::memory_order_relaxed);
+
+        const auto process_batch = [](const std::shared_ptr<BatchState>& state) {
+            while (true) {
+                const size_t idx = state->next.fetch_add(1, std::memory_order_relaxed);
+                if (idx >= state->item_count) {
+                    return;
+                }
+                try {
+                    (*state->fn)(idx);
+                } catch (...) {
+                    std::lock_guard<std::mutex> dl(state->done_mutex);
+                    if (!state->error) {
+                        state->error = std::current_exception();
+                    }
+                }
+                if (state->remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    std::lock_guard<std::mutex> dl(state->done_mutex);
+                    state->done = true;
+                    state->done_cv.notify_one();
+                    return;
+                }
+            }
+        };
 
         const size_t tasks = std::min(item_count, workers_.size());
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            for (size_t t = 0; t < tasks; ++t) {
-                jobs_.push_back([&]() {
-                    while (true) {
-                        const size_t idx = next.fetch_add(1, std::memory_order_relaxed);
-                        if (idx >= item_count) {
-                            return;
-                        }
-                        fn(idx);
-                        if (remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                            std::lock_guard<std::mutex> dl(done_mutex);
-                            done_cv.notify_one();
-                        }
-                    }
-                });
+            size_t enqueued = 0;
+            try {
+                for (size_t t = 0; t < tasks; ++t) {
+                    jobs_.push_back([batch, process_batch]() {
+                        process_batch(batch);
+                    });
+                    ++enqueued;
+                }
+            } catch (...) {
+                while (enqueued-- > 0 && !jobs_.empty()) {
+                    jobs_.pop_back();
+                }
+                throw;
             }
         }
         cv_.notify_all();
 
         // Caller also participates so nested/re-entrant or saturated calls never deadlock.
-        while (true) {
-            const size_t idx = next.fetch_add(1, std::memory_order_relaxed);
-            if (idx >= item_count) {
-                break;
-            }
-            fn(idx);
-            if (remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                std::lock_guard<std::mutex> dl(done_mutex);
-                done_cv.notify_one();
-            }
-        }
+        process_batch(batch);
 
-        std::unique_lock<std::mutex> dl(done_mutex);
-        done_cv.wait(dl, [&]() { return remaining.load(std::memory_order_acquire) == 0; });
+        std::exception_ptr error;
+        {
+            std::unique_lock<std::mutex> dl(batch->done_mutex);
+            batch->done_cv.wait(dl, [&]() { return batch->done; });
+            error = batch->error;
+        }
+        if (error) {
+            std::rethrow_exception(error);
+        }
     }
 
 private:
@@ -403,10 +435,14 @@ bool contextual_check_block_header(
         }
 
         // Проверяем PoW (если не пропускаем)
+        Timestamp prev_mtp = 0;
+        if (!prev_index->try_get_median_time_past(prev_mtp)) {
+            return state.error("missing-mtp-context");
+        }
         if (!ProofOfWork::verify_proof_of_work(
                 header,
                 header.bits,
-                static_cast<uint32_t>(prev_index->get_median_time_past()),
+                static_cast<uint32_t>(prev_mtp),
                 prev_index->get_block_hash(), prev_index->height + 1)) {
             return state.invalid(RejectCode::INVALID, "bad-pow", "invalid proof of work");
         }
@@ -466,8 +502,11 @@ bool check_timestamp_against_prev(
         return true;
     }
 
-    // Timestamp должен быть >= median time past
-    Timestamp median_time_past = get_median_time_past(prev_index);
+    // Timestamp должен быть > median time past
+    Timestamp median_time_past = 0;
+    if (!prev_index->try_get_median_time_past(median_time_past)) {
+        return state.error("missing-mtp-context");
+    }
 
     if (timestamp <= median_time_past) {
         return state.invalid(RejectCode::INVALID, "time-too-old", "block timestamp too old");

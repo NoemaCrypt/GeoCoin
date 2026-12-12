@@ -36,13 +36,8 @@ static const uint32_t SHA256_IV[8] = {
     0x510e527fU, 0x9b05688cU, 0x1f83d9abU, 0x5be0cd19U
 };
 
-#if defined(GEOCOIN_MACOS_ARM64)
 static atomic_int ioke_sha256_backend_override = IOKE_SHA256_BACKEND_AUTO;
 static atomic_int ioke_sha256_native_available_cached = -1;
-#else
-static int ioke_sha256_backend_override = IOKE_SHA256_BACKEND_AUTO;
-static int ioke_sha256_native_available_cached = -1;
-#endif
 
 /* =============================================================================
  * Architecture availability
@@ -120,16 +115,10 @@ static int ioke_sha256_can_use_arm64_sha2(void) {
 #endif
 
 static int ioke_sha256_can_use_native(void) {
-#if defined(GEOCOIN_MACOS_ARM64)
     const int cached = atomic_load_explicit(&ioke_sha256_native_available_cached, memory_order_relaxed);
     if (cached >= 0) {
         return cached;
     }
-#else
-    if (ioke_sha256_native_available_cached >= 0) {
-        return ioke_sha256_native_available_cached;
-    }
-#endif
 
     int available = 0;
 #if defined(IOKE_SHA256_HAVE_X86_SHA_NI)
@@ -142,10 +131,8 @@ static int ioke_sha256_can_use_native(void) {
 #endif
 #if defined(GEOCOIN_MACOS_ARM64)
     available = ioke_sha256_can_use_arm64_sha2();
-    atomic_store_explicit(&ioke_sha256_native_available_cached, available, memory_order_relaxed);
-#else
-    ioke_sha256_native_available_cached = available;
 #endif
+    atomic_store_explicit(&ioke_sha256_native_available_cached, available, memory_order_relaxed);
     return available;
 }
 
@@ -205,15 +192,10 @@ static void ioke_sha256_compress_arm(uint32_t state[8], const uint8_t* data, siz
         ABEF_SAVE = STATE0;
         CDGH_SAVE = STATE1;
 
-        MSG0 = vld1q_u32((const uint32_t*)(data + 0));
-        MSG1 = vld1q_u32((const uint32_t*)(data + 16));
-        MSG2 = vld1q_u32((const uint32_t*)(data + 32));
-        MSG3 = vld1q_u32((const uint32_t*)(data + 48));
-
-        MSG0 = vreinterpretq_u32_u8(vrev32q_u8(vreinterpretq_u8_u32(MSG0)));
-        MSG1 = vreinterpretq_u32_u8(vrev32q_u8(vreinterpretq_u8_u32(MSG1)));
-        MSG2 = vreinterpretq_u32_u8(vrev32q_u8(vreinterpretq_u8_u32(MSG2)));
-        MSG3 = vreinterpretq_u32_u8(vrev32q_u8(vreinterpretq_u8_u32(MSG3)));
+        MSG0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(data + 0)));
+        MSG1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(data + 16)));
+        MSG2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(data + 32)));
+        MSG3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(data + 48)));
 
         TMP0 = vaddq_u32(MSG0, vld1q_u32(&SHA256_K[0x00]));
 
@@ -404,20 +386,12 @@ static void ioke_sha256_compress_blocks(uint32_t state[8], const uint8_t* data, 
 #elif defined(IOKE_SHA256_FORCE_LEGACY_IMPL)
     ioke_sha256_compress_legacy(state, data, blocks);
 #else
-#if defined(GEOCOIN_MACOS_ARM64)
     const int requested = atomic_load_explicit(&ioke_sha256_backend_override, memory_order_relaxed);
     if (requested == IOKE_SHA256_BACKEND_LEGACY) {
-#else
-    if (ioke_sha256_backend_override == IOKE_SHA256_BACKEND_LEGACY) {
-#endif
         ioke_sha256_compress_legacy(state, data, blocks);
         return;
     }
-#if defined(GEOCOIN_MACOS_ARM64)
     if (requested == IOKE_SHA256_BACKEND_NATIVE) {
-#else
-    if (ioke_sha256_backend_override == IOKE_SHA256_BACKEND_NATIVE) {
-#endif
 #if defined(IOKE_SHA256_HAVE_X86_SHA_NI)
         if (ioke_sha256_can_use_native()) {
             ioke_sha256_compress_x86_sha_ni(state, data, blocks);
@@ -490,17 +464,9 @@ void ioke_sha256_set_backend(int backend) {
     if (backend == IOKE_SHA256_BACKEND_LEGACY ||
         backend == IOKE_SHA256_BACKEND_NATIVE ||
         backend == IOKE_SHA256_BACKEND_AUTO) {
-#if defined(GEOCOIN_MACOS_ARM64)
         atomic_store_explicit(&ioke_sha256_backend_override, backend, memory_order_relaxed);
-#else
-        ioke_sha256_backend_override = backend;
-#endif
     } else {
-#if defined(GEOCOIN_MACOS_ARM64)
         atomic_store_explicit(&ioke_sha256_backend_override, IOKE_SHA256_BACKEND_AUTO, memory_order_relaxed);
-#else
-        ioke_sha256_backend_override = IOKE_SHA256_BACKEND_AUTO;
-#endif
     }
 }
 
@@ -515,19 +481,11 @@ int ioke_sha256_backend_available(int backend) {
 }
 
 const char* ioke_sha256_backend_name(void) {
-#if defined(GEOCOIN_MACOS_ARM64)
     const int requested = atomic_load_explicit(&ioke_sha256_backend_override, memory_order_relaxed);
     if (requested == IOKE_SHA256_BACKEND_LEGACY) {
-#else
-    if (ioke_sha256_backend_override == IOKE_SHA256_BACKEND_LEGACY) {
-#endif
         return "legacy";
     }
-#if defined(GEOCOIN_MACOS_ARM64)
     if (requested == IOKE_SHA256_BACKEND_NATIVE) {
-#else
-    if (ioke_sha256_backend_override == IOKE_SHA256_BACKEND_NATIVE) {
-#endif
         return ioke_sha256_backend_available(IOKE_SHA256_BACKEND_NATIVE) ? "native" : "legacy";
     }
     if (ioke_sha256_backend_available(IOKE_SHA256_BACKEND_NATIVE)) {

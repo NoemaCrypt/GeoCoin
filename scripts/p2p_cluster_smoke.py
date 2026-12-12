@@ -5,6 +5,7 @@ import json
 import os
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -24,15 +25,66 @@ except ImportError:  # pragma: no cover - POSIX fallback
     msvcrt = None
 
 
+def port_lock_path() -> Path:
+    if os.name == "nt":
+        lock_dir = Path(tempfile.gettempdir()) / "geocoin-p2p-smoke"
+        lock_dir.mkdir(parents=True, exist_ok=True)
+        return lock_dir / "ports.lock"
+
+    uid = os.getuid()
+    lock_dir = None
+    xdg_runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
+    if xdg_runtime_dir:
+        candidate_base = Path(xdg_runtime_dir)
+        try:
+            base_stat = os.lstat(candidate_base)
+            if (
+                not stat.S_ISLNK(base_stat.st_mode)
+                and stat.S_ISDIR(base_stat.st_mode)
+                and base_stat.st_uid == uid
+                and (base_stat.st_mode & 0o077) == 0
+            ):
+                lock_dir = candidate_base / "geocoin-p2p-smoke"
+        except OSError:
+            lock_dir = None
+
+    if lock_dir is None:
+        lock_dir = Path(tempfile.gettempdir()) / f"geocoin-p2p-smoke-{uid}"
+
+    try:
+        os.mkdir(lock_dir, 0o700)
+    except FileExistsError:
+        pass
+
+    dir_stat = os.lstat(lock_dir)
+    if stat.S_ISLNK(dir_stat.st_mode) or not stat.S_ISDIR(dir_stat.st_mode):
+        raise RuntimeError(f"Port lock directory is not a regular directory: {lock_dir}")
+    if dir_stat.st_uid != uid:
+        raise RuntimeError(f"Port lock directory is not owned by uid {uid}: {lock_dir}")
+    if (dir_stat.st_mode & 0o077) != 0:
+        os.chmod(lock_dir, 0o700)
+    return lock_dir / "ports.lock"
+
+
 class FileLock:
     def __init__(self, path: Path):
         self.path = path
         self.handle = None
 
     def __enter__(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.handle = open(self.path, "a+", encoding="utf-8")
+        if os.name == "nt":
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+        else:
+            self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        flags = os.O_RDWR | os.O_CREAT
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(self.path, flags, 0o600)
         try:
+            if os.name != "nt" and hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+            self.handle = os.fdopen(fd, "r+", encoding="utf-8")
+            fd = -1
             if fcntl is not None:
                 fcntl.flock(self.handle.fileno(), fcntl.LOCK_EX)
             elif msvcrt is not None:
@@ -40,8 +92,11 @@ class FileLock:
                 self.handle.seek(0)
                 msvcrt.locking(self.handle.fileno(), msvcrt.LK_LOCK, 1)
         except BaseException:
-            self.handle.close()
-            self.handle = None
+            if fd >= 0:
+                os.close(fd)
+            if self.handle is not None:
+                self.handle.close()
+                self.handle = None
             raise
         return self
 
@@ -98,9 +153,19 @@ def tail_file(path: Path, lines: int = 80) -> str:
 
 
 def write_private_secret_file(path: Path, value: str):
-    path.write_text(f"{value}\n", encoding="utf-8")
-    if os.name != "nt":
-        path.chmod(0o600)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(path, flags, 0o600)
+    try:
+        if os.name != "nt" and hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            fd = -1
+            handle.write(f"{value}\n")
+    finally:
+        if fd >= 0:
+            os.close(fd)
 
 
 def reserve_free_ports(count: int) -> tuple[list[int], list[socket.socket]]:
@@ -420,7 +485,7 @@ def main():
     }
 
     try:
-        lock_path = Path(tempfile.gettempdir()) / "geocoin-p2p-cluster-smoke-ports.lock"
+        lock_path = port_lock_path()
         with FileLock(lock_path):
             ports, port_reservations = reserve_free_ports(args.nodes * 2)
             p2p_ports = ports[:args.nodes]

@@ -7,6 +7,10 @@
 namespace geocoin::core {
 
 bool Transaction::is_coinbase() const {
+    if (type != TransactionType::STANDARD) {
+        return false;
+    }
+
     // Coinbase имеет ровно один вход
     if (inputs.size() != 1) {
         return false;

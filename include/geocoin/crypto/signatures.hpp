@@ -68,6 +68,13 @@ bool verify_signed_message(
     bool require_canonical = true
 );
 
+// Unpack a "F512"-framed Falcon-512 signature into raw public key and signature bytes.
+bool unpack_falcon_signature(
+    const Signature& packed,
+    bytes& pub_out,
+    Signature& sig_out
+);
+
 // Relay policy: true when a raw or packed ("F512") Falcon signature uses the
 // minimal encoding. An empty value carries no signature and is accepted.
 bool has_canonical_signature_encoding(const Signature& signature);

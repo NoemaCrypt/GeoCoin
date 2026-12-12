@@ -15,6 +15,9 @@
 
 #include <algorithm>
 #include <chrono>
+#ifndef _WIN32
+#include <csignal>
+#endif
 #include <cstdint>
 #include <cstdlib>
 #include <iomanip>
@@ -469,6 +472,7 @@ int run_session(const Options& opts, gm::Backend backend, gm::StdinControl& cont
         const auto block_deadline = block_start + std::chrono::seconds(opts.timeout_sec);
         uint64_t block_hashes = 0;
         bool accepted_this_block = false;
+        gm::TemplateNonceTracker nonce_tracker;
         while (!accepted_this_block) {
             if (cancel()) throw gm::Cancelled();
             const int remaining_sec = opts.continuous ? kTemplateRefreshSeconds : remaining_seconds_until(block_deadline);
@@ -492,19 +496,25 @@ int run_session(const Options& opts, gm::Backend backend, gm::StdinControl& cont
             } catch (const json::exception&) {
                 throw gm::FailureError(gm::Failure::Corrupt, "invalid getblocktemplate response");
             }
+            job.start_nonce = nonce_tracker.start_nonce_for(job.block_bytes, job.bits);
             job.timeout_sec = std::min(remaining_sec, kTemplateRefreshSeconds);
             prepare_job(job);
             if (cancel()) throw gm::Cancelled();
             const auto mining = mine(job);
+            nonce_tracker.advance(mining.device_hashes, mining.hashes);
             stats.observe(mining.devices, mining.device_hashes);
             block_hashes += mining.hashes;
             status();
-            if (!mining.error.empty() && !mining.timed_out)
-                throw gm::FailureError(gm::Failure::Device, mining.error);
-            if (mining.cancelled || cancel()) throw gm::Cancelled();
             if (!mining.found) {
+                if (!mining.error.empty() && !mining.timed_out)
+                    throw gm::FailureError(gm::Failure::Device, mining.error);
+                if (mining.cancelled || cancel()) throw gm::Cancelled();
                 if (mining.timed_out) continue;
                 throw gm::FailureError(gm::Failure::Device, "GPU mining failed");
+            }
+            if (!mining.error.empty() && !mining.timed_out) {
+                std::cerr << "geocoin-gpu-miner warning: submitting valid solution despite sibling GPU error: "
+                          << mining.error << "\n";
             }
             geocoin::utils::write_u64_le(job.block_bytes, 116, mining.nonce);
 #ifdef GEOCOIN_MACOS_ARM64
@@ -548,6 +558,9 @@ int run_session(const Options& opts, gm::Backend backend, gm::StdinControl& cont
 
 int main(int argc, char** argv)
 {
+#ifndef _WIN32
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
     bool json_output = false;
     for (int i = 1; i < argc; ++i) if (std::string(argv[i]) == "--stats-json") json_output = true;
     std::string backend_label = "auto";

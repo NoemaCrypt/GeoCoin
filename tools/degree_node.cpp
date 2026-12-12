@@ -147,6 +147,7 @@ void load_secret_from_file_or_env(
     bool& secret_from_cli
 ) {
     if (!secret_file.empty()) {
+        geocoin::utils::secure_clear_and_shrink(secret);
         secret = read_secret_from_file(secret_file, file_label);
         secret_from_cli = false;
         return;
@@ -690,7 +691,15 @@ int main(int argc, char** argv) {
             GEO_LOG_INFO("audit", program_name << " audit log enabled path=" << audit_log_path);
         }
 
+        auto clear_rpc_passwords = [&]() noexcept {
+            geocoin::utils::secure_clear_and_shrink(rpc_pass);
+            geocoin::utils::secure_clear_and_shrink(rpc_miner_pass);
+            geocoin::utils::secure_clear_and_shrink(rpc_readonly_pass);
+        };
+
         if (benchmark_mode) {
+            clear_rpc_passwords();
+            geocoin::utils::secure_clear_and_shrink(wallet_password);
             if (!benchmark_operations.empty()) {
                 if (benchmark_suite == "all") {
                     throw std::runtime_error("--benchmark-operations requires --benchmark-suite db|crypto");
@@ -748,6 +757,8 @@ int main(int argc, char** argv) {
                     << "WARNING: RPC is exposed on " << rpc_bind << ":" << rpc_port
                     << ". Put it behind an audited private firewall/TLS proxy and do not expose wallet/admin RPC publicly.\n";
             }
+        } else {
+            clear_rpc_passwords();
         }
 
         auto node = std::make_shared<geocoin::node::Node>(config);
@@ -758,16 +769,20 @@ int main(int argc, char** argv) {
 
         const std::string wallet_path = geocoin::wallet::Wallet::get_default_wallet_path();
         if (std::filesystem::exists(wallet_path)) {
-            if (!wallet->load_from_file(wallet_path, wallet_password)) {
+            const bool wallet_loaded = wallet->load_from_file(wallet_path, wallet_password);
+            geocoin::utils::secure_clear_and_shrink(wallet_password);
+            if (!wallet_loaded) {
                 std::cerr << "Failed to load wallet from " << wallet_path << "\n";
                 return 1;
             }
             std::cout << "Wallet loaded: " << wallet_path << "\n";
         } else {
+            geocoin::utils::secure_clear_and_shrink(wallet_password);
             std::cout << "Wallet file not found, wallet RPC is ready for createwallet at " << wallet_path << "\n";
         }
 
         const auto start_result = node->start_with_result(node_key);
+        geocoin::utils::secure_clear_and_shrink(node_key);
         if (!start_result.ok()) {
             std::cerr
                 << "Failed to start node ["
@@ -798,6 +813,7 @@ int main(int argc, char** argv) {
             rpc_context.rpc_max_connections = runtime_cfg.rpc_max_connections;
             rpc_context.rpc_max_connections_per_ip = runtime_cfg.rpc_max_connections_per_ip;
             if (!rpc_server.set_context(std::move(rpc_context))) {
+                clear_rpc_passwords();
                 std::cerr << "Failed to configure RPC server context\n";
                 node->stop();
                 return 1;
@@ -805,21 +821,25 @@ int main(int argc, char** argv) {
             rpc_server.set_shutdown_callback([]() {
                 g_running.store(false);
             });
-            if (!rpc_server.start(
-                    rpc_bind,
-                    rpc_port,
-                    rpc_user,
-                    rpc_pass,
-                    rpc_miner_user,
-                    rpc_miner_pass,
-                    rpc_readonly_user,
-                    rpc_readonly_pass
-                )) {
+            const bool rpc_started = rpc_server.start(
+                rpc_bind,
+                rpc_port,
+                rpc_user,
+                rpc_pass,
+                rpc_miner_user,
+                rpc_miner_pass,
+                rpc_readonly_user,
+                rpc_readonly_pass
+            );
+            clear_rpc_passwords();
+            if (!rpc_started) {
                 std::cerr << "Failed to start RPC server\n";
                 node->stop();
                 return 1;
             }
             std::cout << "RPC server started\n";
+        } else {
+            clear_rpc_passwords();
         }
 
         std::cout << program_name << " started. Press Ctrl+C to stop.\n";

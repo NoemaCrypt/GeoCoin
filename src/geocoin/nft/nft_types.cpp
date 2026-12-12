@@ -633,7 +633,7 @@ bool NFTRegistryImpl::register_nft(const NFTCreationTransaction& nft_tx) {
     metadata_[nft_tx.nft_id] = nft_tx.metadata;
     auto& stored = metadata_[nft_tx.nft_id];
     stored.geometry = coordinates::canonicalize_geometry(stored.geometry);
-    geometry_index_->insert(nft_tx.nft_id, stored.geometry);
+    geometry_index_->insert(nft_tx.nft_id, stored.geometry, stored.cadastral.has_value());
     if (stored.cadastral) cadastral_numbers_[stored.cadastral->cadastral_number].insert(nft_tx.nft_id);
     if (nft_tx.metadata.cadastral) cadastral_ids_.insert(nft_tx.nft_id);
 
@@ -654,20 +654,26 @@ bool NFTRegistryImpl::register_nft(const NFTCreationTransaction& nft_tx) {
 
 bool NFTRegistryImpl::transfer_nft(const Hash256& nft_id, const Address& new_owner) {
     // Проверка существования NFT
-    if (!exists(nft_id)) {
+    const auto owner_it = owners_.find(nft_id);
+    if (owner_it == owners_.end()) {
         GEO_LOG_ERROR("nft", "NFT не существует");
         return false;
     }
 
     // Получение текущего владельца
-    Address old_owner = owners_[nft_id];
+    const Address old_owner = owner_it->second;
 
     // Обновление владельца
-    owners_[nft_id] = new_owner;
+    owner_it->second = new_owner;
 
     // Обновление списка NFT старого владельца
-    auto& old_list = owner_nfts_[old_owner.str()];
-    old_list.erase(std::remove(old_list.begin(), old_list.end(), nft_id), old_list.end());
+    if (const auto old_list_it = owner_nfts_.find(old_owner.str()); old_list_it != owner_nfts_.end()) {
+        auto& old_list = old_list_it->second;
+        old_list.erase(std::remove(old_list.begin(), old_list.end(), nft_id), old_list.end());
+        if (old_list.empty()) {
+            owner_nfts_.erase(old_list_it);
+        }
+    }
 
     // Добавление в список NFT нового владельца
     owner_nfts_[new_owner.str()].push_back(nft_id);
@@ -678,18 +684,23 @@ bool NFTRegistryImpl::transfer_nft(const Hash256& nft_id, const Address& new_own
 
 bool NFTRegistryImpl::burn_nft(const Hash256& nft_id) {
     // Проверка существования NFT
-    if (!exists(nft_id)) {
+    const auto owner_it = owners_.find(nft_id);
+    if (owner_it == owners_.end()) {
         GEO_LOG_ERROR("nft", "NFT не существует");
         return false;
     }
 
-    Address owner = owners_[nft_id];
+    const Address owner = owner_it->second;
 
     // Удаление из маппинга владельцев
-    owners_.erase(nft_id);
+    owners_.erase(owner_it);
 
     // Удаление метаданных
-    NFTMetadata metadata = metadata_[nft_id];
+    NFTMetadata metadata;
+    if (const auto meta_it = metadata_.find(nft_id); meta_it != metadata_.end()) {
+        metadata = std::move(meta_it->second);
+        metadata_.erase(meta_it);
+    }
     geometry_index_->erase(nft_id);
     if (metadata.cadastral) {
         auto it = cadastral_numbers_.find(metadata.cadastral->cadastral_number);
@@ -698,17 +709,26 @@ bool NFTRegistryImpl::burn_nft(const Hash256& nft_id) {
             if (it->second.empty()) cadastral_numbers_.erase(it);
         }
     }
-    metadata_.erase(nft_id);
     cadastral_ids_.erase(nft_id);
 
     // Удаление из списка NFT владельца
-    auto& owner_list = owner_nfts_[owner.str()];
-    owner_list.erase(std::remove(owner_list.begin(), owner_list.end(), nft_id), owner_list.end());
+    if (const auto owner_list_it = owner_nfts_.find(owner.str()); owner_list_it != owner_nfts_.end()) {
+        auto& owner_list = owner_list_it->second;
+        owner_list.erase(std::remove(owner_list.begin(), owner_list.end(), nft_id), owner_list.end());
+        if (owner_list.empty()) {
+            owner_nfts_.erase(owner_list_it);
+        }
+    }
 
     // Удаление из индексов тегов
     for (const auto& tag : metadata.tags) {
-        auto& tag_list = tag_index_[tag];
-        tag_list.erase(std::remove(tag_list.begin(), tag_list.end(), nft_id), tag_list.end());
+        if (const auto tag_list_it = tag_index_.find(tag); tag_list_it != tag_index_.end()) {
+            auto& tag_list = tag_list_it->second;
+            tag_list.erase(std::remove(tag_list.begin(), tag_list.end(), nft_id), tag_list.end());
+            if (tag_list.empty()) {
+                tag_index_.erase(tag_list_it);
+            }
+        }
     }
 
     GEO_LOG_INFO("nft", "NFT уничтожен");
@@ -743,7 +763,7 @@ bool NFTRegistryImpl::for_each_cadastral(const CadastralVisitor& visitor) const 
 }
 
 bool NFTRegistryImpl::for_each_cadastral_candidate(const NFTMetadata& metadata, const CadastralVisitor& visitor) const {
-    auto ids = geometry_index_->candidates(coordinates::geometry_boxes(metadata.geometry));
+    auto ids = geometry_index_->cadastral_candidates(coordinates::geometry_boxes(metadata.geometry));
     if (metadata.cadastral) {
         if (const auto it = cadastral_numbers_.find(metadata.cadastral->cadastral_number); it != cadastral_numbers_.end())
             ids.insert(it->second.begin(), it->second.end());

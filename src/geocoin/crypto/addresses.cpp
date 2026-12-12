@@ -1,6 +1,8 @@
 #include "geocoin/crypto/addresses.hpp"
 #include "geocoin/crypto/geo_area.hpp"
 #include <cstring>
+#include <limits>
+#include <stdexcept>
 #include <string_view>
 #include <vector>
 
@@ -13,6 +15,9 @@ static constexpr std::string_view BASE58_ALPHABET =
 std::string base58_encode(const bytes& data) {
     if (data.empty()) {
         return "";
+    }
+    if (data.size() > ((std::numeric_limits<size_t>::max)() - 100) / 138) {
+        throw std::length_error("base58_encode input too large");
     }
 
     // Подсчитываем ведущие нули
@@ -30,10 +35,10 @@ std::string base58_encode(const bytes& data) {
         uint32_t carry = data[i];
 
         // Применяем "b58 = b58 * 256 + carry"
-        for (int j = size - 1; j >= 0; j--) {
-            carry += 256 * b58[j];
-            b58[j] = carry % 58;
-            carry /= 58;
+        for (size_t j = size; j-- > 0; ) {
+            carry += 256u * b58[j];
+            b58[j] = static_cast<uint8_t>(carry % 58u);
+            carry /= 58u;
         }
     }
 
@@ -63,6 +68,9 @@ bytes base58_decode(const std::string& encoded) {
     if (encoded.empty()) {
         return bytes();
     }
+    if (encoded.size() > ((std::numeric_limits<size_t>::max)() - 1000) / 733) {
+        return bytes();
+    }
 
     // Подсчитываем ведущие '1'
     size_t leading_ones = 0;
@@ -86,10 +94,10 @@ bytes base58_decode(const std::string& encoded) {
         uint32_t carry = static_cast<uint32_t>(pos);
 
         // Применяем "b256 = b256 * 58 + carry"
-        for (int j = size - 1; j >= 0; j--) {
-            carry += 58 * b256[j];
-            b256[j] = carry % 256;
-            carry /= 256;
+        for (size_t j = size; j-- > 0; ) {
+            carry += 58u * b256[j];
+            b256[j] = static_cast<uint8_t>(carry % 256u);
+            carry /= 256u;
         }
     }
 
@@ -113,27 +121,35 @@ bytes base58_decode(const std::string& encoded) {
 }
 
 bool verify_address(const Address& address) {
-    // Проверяем префикс (обычный GEO или мультиподпись GEOM)
-    if (address.address.size() < 4) {
+    // Canonical 25-byte payload (version + HASH160 + checksum) encodes to at most 35 Base58 chars.
+    // Enforce the upper bound before calling O(N^2) Base58 decode to prevent CPU DoS.
+    constexpr size_t kMaxBase58PayloadLen = 35;
+    const std::string_view raw(address.address);
+    if (raw.size() < 4 || raw.size() > 4 + kMaxBase58PayloadLen) {
         return false;
     }
 
-    std::string prefix;
-    std::string base58_part;
+    bool is_multisig = false;
+    std::string_view base58_view;
 
     // Проверяем мультиподпись адрес (GEOM)
-    if (address.address.substr(0, 4) == "GEOM") {
-        prefix = "GEOM";
-        base58_part = address.address.substr(4);
+    if (raw.starts_with("GEOM")) {
+        is_multisig = true;
+        base58_view = raw.substr(4);
     }
     // Проверяем обычный адрес (GEO)
-    else if (address.address.substr(0, 3) == "GEO") {
-        prefix = "GEO";
-        base58_part = address.address.substr(3);
+    else if (raw.starts_with("GEO")) {
+        base58_view = raw.substr(3);
     }
     else {
         return false;
     }
+
+    if (base58_view.empty() || base58_view.size() > kMaxBase58PayloadLen) {
+        return false;
+    }
+
+    const std::string base58_part(base58_view);
 
     // Декодируем Base58 и проверяем каноничность представления
     bytes decoded = base58_decode(base58_part);
@@ -151,7 +167,7 @@ bool verify_address(const Address& address) {
 
     constexpr byte NORMAL_VERSION = 0x00;
     constexpr byte MULTISIG_VERSION = 0x05;
-    const byte expected_version = prefix == "GEOM" ? MULTISIG_VERSION : NORMAL_VERSION;
+    const byte expected_version = is_multisig ? MULTISIG_VERSION : NORMAL_VERSION;
     if (decoded[0] != expected_version) {
         return false;
     }

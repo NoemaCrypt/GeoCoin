@@ -495,9 +495,6 @@ void PeerManager::handle_challenge(
         }
         ctx.last_useful_message_at = std::chrono::steady_clock::now();
 
-        // Увеличиваем счетчик раундов для Prover
-        ctx.auth_session->current_round++;
-
         if (SyncDebugEnabled()) {
             GEO_LOG_DEBUG(
                 "peers",
@@ -509,8 +506,6 @@ void PeerManager::handle_challenge(
         // своим ключом. Для исходящего соединения это только первая половина
         // взаимной аутентификации: теперь обязаны проверить ключ listener-а.
         if (ctx.auth_session->current_round >= static_cast<int>(kAuthRounds)) {
-            ctx.auth_session->status = AuthStatus::COMPLETED;
-
             if (!ctx.is_inbound) {
                 const Address expected_peer_address = ctx.peer->get_info().auth_address;
                 if (!authenticator_.start_as_verifier(
@@ -724,8 +719,15 @@ void PeerManager::handle_response(
     }
 }
 
-void PeerManager::handle_ping(PeerContext& ctx) {
-    send_pong(ctx.peer);
+void PeerManager::handle_ping(
+    PeerContext& ctx,
+    std::vector<std::function<void()>>& deferred_tasks
+) {
+    if (auto peer = ctx.peer) {
+        deferred_tasks.emplace_back([this, peer = std::move(peer)]() {
+            send_pong(peer);
+        });
+    }
 }
 
 void PeerManager::handle_reject(PeerContext& ctx, const bytes& payload) {

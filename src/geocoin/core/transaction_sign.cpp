@@ -10,8 +10,14 @@
 namespace geocoin::core {
 
 namespace {
-Hash256 compute_input_signature_message_hash(const Transaction& tx) {
-    Transaction temp = tx;
+inline bool SyncDebugEnabled() {
+    static const bool enabled = (std::getenv("GEOCOIN_SYNC_DEBUG") != nullptr);
+    return enabled;
+}
+} // namespace
+
+Hash256 Transaction::get_input_signature_message_hash() const {
+    Transaction temp = *this;
     // Для не-ANGLE транзакций подписи хранятся в witness, поэтому
     // signature_hash не должен входить в preimage подписи (иначе круговая зависимость).
     if (temp.type != TransactionType::ANGLE_COMMITMENT) {
@@ -21,12 +27,6 @@ Hash256 compute_input_signature_message_hash(const Transaction& tx) {
     }
     return crypto::double_sha256(temp.serialize_without_witness());
 }
-
-inline bool SyncDebugEnabled() {
-    static const bool enabled = (std::getenv("GEOCOIN_SYNC_DEBUG") != nullptr);
-    return enabled;
-}
-} // namespace
 
 void Transaction::sign(const bytes& private_key) {
     if (private_key.size() != 32 || inputs.empty()) {
@@ -62,51 +62,51 @@ void Transaction::sign(const crypto::falcon512::ExpandedKeyPair& keypair) {
     }
 }
 
-void Transaction::sign_input(size_t input_index, const bytes& private_key) {
+bool Transaction::try_sign_input(size_t input_index, const bytes& private_key) {
     if (input_index >= inputs.size()) {
         GEO_LOG_ERROR("tx", "sign_input: input_index >= inputs.size()");
-        return;
+        return false;
     }
 
     if (private_key.size() != 32) {
         GEO_LOG_ERROR("tx", "sign_input: private_key.size() != 32");
-        return;
+        return false;
     }
 
     if (type == TransactionType::ANGLE_COMMITMENT ||
         type == TransactionType::MULTISIG_SPEND ||
         type == TransactionType::DELEGATION_PROOF ||
         type == TransactionType::REVOKE_DELEGATION) {
-        return;
+        return false;
     }
 
     crypto::falcon512::ExpandedKeyPair expanded;
     if (!crypto::falcon512::expand_keypair_from_seed32(private_key, expanded)) {
         GEO_LOG_ERROR("tx", "sign_input: expand_keypair_from_seed32 failed");
-        return;
+        return false;
     }
-    sign_input(input_index, expanded);
+    return try_sign_input(input_index, expanded);
 }
 
-void Transaction::sign_input(
+bool Transaction::try_sign_input(
     size_t input_index,
     const crypto::falcon512::ExpandedKeyPair& keypair
 ) {
     if (input_index >= inputs.size()) {
         GEO_LOG_ERROR("tx", "sign_input: input_index >= inputs.size()");
-        return;
+        return false;
     }
 
     if (!keypair.valid()) {
         GEO_LOG_ERROR("tx", "sign_input: expanded keypair is invalid");
-        return;
+        return false;
     }
 
     if (type == TransactionType::ANGLE_COMMITMENT ||
         type == TransactionType::MULTISIG_SPEND ||
         type == TransactionType::DELEGATION_PROOF ||
         type == TransactionType::REVOKE_DELEGATION) {
-        return;
+        return false;
     }
 
     if (SyncDebugEnabled()) {
@@ -114,7 +114,7 @@ void Transaction::sign_input(
     }
 
     // Validate and hash before mutating the witness vector.
-    Hash256 tx_hash = compute_input_signature_message_hash(*this);
+    Hash256 tx_hash = get_input_signature_message_hash();
 
     // Подпись уходит в witness (pubkey + signature)
     if (witnesses.size() != inputs.size()) {
@@ -125,7 +125,7 @@ void Transaction::sign_input(
     Signature sig;
     if (!crypto::sign_transaction_input_detached(tx_hash, input_index, keypair, pub, sig)) {
         GEO_LOG_ERROR("tx", "sign_input: sign_transaction_input_detached failed");
-        return;
+        return false;
     }
 
     witnesses[input_index].public_key = std::move(pub);
@@ -133,6 +133,18 @@ void Transaction::sign_input(
     witnesses[input_index].public_key_hash = crypto::sha256(witnesses[input_index].public_key);
     inputs[input_index].signature.clear();
     inputs[input_index].signature_hash = crypto::sha256(witnesses[input_index].signature);
+    return true;
+}
+
+void Transaction::sign_input(size_t input_index, const bytes& private_key) {
+    (void)try_sign_input(input_index, private_key);
+}
+
+void Transaction::sign_input(
+    size_t input_index,
+    const crypto::falcon512::ExpandedKeyPair& keypair
+) {
+    (void)try_sign_input(input_index, keypair);
 }
 
 bool verify_all_inputs(const Transaction& tx, bool require_canonical) {
@@ -254,7 +266,7 @@ bool Transaction::verify_input(size_t input_index, bool require_canonical) const
     }
 
     // Стабильный preimage для проверки подписи входа.
-    Hash256 tx_hash = compute_input_signature_message_hash(*this);
+    Hash256 tx_hash = get_input_signature_message_hash();
 
     // Верифицируем подпись Falcon-512 с включением input_index
     bool result = crypto::verify_transaction_input_detached(

@@ -2,6 +2,7 @@
 
 #include "geocoin/types.hpp"
 #include "geocoin/core/block.hpp"
+#include <atomic>
 #include <memory>
 
 namespace geocoin::chain {
@@ -65,6 +66,83 @@ inline bool has_status(BlockStatus status, BlockStatus flag) {
     return (static_cast<uint32_t>(status) & static_cast<uint32_t>(flag)) != 0;
 }
 
+class AtomicBlockStatus {
+public:
+    AtomicBlockStatus() noexcept = default;
+    explicit AtomicBlockStatus(BlockStatus initial) noexcept
+        : value_(static_cast<uint32_t>(initial)) {}
+
+    AtomicBlockStatus(const AtomicBlockStatus& other) noexcept
+        : value_(other.value_.load(std::memory_order_acquire)) {}
+
+    AtomicBlockStatus& operator=(const AtomicBlockStatus& other) noexcept {
+        value_.store(other.value_.load(std::memory_order_acquire), std::memory_order_release);
+        return *this;
+    }
+
+    BlockStatus load(std::memory_order order = std::memory_order_acquire) const noexcept {
+        return static_cast<BlockStatus>(value_.load(order));
+    }
+
+    void store(BlockStatus status, std::memory_order order = std::memory_order_release) noexcept {
+        value_.store(static_cast<uint32_t>(status), order);
+    }
+
+    AtomicBlockStatus& operator=(BlockStatus status) noexcept {
+        store(status);
+        return *this;
+    }
+
+    operator BlockStatus() const noexcept {
+        return load();
+    }
+
+    bool operator==(BlockStatus rhs) const noexcept {
+        return load() == rhs;
+    }
+
+    bool operator!=(BlockStatus rhs) const noexcept {
+        return load() != rhs;
+    }
+
+    BlockStatus operator|=(BlockStatus flag) noexcept {
+        const uint32_t prev = value_.fetch_or(static_cast<uint32_t>(flag), std::memory_order_acq_rel);
+        return static_cast<BlockStatus>(prev | static_cast<uint32_t>(flag));
+    }
+
+    BlockStatus operator&=(BlockStatus mask) noexcept {
+        const uint32_t prev = value_.fetch_and(static_cast<uint32_t>(mask), std::memory_order_acq_rel);
+        return static_cast<BlockStatus>(prev & static_cast<uint32_t>(mask));
+    }
+
+    void clear_flags(BlockStatus flags) noexcept {
+        value_.fetch_and(~static_cast<uint32_t>(flags), std::memory_order_acq_rel);
+    }
+
+    bool raise_validity(BlockStatus up_to) noexcept {
+        const uint32_t valid_mask = static_cast<uint32_t>(BlockStatus::VALID_MASK);
+        const uint32_t failed_mask = static_cast<uint32_t>(BlockStatus::FAILED_MASK);
+        const uint32_t target = static_cast<uint32_t>(up_to) & valid_mask;
+        uint32_t current = value_.load(std::memory_order_acquire);
+        while (true) {
+            if ((current & failed_mask) != 0) {
+                return false;
+            }
+            if ((current & valid_mask) >= target) {
+                return false;
+            }
+            const uint32_t next = (current & ~valid_mask) | target;
+            if (value_.compare_exchange_weak(
+                    current, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                return true;
+            }
+        }
+    }
+
+private:
+    std::atomic<uint32_t> value_{static_cast<uint32_t>(BlockStatus::UNKNOWN)};
+};
+
 /**
  * Позиция блока на диске
  * Аналог CDiskBlockPos из Bitcoin
@@ -127,7 +205,7 @@ public:
     uint64_t chain_tx = 0;
 
     // Статус блока (валидация, наличие данных)
-    BlockStatus status = BlockStatus::UNKNOWN;
+    AtomicBlockStatus status{BlockStatus::UNKNOWN};
 
     // Заголовок блока (для быстрого доступа без загрузки с диска)
     core::BlockHeader header;
@@ -152,21 +230,22 @@ public:
 
     // Проверить, есть ли данные блока на диске
     bool has_data() const {
-        return has_status(status, BlockStatus::HAVE_DATA);
+        return has_status(status.load(), BlockStatus::HAVE_DATA);
     }
 
     // Проверить, есть ли undo данные на диске
     bool has_undo() const {
-        return has_status(status, BlockStatus::HAVE_UNDO);
+        return has_status(status.load(), BlockStatus::HAVE_UNDO);
     }
 
     // Проверить, валиден ли блок
     bool is_valid(BlockStatus up_to = BlockStatus::VALID_TRANSACTIONS) const {
-        if (is_failed()) {
+        const uint32_t current_status = static_cast<uint32_t>(status.load());
+        if ((current_status & static_cast<uint32_t>(BlockStatus::FAILED_MASK)) != 0) {
             return false;
         }
         const uint32_t current =
-            static_cast<uint32_t>(status) & static_cast<uint32_t>(BlockStatus::VALID_MASK);
+            current_status & static_cast<uint32_t>(BlockStatus::VALID_MASK);
         const uint32_t required =
             static_cast<uint32_t>(up_to) & static_cast<uint32_t>(BlockStatus::VALID_MASK);
         return current >= required;
@@ -174,7 +253,12 @@ public:
 
     // Проверить, провалил ли блок валидацию
     bool is_failed() const {
-        return has_status(status, BlockStatus::FAILED_MASK);
+        return has_status(status.load(), BlockStatus::FAILED_MASK);
+    }
+
+    // Атомарно и монотонно повысить уровень валидности блока (VALID_MASK)
+    bool raise_validity(BlockStatus up_to) {
+        return status.raise_validity(up_to);
     }
 
     // Получить предка на заданной высоте
@@ -183,6 +267,9 @@ public:
 
     // Построить skip указатель для быстрого поиска
     void build_skip();
+
+    // Вычислить медианное время последних 11 блоков (fail-closed при усечённой истории)
+    bool try_get_median_time_past(Timestamp& out) const;
 
     // Вычислить медианное время последних 11 блоков
     Timestamp get_median_time_past() const;

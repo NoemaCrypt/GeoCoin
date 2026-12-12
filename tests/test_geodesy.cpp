@@ -435,6 +435,430 @@ void security_audit_geodesy_regressions() {
     check(!g::geometry_interiors_overlap(distant_a, distant_b),
           "HIGH-I distant 128-vertex polygons do not overlap");
 }
+
+void wave6_geodesy_locate_and_validation() {
+    // F-NFT-01: Large hemispherical polar cap (>3000 km sphere radius) bypasses
+    // azimuthal winding and resolves via hardened crossing parity.
+    const Geometry hemi_north = shape({p(5, 0), p(5, 90), p(5, 180), p(5, -90)});
+    check(bool(g::validate_geometry(hemi_north)), "F-NFT-01 hemispherical cap is valid");
+    const g::PreparedGeometry prep_hemi(hemi_north);
+    check(prep_hemi.locate(p(90, 0)) == g::PointLocation::inside &&
+          g::locate_point(hemi_north.polygons[0].exterior, p(90, 0)) == g::PointLocation::inside,
+          "F-NFT-01 North Pole inside large hemispherical cap");
+    check(prep_hemi.locate(p(45, 45)) == g::PointLocation::inside &&
+          prep_hemi.locate(p(45, -135)) == g::PointLocation::inside,
+          "F-NFT-01 mid-latitude interior points inside hemispherical cap");
+    check(prep_hemi.locate(p(5, 0)) == g::PointLocation::boundary,
+          "F-NFT-01 vertex classified as boundary on large ring");
+    check(prep_hemi.locate(p(0, 0)) == g::PointLocation::outside &&
+          prep_hemi.locate(p(-90, 0)) == g::PointLocation::outside &&
+          prep_hemi.locate(p(-45, 135)) == g::PointLocation::outside,
+          "F-NFT-01 southern points outside hemispherical cap");
+
+    // Large antimeridian-spanning polygon (>3000 km sphere radius).
+    const Geometry pacific = shape({p(-35, 130), p(-35, -130), p(35, -130), p(35, 130)});
+    check(bool(g::validate_geometry(pacific)), "F-NFT-01 large antimeridian polygon is valid");
+    const g::PreparedGeometry prep_pacific(pacific);
+    check(prep_pacific.locate(p(0, 180)) == g::PointLocation::inside &&
+          prep_pacific.locate(p(0, -180)) == g::PointLocation::inside &&
+          prep_pacific.locate(p(10, 170)) == g::PointLocation::inside &&
+          prep_pacific.locate(p(-10, -170)) == g::PointLocation::inside,
+          "F-NFT-01 antimeridian interior points inside large Pacific polygon");
+    check(prep_pacific.locate(p(0, 0)) == g::PointLocation::outside &&
+          prep_pacific.locate(p(90, 0)) == g::PointLocation::outside &&
+          prep_pacific.locate(p(-90, 0)) == g::PointLocation::outside,
+          "F-NFT-01 antipodal and polar points outside large Pacific polygon");
+    check(prep_pacific.locate(p(35, 130)) == g::PointLocation::boundary,
+          "F-NFT-01 vertex on large Pacific polygon is boundary");
+    Geometry dateline_sq = shape({p(-1, 179), p(-1, -179), p(1, -179), p(1, 179)});
+    check(g::geometry_interiors_overlap(pacific, dateline_sq) &&
+          g::geometry_interiors_overlap(dateline_sq, pacific),
+          "F-NFT-01 large antimeridian polygon overlaps enclosed dateline square symmetrically");
+    check(!g::geometry_interiors_overlap(pacific, square(-1, 0, 2)),
+          "F-NFT-01 large antimeridian polygon disjoint from antipodal square");
+
+    // Adversarial >96-vertex large star/spike polygon (>3000 km radius) with 120 vertices.
+    // Tests both antipodal queries (where direct R->X fails) and dense-spike interior/valley queries.
+    Ring star_ring;
+    constexpr size_t kStarSpikes = 60; // 120 vertices > 96
+    star_ring.reserve(kStarSpikes * 2);
+    const double pi = std::acos(-1.0);
+    for (size_t i = 0; i < kStarSpikes * 2; ++i) {
+        const double bearing_deg = 360.0 * static_cast<double>(i) / static_cast<double>(kStarSpikes * 2);
+        const double radius_m = (i % 2 == 0) ? 5'200'000.0 : 3'800'000.0;
+        star_ring.push_back(*g::geodesic_destination(p(0, 0), bearing_deg, radius_m));
+    }
+    const Geometry star = shape(star_ring);
+    check(bool(g::validate_geometry(star)), "F-NFT-01 120-vertex large star polygon is valid");
+    const g::PreparedGeometry prep_star(star);
+    check(prep_star.locate(p(0, 0)) == g::PointLocation::inside &&
+          g::locate_point(star.polygons[0].exterior, p(0, 0)) == g::PointLocation::inside,
+          "F-NFT-01 center of 120-vertex large star is inside");
+    check(prep_star.locate(p(0, 180)) == g::PointLocation::outside &&
+          prep_star.locate(p(0, -180)) == g::PointLocation::outside &&
+          prep_star.locate(p(90, 0)) == g::PointLocation::outside &&
+          prep_star.locate(p(-90, 0)) == g::PointLocation::outside,
+          "F-NFT-01 antipode and poles are outside 120-vertex large star");
+    for (size_t s = 0; s < kStarSpikes; s += 5) {
+        const double spike_az = 360.0 * static_cast<double>(2 * s) / static_cast<double>(kStarSpikes * 2);
+        const double valley_az = 360.0 * static_cast<double>(2 * s + 1) / static_cast<double>(kStarSpikes * 2);
+        const Point in_spike = *g::geodesic_destination(p(0, 0), spike_az, 4'900'000.0);
+        const Point in_valley = *g::geodesic_destination(p(0, 0), valley_az, 4'300'000.0);
+        check(prep_star.locate(in_spike) == g::PointLocation::inside,
+              "F-NFT-01 point deep inside 120-vertex star spike is inside");
+        check(prep_star.locate(in_valley) == g::PointLocation::outside,
+              "F-NFT-01 point inside 120-vertex star valley notch is outside");
+    }
+
+    // Adversarial 100-vertex 190-degree equatorial strip (>96 vertices, encloses antipodal pairs).
+    Ring wide_100;
+    constexpr size_t kEdgeSteps = 49; // 50 bottom + 50 top = 100 vertices > 96
+    for (size_t i = 0; i <= kEdgeSteps; ++i) {
+        const double lon = -95.0 + 190.0 * static_cast<double>(i) / static_cast<double>(kEdgeSteps);
+        wide_100.push_back(p(-1.0, lon));
+    }
+    for (size_t i = 0; i <= kEdgeSteps; ++i) {
+        const double lon = 95.0 - 190.0 * static_cast<double>(i) / static_cast<double>(kEdgeSteps);
+        wide_100.push_back(p(1.0, lon));
+    }
+    const Geometry wide_geom = shape(wide_100);
+    check(bool(g::validate_geometry(wide_geom)), "F-NFT-01 100-vertex 190-degree strip is valid");
+    const g::PreparedGeometry prep_wide(wide_geom);
+    check(prep_wide.locate(p(0.0, -92.0)) == g::PointLocation::inside &&
+          prep_wide.locate(p(0.0, 88.0)) == g::PointLocation::inside &&
+          prep_wide.locate(p(0.0, 0.0)) == g::PointLocation::inside &&
+          prep_wide.locate(p(0.0, 84.99991)) == g::PointLocation::inside,
+          "F-NFT-01 interior and antipodal-pair points inside 100-vertex strip");
+    check(prep_wide.locate(p(0.0, 180.0)) == g::PointLocation::outside &&
+          prep_wide.locate(p(1.00009, 180.0)) == g::PointLocation::outside &&
+          prep_wide.locate(p(-1.00009, 180.0)) == g::PointLocation::outside &&
+          prep_wide.locate(p(45.0, 0.0)) == g::PointLocation::outside,
+          "F-NFT-01 exterior and antipodal-of-ref points outside 100-vertex strip");
+
+    // Small ring (<3000 km radius): O(1) ECEF sphere reject outside + exact winding inside.
+    Ring small_128;
+    small_128.reserve(128);
+    for (size_t i = 0; i < 128; ++i) {
+        const double angle = 2.0 * pi * static_cast<double>(i) / 128.0;
+        small_128.push_back(p(20.0 + 0.5 * std::sin(angle), 20.0 + 0.5 * std::cos(angle)));
+    }
+    const Geometry small_geom = shape(small_128);
+    check(bool(g::validate_geometry(small_geom)), "F-NFT-01 small 128-vertex ring is valid");
+    const g::PreparedGeometry prep_small(small_geom);
+    check(prep_small.locate(p(20.0, 20.0)) == g::PointLocation::inside,
+          "F-NFT-01 center inside small 128-vertex ring");
+    check(prep_small.locate(small_128.front()) == g::PointLocation::boundary,
+          "F-NFT-01 vertex on small 128-vertex ring is boundary");
+    check(prep_small.locate(p(20.0, 20.51)) == g::PointLocation::outside,
+          "F-NFT-01 near-outside point (inside bounding sphere) rejected by exact winding");
+    for (int k = 0; k < 2000; ++k) {
+        const double lat = -80.0 + 160.0 * (static_cast<double>(k % 100) / 100.0);
+        const double lon = -170.0 + 100.0 * (static_cast<double>(k / 100) / 20.0);
+        check(prep_small.locate(p(lat, lon)) == g::PointLocation::outside,
+              "F-NFT-01 distant points rejected via O(1) small-ring ECEF sphere check");
+    }
+
+    // Multi-part PreparedGeometry reuse in validate_geometry(): 16 parts x 16 vertices = 256 vertices.
+    Geometry multi16;
+    multi16.polygons.clear();
+    for (size_t part = 0; part < 16; ++part) {
+        Ring poly;
+        const double clat = -60.0 + 8.0 * static_cast<double>(part);
+        const double clon = -150.0 + 20.0 * static_cast<double>(part);
+        for (size_t i = 0; i < 16; ++i) {
+            const double angle = 2.0 * pi * static_cast<double>(i) / 16.0;
+            poly.push_back(p(clat + 0.4 * std::sin(angle), clon + 0.4 * std::cos(angle)));
+        }
+        multi16.polygons.push_back({std::move(poly), {}});
+    }
+    check(bool(g::validate_geometry(multi16)), "F-NFT-01 16-part 256-vertex geometry validates cleanly");
+    auto overlapping16 = multi16;
+    overlapping16.polygons[15] = overlapping16.polygons[0];
+    const auto ov_diag = g::validate_geometry(overlapping16);
+    check(!ov_diag && ov_diag.issue && ov_diag.issue->code == "parts_overlap" && ov_diag.issue->part == 15,
+          "F-NFT-01 16-part validation detects overlap between part 15 and part 0");
+}
+
+void wave6_geojson_polar_and_limits() {
+    auto assert_rfc7946 = [](const Json& value, const char* context) {
+        const auto parts = value["type"] == "Polygon"
+            ? Json::array({value["coordinates"]})
+            : value["coordinates"];
+        check(!parts.empty(), context);
+        for (const auto& part : parts) {
+            for (const auto& ring : part) {
+                check(ring.size() >= 4 && ring.front() == ring.back(), context);
+                for (size_t i = 1; i < ring.size(); ++i) {
+                    const double lon = ring[i][0], lat = ring[i][1], prev_lon = ring[i - 1][0];
+                    check(lon >= -180.0 && lon <= 180.0 && lat >= -90.0 && lat <= 90.0, context);
+                    check(std::abs(lon - prev_lon) <= 180.0 || std::abs(lat) == 90.0, context);
+                }
+            }
+        }
+    };
+    auto ring_contains_2d = [](const Json& ring, double x, double y) {
+        bool inside = false;
+        for (size_t i = 0, n = ring.size(); i + 1 < n; ++i) {
+            const double x1 = ring[i][0], y1 = ring[i][1];
+            const double x2 = ring[i + 1][0], y2 = ring[i + 1][1];
+            if ((y1 > y) != (y2 > y)) {
+                const double x_int = x1 + (y - y1) * (x2 - x1) / (y2 - y1);
+                if (x < x_int) inside = !inside;
+            }
+        }
+        return inside;
+    };
+    auto geojson_contains_2d = [&](const Json& value, double lon, double lat) {
+        const auto parts = value["type"] == "Polygon"
+            ? Json::array({value["coordinates"]})
+            : value["coordinates"];
+        for (const auto& part : parts) {
+            if (part.empty() || !ring_contains_2d(part[0], lon, lat)) continue;
+            bool in_hole = false;
+            for (size_t h = 1; h < part.size(); ++h) {
+                if (ring_contains_2d(part[h], lon, lat)) {
+                    in_hole = true;
+                    break;
+                }
+            }
+            if (!in_hole) return true;
+        }
+        return false;
+    };
+
+    // F-NFT-03: Pole-touching edges export via exact meridian transitions (North & South poles).
+    const Geometry np_wedge = shape({p(90, 0), p(89, 0), p(89, 120)});
+    check(bool(g::validate_geometry(np_wedge)), "F-NFT-03 North Pole wedge is valid");
+    const auto gj_np_fine = g::geometry_to_geojson(np_wedge, 1.0);
+    assert_rfc7946(gj_np_fine, "F-NFT-03 North Pole wedge exports valid RFC 7946 GeoJSON at 1m");
+    check(geojson_contains_2d(gj_np_fine, 60.0, 89.7) && !geojson_contains_2d(gj_np_fine, -60.0, 89.7),
+          "F-NFT-03 fine North Pole wedge GeoJSON covers [0,120] and not complement");
+    const auto gj_np_rt = g::geometry_to_geojson(np_wedge, 100.0);
+    const auto rt_np = g::geometry_from_geojson(gj_np_rt, 100.0);
+    const g::PreparedGeometry prep_rt_np(rt_np);
+    check(prep_rt_np.locate(p(89.7, 60)) == g::PointLocation::inside &&
+          prep_rt_np.locate(p(89.7, -60)) == g::PointLocation::outside,
+          "F-NFT-03 North Pole wedge roundtrip preserves interior");
+    near(g::measure_geometry(rt_np)->area_sqm(), g::measure_geometry(np_wedge)->area_sqm(),
+         g::measure_geometry(np_wedge)->area_sqm() * 0.01,
+         "F-NFT-03 North Pole wedge roundtrip preserves area");
+
+    // Wide 240-degree North Pole wedge (must transition 240 deg along lat=90, not 120 deg complement).
+    const Geometry np_wide = shape({p(90, 0), p(89, 0), p(89, 120), p(89, -120)});
+    check(bool(g::validate_geometry(np_wide)), "F-NFT-03 240-deg North Pole wedge is valid");
+    const auto gj_np_wide_fine = g::geometry_to_geojson(np_wide, 10.0);
+    assert_rfc7946(gj_np_wide_fine, "F-NFT-03 240-deg North Pole wedge exports valid RFC 7946 GeoJSON");
+    check(geojson_contains_2d(gj_np_wide_fine, 60.0, 89.7) &&
+          geojson_contains_2d(gj_np_wide_fine, 179.5, 89.7) &&
+          geojson_contains_2d(gj_np_wide_fine, -179.5, 89.7) &&
+          !geojson_contains_2d(gj_np_wide_fine, -60.0, 89.7),
+          "F-NFT-03 240-deg North Pole wedge export does not invert to complement");
+    const auto rt_np_wide = g::geometry_from_geojson(g::geometry_to_geojson(np_wide, 200.0), 200.0);
+    const g::PreparedGeometry prep_rt_np_wide(rt_np_wide);
+    check(prep_rt_np_wide.locate(p(89.7, 60)) == g::PointLocation::inside &&
+          prep_rt_np_wide.locate(p(89.7, 150)) == g::PointLocation::inside &&
+          prep_rt_np_wide.locate(p(89.7, -150)) == g::PointLocation::inside &&
+          prep_rt_np_wide.locate(p(89.7, 180)) == g::PointLocation::boundary &&
+          prep_rt_np_wide.locate(p(89.7, -60)) == g::PointLocation::outside,
+          "F-NFT-03 240-deg North Pole wedge roundtrip preserves interior and antimeridian cut");
+
+    // South Pole wedge across antimeridian (canonical ring.front() is the South Pole).
+    const Geometry sp_wedge = shape({p(-90, 0), p(-89, -150), p(-89, 150)});
+    check(bool(g::validate_geometry(sp_wedge)), "F-NFT-03 South Pole antimeridian wedge is valid");
+    const auto gj_sp = g::geometry_to_geojson(sp_wedge, 1.0);
+    assert_rfc7946(gj_sp, "F-NFT-03 South Pole antimeridian wedge exports valid RFC 7946 GeoJSON");
+    check(geojson_contains_2d(gj_sp, 179.5, -89.7) &&
+          geojson_contains_2d(gj_sp, -179.5, -89.7) &&
+          !geojson_contains_2d(gj_sp, 0.0, -89.7),
+          "F-NFT-03 South Pole antimeridian wedge export covers dateline sector only");
+    const auto rt_sp = g::geometry_from_geojson(g::geometry_to_geojson(sp_wedge, 100.0), 100.0);
+    const g::PreparedGeometry prep_rt_sp(rt_sp);
+    check(prep_rt_sp.locate(p(-89.7, 165)) == g::PointLocation::inside &&
+          prep_rt_sp.locate(p(-89.7, -165)) == g::PointLocation::inside &&
+          prep_rt_sp.locate(p(-89.7, 180)) == g::PointLocation::boundary &&
+          prep_rt_sp.locate(p(-89.7, 0)) == g::PointLocation::outside &&
+          prep_rt_sp.locate(p(90, 0)) == g::PointLocation::outside,
+          "F-NFT-03 South Pole antimeridian wedge roundtrip preserves interior and antimeridian cut");
+
+    // Closing pole test when north == boundary && south == inside (South Polar cap + finger to North Pole).
+    const Geometry sp_finger = shape({
+        p(-80, 10), p(-80, -110), p(-80, 130), p(-80, 20), p(90, 0)
+    });
+    check(bool(g::validate_geometry(sp_finger)), "F-NFT-03 South cap with North Pole finger is valid");
+    check(g::locate_point(sp_finger.polygons[0].exterior, p(90, 0)) == g::PointLocation::boundary &&
+          g::locate_point(sp_finger.polygons[0].exterior, p(-90, 0)) == g::PointLocation::inside,
+          "F-NFT-03 fixture has north == boundary and south == inside");
+    const auto gj_sp_finger = g::geometry_to_geojson(sp_finger, 100.0);
+    assert_rfc7946(gj_sp_finger, "F-NFT-03 south-inside/north-boundary polygon exports valid RFC 7946");
+    check(geojson_contains_2d(gj_sp_finger, -60.0, -89.0) &&
+          geojson_contains_2d(gj_sp_finger, 15.0, 0.0) &&
+          !geojson_contains_2d(gj_sp_finger, -60.0, 89.0),
+          "F-NFT-03 closing pole closes at -90 when south == inside and north == boundary");
+
+    // Asymmetric edge crossing directly over North Pole (fraction 1/3, requires split depth > 32).
+    const Geometry over_pole = shape({p(89, 0), p(88, 180), p(88, 90)});
+    check(bool(g::validate_geometry(over_pole)), "F-NFT-03 over-pole triangle is valid");
+    const auto gj_over_pole = g::geometry_to_geojson(over_pole, 1.0);
+    assert_rfc7946(gj_over_pole, "F-NFT-03 asymmetric over-pole edge converges with depth <= 48");
+    check(geojson_contains_2d(gj_over_pole, 90.0, 89.2) &&
+          !geojson_contains_2d(gj_over_pole, -90.0, 89.2),
+          "F-NFT-03 over-pole triangle export covers eastern hemisphere only");
+
+    // F-NFT-03: Hole subtraction across shifted 360-degree ranges (polar cap + hole at negative lon,
+    // plus a multi-turn spiral exterior spanning > 1080 degrees with a hole on its first arm).
+    Geometry polar_holed = shape({p(80, 0), p(80, 120), p(80, -120)});
+    polar_holed.polygons[0].holes.push_back({p(85, -175), p(85, -165), p(86, -165), p(86, -175)});
+    check(bool(g::validate_geometry(polar_holed)), "F-NFT-03 polar cap with shifted hole is valid");
+    const auto gj_polar_holed = g::geometry_to_geojson(polar_holed, 50.0);
+    assert_rfc7946(gj_polar_holed, "F-NFT-03 polar cap with shifted hole exports valid RFC 7946");
+    check(!geojson_contains_2d(gj_polar_holed, -170.0, 85.5) &&
+          geojson_contains_2d(gj_polar_holed, 0.0, 85.5),
+          "F-NFT-03 hole shifted by +360 is subtracted from polar cap export");
+
+    // Multi-turn spiral ring around North Pole (3.33 turns -> unwrapped lon span > 1080 deg)
+    // with a hole inside the outermost turn near lon 15 deg.
+    Ring spiral;
+    constexpr int kSpiralSteps = 40; // 3.33 turns at 30 deg/step
+    for (int i = 0; i <= kSpiralSteps; ++i) {
+        const double lon = std::remainder(30.0 * i, 360.0);
+        const double lat = 60.0 + 0.45 * i;
+        spiral.push_back(p(lat, lon));
+    }
+    for (int i = kSpiralSteps; i >= 0; --i) {
+        const double lon = std::remainder(30.0 * i, 360.0);
+        const double lat = 63.0 + 0.45 * i;
+        spiral.push_back(p(lat, lon));
+    }
+    Geometry spiral_holed = shape(spiral);
+    spiral_holed.polygons[0].holes.push_back({p(61.5, 10), p(61.5, 20), p(62.5, 20), p(62.5, 10)});
+    check(bool(g::validate_geometry(spiral_holed)), "F-NFT-03 multi-turn spiral with hole is valid");
+    const auto gj_spiral = g::geometry_to_geojson(spiral_holed, 500.0);
+    assert_rfc7946(gj_spiral, "F-NFT-03 multi-turn spiral with hole exports valid RFC 7946");
+    check(!geojson_contains_2d(gj_spiral, 15.0, 62.0) &&
+          geojson_contains_2d(gj_spiral, 45.0, 62.2),
+          "F-NFT-03 hole subtracted across full >360 shift range on multi-turn spiral");
+
+    // F-NFT-04: RFC 7946 antimeridian-pole closure bridge roundtrip & verification.
+    const Geometry cap_antimeridian = shape({p(89, -180), p(89, -60), p(89, 60)});
+    const auto gj_cap = g::geometry_to_geojson(cap_antimeridian, 100.0);
+    check(gj_cap["type"] == "Polygon", "F-NFT-04 antimeridian-aligned polar cap exports as single RFC 7946 Polygon");
+    const auto rt_cap = g::geometry_from_geojson(gj_cap, 100.0);
+    const g::PreparedGeometry prep_rt_cap(rt_cap);
+    check(prep_rt_cap.locate(p(90, 0)) == g::PointLocation::inside &&
+          prep_rt_cap.locate(p(-90, 0)) == g::PointLocation::outside,
+          "F-NFT-04 RFC 7946 antimeridian-pole bridge roundtrips with North Pole inside");
+    near(g::measure_geometry(rt_cap)->area_sqm(), g::measure_geometry(cap_antimeridian)->area_sqm(),
+         g::measure_geometry(cap_antimeridian)->area_sqm() * 0.01,
+         "F-NFT-04 RFC 7946 polar cap roundtrip preserves area");
+
+    // Rotated RFC 7946 North Pole bridge and South Pole bridge.
+    const Json rotated_np_bridge{{"type", "Polygon"}, {"coordinates", Json::array({Json::array({
+        Json::array({180, 90}), Json::array({-180, 90}), Json::array({-180, 89}),
+        Json::array({-60, 89}), Json::array({60, 89}), Json::array({180, 89}), Json::array({180, 90})
+    })})}};
+    const auto imp_rot_np = g::geometry_from_geojson(rotated_np_bridge, 100.0);
+    check(g::PreparedGeometry(imp_rot_np).locate(p(90, 0)) == g::PointLocation::inside,
+          "F-NFT-04 rotated RFC 7946 North Pole bridge imports cleanly");
+
+    const Json sp_bridge{{"type", "Polygon"}, {"coordinates", Json::array({Json::array({
+        Json::array({-180, -89}), Json::array({-180, -90}), Json::array({180, -90}),
+        Json::array({180, -89}), Json::array({60, -89}), Json::array({-60, -89}), Json::array({-180, -89})
+    })})}};
+    const auto imp_sp_bridge = g::geometry_from_geojson(sp_bridge, 100.0);
+    check(g::PreparedGeometry(imp_sp_bridge).locate(p(-90, 0)) == g::PointLocation::inside &&
+          g::PreparedGeometry(imp_sp_bridge).locate(p(90, 0)) == g::PointLocation::outside,
+          "F-NFT-04 RFC 7946 South Pole bridge imports with South Pole inside");
+
+    // Mismatched/spoofed pole closure (89N closed via South Pole -90) MUST be rejected.
+    const Json spoofed_pole{{"type", "Polygon"}, {"coordinates", Json::array({Json::array({
+        Json::array({-180, 89}), Json::array({-60, 89}), Json::array({60, 89}),
+        Json::array({180, 89}), Json::array({180, -90}), Json::array({-180, -90}), Json::array({-180, 89})
+    })})}};
+    bool rejected = false;
+    try { (void)g::geometry_from_geojson(spoofed_pole, 100.0); }
+    catch (const g::GeometryError& err) { rejected = (err.issue.code == "pole_closure"); }
+    check(rejected, "F-NFT-04 mismatched antimeridian-pole closure is rejected after validation");
+
+    // Meridian pole snapping on raw GeoJSON with pole vertex at lon=0.
+    const Json raw_pole_tri{{"type", "Polygon"}, {"coordinates", Json::array({Json::array({
+        Json::array({0, 89}), Json::array({120, 89}), Json::array({0, 90}), Json::array({0, 89})
+    })})}};
+    const auto imp_raw_pole = g::geometry_from_geojson(raw_pole_tri, 100.0);
+    check(bool(g::validate_geometry(imp_raw_pole)),
+          "F-NFT-04 raw GeoJSON 120-deg pole meridian snaps endpoint longitude without convergence failure");
+    check(g::PreparedGeometry(imp_raw_pole).locate(p(89.7, 60)) == g::PointLocation::inside,
+          "F-NFT-04 snapped 120-deg pole triangle retains interior");
+
+    const Json raw_pole_fine{{"type", "Polygon"}, {"coordinates", Json::array({Json::array({
+        Json::array({0, 89}), Json::array({10, 89}), Json::array({0, 90}), Json::array({0, 89})
+    })})}};
+    const auto imp_raw_pole_fine = g::geometry_from_geojson(raw_pole_fine, 1.0);
+    check(bool(g::validate_geometry(imp_raw_pole_fine)) &&
+          g::PreparedGeometry(imp_raw_pole_fine).locate(p(89.5, 5)) == g::PointLocation::inside,
+          "F-NFT-04 raw GeoJSON pole meridian snaps cleanly at 1m tolerance");
+
+    // F-NFT-04: Cumulative (parts, rings, vertices) caps enforced globally across collections/MultiPolygon.
+    auto rect_ring = [](double south, double west, double size) {
+        return Json::array({
+            Json::array({west, south}), Json::array({west + size, south}),
+            Json::array({west + size, south + size}), Json::array({west, south + size}),
+            Json::array({west, south})
+        });
+    };
+
+    // 1. Cumulative parts > 16 across FeatureCollection of two 9-part MultiPolygons.
+    Json mp_a = Json::array(), mp_b = Json::array();
+    for (int i = 0; i < 9; ++i) {
+        mp_a.push_back(Json::array({rect_ring(10.0 + i * 2.0, 10.0, 0.5)}));
+        mp_b.push_back(Json::array({rect_ring(10.0 + i * 2.0, 20.0, 0.5)}));
+    }
+    const Json fc_too_many_parts{{"type", "FeatureCollection"}, {"features", Json::array({
+        Json{{"type", "Feature"}, {"geometry", Json{{"type", "MultiPolygon"}, {"coordinates", mp_a}}}},
+        Json{{"type", "Feature"}, {"geometry", Json{{"type", "MultiPolygon"}, {"coordinates", mp_b}}}}
+    })}};
+    rejected = false;
+    try { (void)g::geometry_from_geojson(fc_too_many_parts, 1000.0); }
+    catch (const g::GeometryError& err) { rejected = (err.issue.code == "part_count"); }
+    check(rejected, "F-NFT-04 cumulative part count > 16 across FeatureCollection rejected");
+
+    // 2. Cumulative rings > 64 across MultiPolygon (13 parts x 5 rings = 65 > 64).
+    Json mp_too_many_rings = Json::array();
+    for (int p_idx = 0; p_idx < 13; ++p_idx) {
+        const double base_lat = -50.0 + p_idx * 4.0;
+        Json poly = Json::array({rect_ring(base_lat, 0.0, 2.0)});
+        for (int h = 0; h < 4; ++h) {
+            poly.push_back(rect_ring(base_lat + 0.1 + 0.4 * h, 0.2, 0.2));
+        }
+        mp_too_many_rings.push_back(std::move(poly));
+    }
+    const Json too_many_rings_gj{{"type", "MultiPolygon"}, {"coordinates", mp_too_many_rings}};
+    rejected = false;
+    try { (void)g::geometry_from_geojson(too_many_rings_gj, 1000.0); }
+    catch (const g::GeometryError& err) { rejected = (err.issue.code == "ring_count"); }
+    check(rejected, "F-NFT-04 cumulative ring count > 64 across MultiPolygon rejected");
+
+    // 3. Cumulative vertices > 256 across FeatureCollection of two 140-vertex Polygons.
+    auto make_circle_ring_gj = [](double clat, double clon, size_t n) {
+        Json ring = Json::array();
+        const double pi_val = std::acos(-1.0);
+        for (size_t i = 0; i < n; ++i) {
+            const double angle = 2.0 * pi_val * static_cast<double>(i) / static_cast<double>(n);
+            ring.push_back(Json::array({clon + 0.2 * std::cos(angle), clat + 0.2 * std::sin(angle)}));
+        }
+        ring.push_back(ring.front());
+        return ring;
+    };
+    const Json fc_too_many_verts{{"type", "FeatureCollection"}, {"features", Json::array({
+        Json{{"type", "Feature"}, {"geometry", Json{{"type", "Polygon"}, {"coordinates", Json::array({make_circle_ring_gj(10.0, 10.0, 140)})}}}},
+        Json{{"type", "Feature"}, {"geometry", Json{{"type", "Polygon"}, {"coordinates", Json::array({make_circle_ring_gj(20.0, 20.0, 140)})}}}}
+    })}};
+    rejected = false;
+    try { (void)g::geometry_from_geojson(fc_too_many_verts, 1000.0); }
+    catch (const g::GeometryError& err) {
+        rejected = (err.issue.code == "import_resolution" || err.issue.code == "vertex_limit");
+    }
+    check(rejected, "F-NFT-04 cumulative vertex count > 256 across FeatureCollection rejected");
+}
 }
 int main(int argc,char** argv) {
     try {
@@ -442,6 +866,8 @@ int main(int argc,char** argv) {
         distances();metrics_and_canonicalization();topology_and_complex_parts();geojson();geometry_limits_and_metrics();
         codec_diagnostics_and_rounding();global_and_rounding();grid();registry_and_pol();
         security_audit_geodesy_regressions();
+        wave6_geodesy_locate_and_validation();
+        wave6_geojson_polar_and_limits();
         std::cout<<checks<<" geodesy v1 checks passed\n";return 0;
     } catch(const std::exception& error){std::fesetround(FE_TONEAREST);std::cerr<<"Geodesy test failed: "<<error.what()<<'\n';return 1;}
 }

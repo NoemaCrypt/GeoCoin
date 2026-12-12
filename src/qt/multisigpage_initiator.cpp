@@ -135,6 +135,13 @@ void MultisigPage::onCreateAndSignMultisig()
     // Применяем текущую тему приложения.
     GUIUtil::applyDialogStyle(&keyDialog);
 
+    struct LineEditScrubber {
+        QLineEdit* edit;
+        ~LineEditScrubber() {
+            GUIUtil::scrubLineEdit(edit);
+        }
+    } manualKeyScrubber{manualKeyEdit};
+
     if (keyDialog.exec() != QDialog::Accepted) {
         logInfo(tr("Creation cancelled user"));
         return;
@@ -193,7 +200,10 @@ void MultisigPage::onCreateAndSignMultisig()
 
     } else {
         // Вручную
-        privateKeyHex = manualKeyEdit->text().trimmed();
+        QString rawManualKey = manualKeyEdit->text();
+        GUIUtil::ScopedQStringCleanser rawManualKeyCleanser(rawManualKey);
+        GUIUtil::scrubLineEdit(manualKeyEdit);
+        privateKeyHex = rawManualKey.trimmed();
         logInfo(tr("Used key entered manually"));
     }
 

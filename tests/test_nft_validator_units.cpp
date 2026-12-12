@@ -4,14 +4,54 @@
 #include "geocoin/nft/geodesy.hpp"
 #include "geocoin/nft/nft_validator.hpp"
 #include "geocoin/utils/varint.hpp"
+#include "../src/geocoin/nft/geometry_index.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <iostream>
 #include <limits>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+namespace geocoin::nft {
+struct GeometryIndexTestAccess {
+    static size_t all_memberships_size(const GeometryIndex& idx) { return idx.all_.memberships.size(); }
+    static bool all_memberships_contains(const GeometryIndex& idx, const Hash256& id) {
+        return idx.all_.memberships.contains(id);
+    }
+    static bool all_global_contains(const GeometryIndex& idx, const Hash256& id) {
+        return idx.all_.global.contains(id);
+    }
+    static size_t all_cells_size(const GeometryIndex& idx) { return idx.all_.cells.size(); }
+
+    static size_t cadastral_memberships_size(const GeometryIndex& idx) {
+        return idx.cadastral_.memberships.size();
+    }
+    static bool cadastral_memberships_contains(const GeometryIndex& idx, const Hash256& id) {
+        return idx.cadastral_.memberships.contains(id);
+    }
+    static bool cadastral_global_contains(const GeometryIndex& idx, const Hash256& id) {
+        return idx.cadastral_.global.contains(id);
+    }
+    static size_t cadastral_cells_size(const GeometryIndex& idx) { return idx.cadastral_.cells.size(); }
+};
+
+struct NFTRegistryTestAccess {
+    static size_t owner_nfts_bucket_count(const NFTRegistryImpl& reg) { return reg.owner_nfts_.size(); }
+    static bool owner_nfts_has_key(const NFTRegistryImpl& reg, const Address& owner) {
+        return reg.owner_nfts_.find(owner.str()) != reg.owner_nfts_.end();
+    }
+    static size_t tag_index_bucket_count(const NFTRegistryImpl& reg) { return reg.tag_index_.size(); }
+    static bool tag_index_has_key(const NFTRegistryImpl& reg, const std::string& tag) {
+        return reg.tag_index_.find(tag) != reg.tag_index_.end();
+    }
+    static const GeometryIndex& geometry_index(const NFTRegistryImpl& reg) {
+        return *reg.geometry_index_;
+    }
+};
+} // namespace geocoin::nft
 
 namespace {
 
@@ -1387,6 +1427,421 @@ void test_nft_serialization_roundtrips_and_bounds()
     expect(!registry.register_nft(creation), "registry rejects duplicate NFT registration");
 }
 
+void test_creation_fail_fast_before_geometry_and_spatial()
+{
+    struct CountingRegistryView final : public geocoin::nft::NFTRegistryView {
+        std::set<geocoin::Hash256> existing_ids;
+        mutable size_t exists_calls = 0;
+        mutable size_t cadastral_scan_calls = 0;
+        mutable size_t cadastral_candidate_calls = 0;
+        mutable size_t prepared_calls = 0;
+
+        geocoin::Address get_owner(const geocoin::Hash256&) const override { return {}; }
+        geocoin::nft::NFTMetadata get_metadata(const geocoin::Hash256&) const override { return {}; }
+        bool exists(const geocoin::Hash256& id) const override {
+            ++exists_calls;
+            return existing_ids.contains(id);
+        }
+        bool for_each_cadastral(const CadastralVisitor&) const override {
+            ++cadastral_scan_calls;
+            return true;
+        }
+        bool for_each_cadastral_candidate(const geocoin::nft::NFTMetadata&, const CadastralVisitor&) const override {
+            ++cadastral_candidate_calls;
+            return true;
+        }
+        std::shared_ptr<const geocoin::nft::coordinates::PreparedGeometry> prepared_geometry(
+            const geocoin::Hash256&) const override {
+            ++prepared_calls;
+            return {};
+        }
+        void reset_counts() const {
+            exists_calls = 0;
+            cadastral_scan_calls = 0;
+            cadastral_candidate_calls = 0;
+            prepared_calls = 0;
+        }
+    };
+
+    const auto key = make_key(71);
+    const auto other_key = make_key(72);
+
+    // Valid baseline cadastral creation confirms the mock actually observes spatial checks
+    // when all cheap checks pass (non-tautological check).
+    auto valid_meta = make_metadata(500'000);
+    valid_meta.cadastral = make_cadastral(valid_meta, "77:01:0009001:0001");
+    const auto valid_tx = make_creation(valid_meta, key);
+    CountingRegistryView view;
+    expect(geocoin::nft::NFTValidator::validate_nft_creation(valid_tx, view),
+           "F-NFT-02 valid cadastral tx passes against empty counting view");
+    expect(view.exists_calls == 1 && view.cadastral_candidate_calls == 1 && view.cadastral_scan_calls == 0,
+           "F-NFT-02 valid cadastral tx invokes exists and cadastral candidate check");
+
+    // Build an intentionally malformed & expensive cadastral polygon (16 self-intersecting bow-tie parts).
+    auto bad_geom_meta = make_metadata(500'000);
+    bad_geom_meta.cadastral = make_cadastral(bad_geom_meta, "77:01:0009001:0002");
+    bad_geom_meta.geometry.polygons.clear();
+    for (int part = 0; part < 16; ++part) {
+        const int64_t base = static_cast<int64_t>(part) * 2'000'000'000LL;
+        geocoin::nft::coordinates::Polygon poly;
+        poly.exterior = {
+            {base, base},
+            {base + 100'000'000LL, base + 100'000'000LL},
+            {base, base + 100'000'000LL},
+            {base + 100'000'000LL, base}
+        };
+        bad_geom_meta.geometry.polygons.push_back(std::move(poly));
+    }
+    const auto signed_bad_geom = make_creation(bad_geom_meta, key);
+
+    // 1. Invalid signature on a VALID cadastral polygon rejects BEFORE spatial checks
+    // (non-tautological: valid_tx above reaches cadastral_candidate_calls == 1).
+    auto bad_sig_valid = valid_tx;
+    bad_sig_valid.signature = geocoin::crypto::sign_recoverable_message(
+        geocoin::crypto::sha256(bad_sig_valid.serialize_for_signing()), other_key);
+    view.reset_counts();
+    expect(!geocoin::nft::NFTValidator::validate_nft_creation(bad_sig_valid, view),
+           "F-NFT-02 wrong signer rejected on valid cadastral polygon");
+    expect(view.exists_calls == 1 && view.cadastral_candidate_calls == 0 &&
+               view.cadastral_scan_calls == 0 && view.prepared_calls == 0,
+           "F-NFT-02 wrong signer on valid polygon skips spatial checks");
+
+    // 2. Empty and corrupt signatures on a VALID cadastral polygon reject BEFORE spatial checks.
+    auto empty_sig_valid = valid_tx;
+    empty_sig_valid.signature.clear();
+    view.reset_counts();
+    expect(!geocoin::nft::NFTValidator::validate_nft_creation(empty_sig_valid, view),
+           "F-NFT-02 empty signature rejected on valid cadastral polygon");
+    expect(view.exists_calls == 1 && view.cadastral_candidate_calls == 0 &&
+               view.cadastral_scan_calls == 0 && view.prepared_calls == 0,
+           "F-NFT-02 empty signature on valid polygon skips spatial checks");
+
+    auto corrupt_sig_valid = valid_tx;
+    corrupt_sig_valid.signature.assign(65, 0xff);
+    view.reset_counts();
+    expect(!geocoin::nft::NFTValidator::validate_nft_creation(corrupt_sig_valid, view),
+           "F-NFT-02 corrupt signature rejected on valid cadastral polygon");
+    expect(view.exists_calls == 1 && view.cadastral_candidate_calls == 0 &&
+               view.cadastral_scan_calls == 0 && view.prepared_calls == 0,
+           "F-NFT-02 corrupt signature on valid polygon skips spatial checks");
+
+    // Also verify malformed-polygon unauthenticated requests reject after exists() without spatial checks.
+    auto bad_sig_malformed = signed_bad_geom;
+    bad_sig_malformed.signature = geocoin::crypto::sign_recoverable_message(
+        geocoin::crypto::sha256(bad_sig_malformed.serialize_for_signing()), other_key);
+    view.reset_counts();
+    expect(!geocoin::nft::NFTValidator::validate_nft_creation(bad_sig_malformed, view),
+           "F-NFT-02 wrong signer rejected on malformed cadastral polygon");
+    expect(view.exists_calls == 1 && view.cadastral_candidate_calls == 0 &&
+               view.cadastral_scan_calls == 0 && view.prepared_calls == 0,
+           "F-NFT-02 wrong signer on malformed polygon fails after exists without spatial checks");
+
+    auto empty_sig_malformed = signed_bad_geom;
+    empty_sig_malformed.signature.clear();
+    view.reset_counts();
+    expect(!geocoin::nft::NFTValidator::validate_nft_creation(empty_sig_malformed, view),
+           "F-NFT-02 empty signature rejected on malformed cadastral polygon");
+    expect(view.exists_calls == 1 && view.cadastral_candidate_calls == 0 &&
+               view.cadastral_scan_calls == 0 && view.prepared_calls == 0,
+           "F-NFT-02 empty signature on malformed polygon fails after exists without spatial checks");
+
+    // 3. Mismatched nft_id on a VALID cadastral polygon rejects BEFORE signature recovery and spatial checks.
+    auto mismatched_id = valid_tx;
+    mismatched_id.nft_id = hash_from_seed(0xdd);
+    view.reset_counts();
+    expect(!geocoin::nft::NFTValidator::validate_nft_creation(mismatched_id, view),
+           "F-NFT-02 mismatched nft_id rejected on valid cadastral polygon");
+    expect(view.exists_calls == 1 && view.cadastral_candidate_calls == 0 &&
+               view.cadastral_scan_calls == 0 && view.prepared_calls == 0,
+           "F-NFT-02 mismatched nft_id skips spatial checks");
+
+    // 4. Existing nft_id rejects BEFORE calculate_hash(), signature recovery, and geometry/spatial checks.
+    view.existing_ids.insert(signed_bad_geom.nft_id);
+    view.reset_counts();
+    expect(!geocoin::nft::NFTValidator::validate_nft_creation(signed_bad_geom, view),
+           "F-NFT-02 existing nft_id rejected immediately on malformed polygon");
+    expect(view.exists_calls == 1 && view.cadastral_candidate_calls == 0 &&
+               view.cadastral_scan_calls == 0 && view.prepared_calls == 0,
+           "F-NFT-02 existing nft_id fails fast before geometry/spatial checks");
+    view.existing_ids.clear();
+
+    // 5. Cheap format/policy errors on properly hashed & signed VALID cadastral transactions
+    // reject BEFORE even querying registry.exists() or geometry/spatial checks.
+    auto bad_hash_meta = make_metadata(500'000);
+    bad_hash_meta.cadastral = make_cadastral(bad_hash_meta, "77:01:0009001:0003");
+    bad_hash_meta.content_hash = "not-sha256";
+    const auto bad_hash = make_creation(bad_hash_meta, key);
+    view.existing_ids.insert(bad_hash.nft_id);
+    view.reset_counts();
+    expect(!geocoin::nft::NFTValidator::validate_nft_creation(bad_hash, view),
+           "F-NFT-02 invalid content_hash rejected on valid signed cadastral tx");
+    expect(view.exists_calls == 0 && view.cadastral_candidate_calls == 0 &&
+               view.cadastral_scan_calls == 0 && view.prepared_calls == 0,
+           "F-NFT-02 invalid content_hash fails before registry/geometry checks");
+    view.existing_ids.clear();
+
+    auto empty_cad_meta = make_metadata(500'000);
+    empty_cad_meta.cadastral = make_cadastral(empty_cad_meta, "");
+    const auto empty_cad_num = make_creation(empty_cad_meta, key);
+    view.existing_ids.insert(empty_cad_num.nft_id);
+    view.reset_counts();
+    expect(!geocoin::nft::NFTValidator::validate_nft_creation(empty_cad_num, view),
+           "F-NFT-02 empty cadastral number rejected on valid signed cadastral tx");
+    expect(view.exists_calls == 0 && view.cadastral_candidate_calls == 0 &&
+               view.cadastral_scan_calls == 0 && view.prepared_calls == 0,
+           "F-NFT-02 empty cadastral number fails before registry/geometry checks");
+    view.existing_ids.clear();
+
+    auto zero_area_meta = make_metadata(500'000);
+    zero_area_meta.cadastral = make_cadastral(zero_area_meta, "77:01:0009001:0004");
+    zero_area_meta.cadastral->area_sqcm_official = 0;
+    const auto zero_area = make_creation(zero_area_meta, key);
+    view.existing_ids.insert(zero_area.nft_id);
+    view.reset_counts();
+    expect(!geocoin::nft::NFTValidator::validate_nft_creation(zero_area, view),
+           "F-NFT-02 zero official cadastral area rejected on valid signed cadastral tx");
+    expect(view.exists_calls == 0 && view.cadastral_candidate_calls == 0 &&
+               view.cadastral_scan_calls == 0 && view.prepared_calls == 0,
+           "F-NFT-02 zero official cadastral area fails before registry/geometry checks");
+    view.existing_ids.clear();
+
+    auto with_pol = valid_tx;
+    with_pol.pol_data = geocoin::nft::ProofOfLocationData{
+        50'000'000, 50'000'000, with_pol.metadata.created_at * 1000ULL, 100,
+        static_cast<uint8_t>(geocoin::nft::PoLSourceType::GPS_NATIVE)
+    };
+    sign_creation(with_pol, key);
+    view.existing_ids.insert(with_pol.nft_id);
+    view.reset_counts();
+    expect(!geocoin::nft::NFTValidator::validate_nft_creation(with_pol, view),
+           "F-NFT-02 PoL rejected while disabled on valid signed cadastral tx");
+    expect(view.exists_calls == 0 && view.cadastral_candidate_calls == 0 &&
+               view.cadastral_scan_calls == 0 && view.prepared_calls == 0,
+           "F-NFT-02 PoL disabled check fails before registry/geometry checks");
+    view.existing_ids.clear();
+
+    // 6. Valid signature + invalid polygon still rejects cleanly at is_valid_polygon() before spatial lookup.
+    view.reset_counts();
+    expect(!geocoin::nft::NFTValidator::validate_nft_creation(signed_bad_geom, view),
+           "F-NFT-02 authenticated malformed polygon rejected at polygon validation");
+    expect(view.exists_calls == 1 && view.cadastral_candidate_calls == 0 &&
+               view.cadastral_scan_calls == 0 && view.prepared_calls == 0,
+           "F-NFT-02 polygon validation rejects before cadastral spatial check");
+
+    // 7. validate_proof_of_location() cheap-check rejections (stale/future timestamp, created_at overflow,
+    // invalid accuracy/source) reject cleanly even when given malformed or empty polygons.
+    auto empty_geom_meta = make_metadata(500'000);
+    empty_geom_meta.geometry.polygons.clear();
+    const geocoin::nft::ProofOfLocationData base_pol{
+        0, 0, bad_geom_meta.created_at * 1000ULL, 100,
+        static_cast<uint8_t>(geocoin::nft::PoLSourceType::GPS_NATIVE)
+    };
+    auto future_pol = base_pol;
+    future_pol.timestamp_ms = bad_geom_meta.created_at * 1000ULL + 1;
+    expect(!geocoin::nft::NFTValidator::validate_proof_of_location(future_pol, bad_geom_meta),
+           "F-NFT-02 validate_proof_of_location rejects future timestamp on malformed polygon");
+    expect(!geocoin::nft::NFTValidator::validate_proof_of_location(future_pol, empty_geom_meta),
+           "F-NFT-02 validate_proof_of_location rejects future timestamp on empty polygon");
+
+    auto stale_pol = base_pol;
+    stale_pol.timestamp_ms = bad_geom_meta.created_at * 1000ULL - 3'600'001ULL;
+    expect(!geocoin::nft::NFTValidator::validate_proof_of_location(stale_pol, bad_geom_meta),
+           "F-NFT-02 validate_proof_of_location rejects stale timestamp on malformed polygon");
+    expect(!geocoin::nft::NFTValidator::validate_proof_of_location(stale_pol, empty_geom_meta),
+           "F-NFT-02 validate_proof_of_location rejects stale timestamp on empty polygon");
+
+    auto overflow_bad_geom = bad_geom_meta;
+    overflow_bad_geom.created_at = (std::numeric_limits<uint64_t>::max)() / 1000ULL + 1;
+    expect(!geocoin::nft::NFTValidator::validate_proof_of_location(base_pol, overflow_bad_geom),
+           "F-NFT-02 validate_proof_of_location rejects created_at overflow on malformed polygon");
+
+    auto overflow_empty_geom = empty_geom_meta;
+    overflow_empty_geom.created_at = (std::numeric_limits<uint64_t>::max)() / 1000ULL + 1;
+    expect(!geocoin::nft::NFTValidator::validate_proof_of_location(base_pol, overflow_empty_geom),
+           "F-NFT-02 validate_proof_of_location rejects created_at overflow on empty polygon");
+}
+
+void test_geometry_index_isolation_and_owner_cleanup()
+{
+    using IdxAccess = geocoin::nft::GeometryIndexTestAccess;
+    using RegAccess = geocoin::nft::NFTRegistryTestAccess;
+
+    auto make_sq = [](double lat, double lon, double sz) {
+        auto pt = [](double la, double lo) -> geocoin::nft::coordinates::Point {
+            return {static_cast<int64_t>(std::llround(la * 1e9)),
+                    static_cast<int64_t>(std::llround(lo * 1e9))};
+        };
+        geocoin::nft::coordinates::Geometry g;
+        g.polygons.front().exterior = {pt(lat, lon), pt(lat, lon + sz), pt(lat + sz, lon + sz), pt(lat + sz, lon)};
+        return g;
+    };
+
+    // 1. Dedicated cadastral spatial grid isolation & no empty memberships_ entries for global items.
+    geocoin::nft::GeometryIndex index;
+    const auto tile_geom = make_sq(10.1, 20.1, 0.05);
+    const auto tile_boxes = geocoin::nft::coordinates::geometry_boxes(tile_geom);
+    // Global geometry: perimeter > 2,000,000 m -> radius_boxes returns full-world box -> >4096 tiles -> global.
+    const auto global_geom = make_sq(-20.0, -20.0, 40.0);
+
+    const auto global_non_cad = hash_from_seed(0xa1);
+    const auto global_cad = hash_from_seed(0xa2);
+    index.insert(global_non_cad, global_geom, false);
+    expect(IdxAccess::all_global_contains(index, global_non_cad),
+           "F-NFT-05 global non-cadastral item stored in all_.global");
+    expect(!IdxAccess::all_memberships_contains(index, global_non_cad) &&
+               IdxAccess::all_memberships_size(index) == 0,
+           "F-NFT-05 global non-cadastral insert must not create empty memberships_ entry");
+    expect(!IdxAccess::cadastral_global_contains(index, global_non_cad) &&
+               IdxAccess::cadastral_memberships_size(index) == 0,
+           "F-NFT-05 non-cadastral global item excluded from cadastral grid");
+
+    index.insert(global_cad, global_geom, true);
+    expect(IdxAccess::all_global_contains(index, global_cad) &&
+               IdxAccess::cadastral_global_contains(index, global_cad),
+           "F-NFT-05 global cadastral item stored in both global sets");
+    expect(!IdxAccess::all_memberships_contains(index, global_cad) &&
+               !IdxAccess::cadastral_memberships_contains(index, global_cad) &&
+               IdxAccess::all_memberships_size(index) == 0 &&
+               IdxAccess::cadastral_memberships_size(index) == 0,
+           "F-NFT-05 global cadastral insert must not create empty memberships_ entries");
+
+    // Empty geometry must also not create empty memberships_ entries.
+    geocoin::nft::coordinates::Geometry empty_geom;
+    empty_geom.polygons.clear();
+    const auto empty_id = hash_from_seed(0xa3);
+    index.insert(empty_id, empty_geom, true);
+    expect(!IdxAccess::all_memberships_contains(index, empty_id) &&
+               !IdxAccess::cadastral_memberships_contains(index, empty_id),
+           "F-NFT-05 empty geometry insert does not create empty memberships_ entries");
+
+    // Insert 50 local non-cadastral NFTs and 1 local cadastral NFT into the exact same 1x1 deg tile.
+    for (uint8_t i = 0; i < 50; ++i) {
+        geocoin::Hash256 id{};
+        id[0] = 0xb0;
+        id[1] = i;
+        index.insert(id, make_sq(10.1 + 0.001 * i, 20.1, 0.01), false);
+    }
+    const auto local_cad = hash_from_seed(0xc1);
+    index.insert(local_cad, tile_geom, true);
+
+    const auto all_cands = index.candidates(tile_boxes);
+    const auto cad_cands = index.cadastral_candidates(tile_boxes);
+    expect(all_cands.size() == 53,
+           "F-NFT-05 candidates() returns all 50 local non-cadastral + 1 local cadastral + 2 global items");
+    expect(cad_cands.size() == 2 && cad_cands.contains(local_cad) && cad_cands.contains(global_cad),
+           "F-NFT-05 cadastral_candidates() returns ONLY cadastral items and excludes all non-cadastral items");
+
+    // Erase global and local cadastral entries cleanly.
+    index.erase(global_cad);
+    index.erase(local_cad);
+    expect(index.cadastral_candidates(tile_boxes).empty() &&
+               IdxAccess::cadastral_memberships_size(index) == 0 &&
+               IdxAccess::cadastral_cells_size(index) == 0,
+           "F-NFT-05 erasing cadastral items empties cadastral grid completely");
+    expect(index.candidates(tile_boxes).size() == 51,
+           "F-NFT-05 erasing cadastral items leaves non-cadastral items intact in all_ grid");
+    index.erase(global_non_cad);
+    expect(!IdxAccess::all_global_contains(index, global_non_cad),
+           "F-NFT-05 erasing global non-cadastral item removes it from all_.global");
+
+    // 2. End-to-end NFTRegistryImpl isolation & transfer_nft/burn_nft empty bucket cleanup.
+    geocoin::nft::NFTRegistryImpl registry;
+    const auto owner1_key = make_key(81);
+    const auto owner2_key = make_key(82);
+    const geocoin::Address owner1 = address_from_key(owner1_key);
+    const geocoin::Address owner2 = address_from_key(owner2_key);
+
+    // Register 20 non-cadastral NFTs in the same tile as 1 cadastral NFT.
+    for (int i = 0; i < 20; ++i) {
+        auto m = make_metadata(i * 100);
+        m.name = "Ordinary " + std::to_string(i);
+        m.tags = {"ordinary"};
+        auto tx = make_creation(m, owner1_key);
+        expect(registry.register_nft(tx), "F-NFT-05 register ordinary NFT");
+    }
+    auto cad_meta = make_metadata(5000);
+    cad_meta.name = "Cadastral Parcel";
+    cad_meta.tags = {"cadastral-only"};
+    cad_meta.cadastral = make_cadastral(cad_meta, "77:01:0009002:0001");
+    auto cad_tx = make_creation(cad_meta, owner2_key);
+    expect(registry.register_nft(cad_tx), "F-NFT-05 register cadastral NFT");
+
+    // Query cadastral candidates directly in the registry's GeometryIndex: only the 1 cadastral NFT is returned.
+    const auto reg_cad_ids = RegAccess::geometry_index(registry).cadastral_candidates(
+        geocoin::nft::coordinates::geometry_boxes(cad_meta.geometry));
+    expect(reg_cad_ids.size() == 1 && reg_cad_ids.contains(cad_tx.nft_id),
+           "F-NFT-05 registry GeometryIndex isolates cadastral candidates from 20 co-located ordinary NFTs");
+
+    size_t visited = 0;
+    expect(registry.for_each_cadastral_candidate(cad_meta, [&](const geocoin::Hash256& id, const auto&) {
+        ++visited;
+        return id == cad_tx.nft_id;
+    }) && visited == 1, "F-NFT-05 for_each_cadastral_candidate visits only the 1 cadastral parcel");
+
+    // 3. transfer_nft() and burn_nft() erase empty owner_nfts_ (and tag_index_) buckets without operator[] insertion.
+    geocoin::nft::NFTRegistryImpl cleanup_reg;
+    auto m1 = make_metadata(100'000);
+    m1.name = "Owned 1";
+    m1.tags = {"tag-only-1", "tag-shared"};
+    auto tx1 = make_creation(m1, owner1_key);
+
+    auto m2 = make_metadata(300'000);
+    m2.name = "Owned 2";
+    m2.tags = {"tag-shared"};
+    auto tx2 = make_creation(m2, owner1_key);
+
+    expect(cleanup_reg.register_nft(tx1) && cleanup_reg.register_nft(tx2),
+           "F-NFT-05 register two NFTs for owner cleanup test");
+    expect(RegAccess::owner_nfts_bucket_count(cleanup_reg) == 1 &&
+               RegAccess::owner_nfts_has_key(cleanup_reg, owner1),
+           "F-NFT-05 single owner bucket exists initially");
+
+    // Transfer first NFT: owner1 still has tx2, owner2 gets tx1.
+    expect(cleanup_reg.transfer_nft(tx1.nft_id, owner2), "F-NFT-05 transfer first NFT");
+    expect(RegAccess::owner_nfts_bucket_count(cleanup_reg) == 2 &&
+               RegAccess::owner_nfts_has_key(cleanup_reg, owner1) &&
+               RegAccess::owner_nfts_has_key(cleanup_reg, owner2),
+           "F-NFT-05 both owner buckets exist while both hold NFTs");
+
+    // Transfer second NFT: owner1 now holds zero NFTs -> owner1 bucket MUST be erased!
+    expect(cleanup_reg.transfer_nft(tx2.nft_id, owner2), "F-NFT-05 transfer last NFT off owner1");
+    expect(!RegAccess::owner_nfts_has_key(cleanup_reg, owner1) &&
+               RegAccess::owner_nfts_bucket_count(cleanup_reg) == 1 &&
+               RegAccess::owner_nfts_has_key(cleanup_reg, owner2),
+           "F-NFT-05 transfer_nft erases empty old-owner bucket from owner_nfts_");
+    expect(cleanup_reg.get_owned_nfts(owner1).empty() &&
+               cleanup_reg.get_owned_nfts(owner2).size() == 2,
+           "F-NFT-05 get_owned_nfts reflects transfer accurately");
+
+    // Self-transfer preserves owner2 cleanly.
+    expect(cleanup_reg.transfer_nft(tx1.nft_id, owner2), "F-NFT-05 self-transfer succeeds");
+    expect(cleanup_reg.get_owned_nfts(owner2).size() == 2 &&
+               RegAccess::owner_nfts_bucket_count(cleanup_reg) == 1,
+           "F-NFT-05 self-transfer keeps single owner bucket");
+
+    // Burn tx1: owner2 still has tx2; unique tag "tag-only-1" must be erased, "tag-shared" remains.
+    expect(cleanup_reg.burn_nft(tx1.nft_id), "F-NFT-05 burn first NFT");
+    expect(RegAccess::owner_nfts_has_key(cleanup_reg, owner2) &&
+               !RegAccess::tag_index_has_key(cleanup_reg, "tag-only-1") &&
+               RegAccess::tag_index_has_key(cleanup_reg, "tag-shared"),
+           "F-NFT-05 burn_nft erases empty tag bucket while retaining active buckets");
+
+    // Burn tx2: owner2 now holds zero NFTs -> owner2 bucket and last tag bucket MUST be erased!
+    expect(cleanup_reg.burn_nft(tx2.nft_id), "F-NFT-05 burn last NFT");
+    expect(!RegAccess::owner_nfts_has_key(cleanup_reg, owner2) &&
+               RegAccess::owner_nfts_bucket_count(cleanup_reg) == 0 &&
+               RegAccess::tag_index_bucket_count(cleanup_reg) == 0,
+           "F-NFT-05 burn_nft erases empty owner and tag buckets completely");
+
+    // Missing transfer/burn must not insert empty buckets via operator[].
+    expect(!cleanup_reg.transfer_nft(hash_from_seed(0xef), owner1) &&
+               !cleanup_reg.burn_nft(hash_from_seed(0xef)),
+           "F-NFT-05 missing transfer/burn return false");
+    expect(RegAccess::owner_nfts_bucket_count(cleanup_reg) == 0 &&
+               RegAccess::tag_index_bucket_count(cleanup_reg) == 0,
+           "F-NFT-05 failed transfer/burn do not create phantom buckets");
+}
+
 } // namespace
 
 int main()
@@ -1401,6 +1856,8 @@ int main()
         test_registry_indexes_without_sorted_assumption();
         test_registry_index_integrity_across_updates();
         test_nft_serialization_roundtrips_and_bounds();
+        test_creation_fail_fast_before_geometry_and_spatial();
+        test_geometry_index_isolation_and_owner_cleanup();
         std::cout << "NFT validator unit tests passed\n";
         return 0;
     } catch (const std::exception& ex) {

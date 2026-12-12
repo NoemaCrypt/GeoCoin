@@ -83,7 +83,8 @@ bool SidechainReadView::get_utxo(const Hash256& hash, uint32_t vout, UTXO& out) 
 
 bool prepare_sidechain_transition(
     const SidechainReadView& base_state, const core::Transaction& tx, Height height,
-    SidechainTransition& out, std::optional<Amount> collected_input
+    SidechainTransition& out, std::optional<Amount> collected_input,
+    consensus::ValidationState* validation
 ) {
     const SidechainReadView state =
         base_state.with_hardening(consensus::is_transaction_hardening_active(height));
@@ -92,7 +93,7 @@ bool prepare_sidechain_transition(
         if (tx.type == core::TransactionType::LOCK_DEPOSIT) {
             Amount input = collected_input.value_or(0);
             if (state.has_sidechain_deposit_key(tx.sidechain_id) ||
-                (!collected_input && !sum_existing_input_values(state, tx, input)) ||
+                (!collected_input && !sum_existing_input_values(state, tx, height, input, validation)) ||
                 !lock_covers_deposit(tx, input)) return false;
             SidechainDeposit deposit;
             deposit.owner = tx.sidechain_owner;
@@ -112,7 +113,7 @@ bool prepare_sidechain_transition(
             bool financial = false;
             Amount limit = 0, amount = 0, input = collected_input.value_or(0);
             if (!top_up_registry_ok(state, tx, deposit, registry, financial, limit) ||
-                (!collected_input && !sum_existing_input_values(state, tx, input)) ||
+                (!collected_input && !sum_existing_input_values(state, tx, height, input, validation)) ||
                 !top_up_covers_deposit(tx, input, deposit.amount, amount)) return false;
             deposit.amount = amount;
             next.deposits[tx.sidechain_id] = std::move(deposit);

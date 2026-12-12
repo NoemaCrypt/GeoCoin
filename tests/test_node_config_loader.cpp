@@ -1,4 +1,5 @@
 #include "geocoin/node/node_config_loader.hpp"
+#include "geocoin/consensus/consensus.hpp"
 #include "geocoin/node/cpu_topology.hpp"
 #include "geocoin/node/node_key.hpp"
 #include "geocoin/node/node.hpp"
@@ -15,7 +16,9 @@
 #include <utility>
 #include <vector>
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#include "geocoin/utils/windows_secure_file.hpp"
+#else
 #include <sys/stat.h>
 #endif
 
@@ -40,6 +43,34 @@ void test_pruned_retention_required() {
     std::string error;
     check(!node::validate_node_config(config, error), "zero pruned retention is rejected");
     check(error.find("pruned-blocks") != std::string::npos, "retention error mentions pruned-blocks");
+
+    // F-NODE-02: deleting old blocks requires retention >= MAX_REORG_DEPTH + 1 (145),
+    // while keeping old blocks allows small retention values for API/tests.
+    constexpr Height kMinDeleteRetention = consensus::params::MAX_REORG_DEPTH + 1;
+    config.pruned_delete_old_blocks = true;
+    config.pruned_block_retention = kMinDeleteRetention - 1;
+    error.clear();
+    check(!node::validate_node_config(config, error),
+          "F-NODE-02 pruned retention below MAX_REORG_DEPTH + 1 is rejected when deleting old blocks");
+    check(error.find("pruned-blocks") != std::string::npos &&
+              error.find(std::to_string(kMinDeleteRetention)) != std::string::npos,
+          "F-NODE-02 retention error reports minimum retention");
+
+    config.pruned_block_retention = 10;
+    error.clear();
+    check(!node::validate_node_config(config, error),
+          "F-NODE-02 tiny pruned retention is rejected when deleting old blocks");
+
+    config.pruned_block_retention = kMinDeleteRetention;
+    error.clear();
+    check(node::validate_node_config(config, error),
+          "F-NODE-02 pruned retention equal to MAX_REORG_DEPTH + 1 is accepted");
+
+    config.pruned_delete_old_blocks = false;
+    config.pruned_block_retention = 10;
+    error.clear();
+    check(node::validate_node_config(config, error),
+          "F-NODE-02 small pruned retention remains accepted when pruned_delete_old_blocks is false");
 }
 
 void test_pruned_archive_conflict() {
@@ -596,6 +627,21 @@ void test_node_key_secure_lifecycle() {
     }
     check(symlink_threw, "node key symlink is rejected");
     std::filesystem::remove_all(symlink_root, ec);
+
+    // F-NODE-07: FIFO/named-pipe at node.key must fail immediately (O_NONBLOCK) without hanging.
+    const auto fifo_root = std::filesystem::temp_directory_path() /
+        ("geocoin-node-key-fifo-" + suffix);
+    std::filesystem::create_directories(fifo_root, ec);
+    const auto fifo_key = fifo_root / "node.key";
+    check(::mkfifo(fifo_key.c_str(), 0600) == 0, "node key FIFO fixture is created");
+    bool fifo_threw = false;
+    try {
+        (void)node::load_or_create_node_key(fifo_root);
+    } catch (const std::runtime_error&) {
+        fifo_threw = true;
+    }
+    check(fifo_threw, "F-NODE-07 FIFO node.key is rejected immediately without blocking");
+    std::filesystem::remove_all(fifo_root, ec);
 #endif
 }
 
@@ -612,7 +658,33 @@ void test_secret_file_security() {
         std::ofstream out(secret_path, std::ios::binary | std::ios::trunc);
         out << "unit-secret\n";
     }
-#if !defined(_WIN32)
+#if defined(_WIN32)
+    bool inherited_threw = false;
+    try {
+        (void)utils::read_secret_file(secret_path, "test secret");
+    } catch (const std::runtime_error&) {
+        inherited_threw = true;
+    }
+    check(inherited_threw, "secret file with inherited Windows ACEs is rejected");
+
+    {
+        utils::ScopedWindowsHandle handle(::CreateFileW(
+            secret_path.c_str(),
+            WRITE_DAC,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+            nullptr
+        ));
+        check(handle.get() != INVALID_HANDLE_VALUE,
+              "secret fixture handle is opened for DACL restriction");
+        if (handle.get() != INVALID_HANDLE_VALUE) {
+            check(utils::restrict_file_to_current_user(handle.get()),
+                  "secret fixture permissions are restricted to current user");
+        }
+    }
+#else
     check(::chmod(secret_path.c_str(), 0600) == 0, "secret fixture permissions are restricted");
 #endif
     check(utils::read_secret_file(secret_path, "test secret") == "unit-secret",
@@ -639,6 +711,17 @@ void test_secret_file_security() {
         symlink_threw = true;
     }
     check(symlink_threw, "secret file symlink is rejected");
+
+    // F-NODE-07: FIFO must fail immediately (O_NONBLOCK) without blocking waiting for a writer.
+    const auto fifo_path = root / "rpc.fifo";
+    check(::mkfifo(fifo_path.c_str(), 0600) == 0, "secret FIFO fixture is created");
+    bool fifo_threw = false;
+    try {
+        (void)utils::read_secret_file(fifo_path, "test secret");
+    } catch (const std::runtime_error&) {
+        fifo_threw = true;
+    }
+    check(fifo_threw, "F-NODE-07 FIFO secret path is rejected immediately without blocking");
 #endif
 
     {
@@ -651,8 +734,8 @@ void test_secret_file_security() {
     bool multiline_threw = false;
     try {
         (void)utils::read_secret_file(secret_path, "test secret");
-    } catch (const std::runtime_error&) {
-        multiline_threw = true;
+    } catch (const std::runtime_error& ex) {
+        multiline_threw = std::string(ex.what()).find("one line") != std::string::npos;
     }
     check(multiline_threw, "multi-line secret file is rejected");
     std::filesystem::remove_all(root, ec);

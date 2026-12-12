@@ -29,6 +29,22 @@ struct MempoolHash256Hasher {
     }
 };
 
+struct BatchCheckpointKey {
+    Hash256 sidechain_id{};
+    Height checkpoint_height = 0;
+
+    bool operator==(const BatchCheckpointKey&) const = default;
+};
+
+struct BatchCheckpointKeyHasher {
+    size_t operator()(const BatchCheckpointKey& key) const noexcept {
+        size_t h = MempoolHash256Hasher{}(key.sidechain_id);
+        const size_t height_hash = std::hash<Height>{}(key.checkpoint_height);
+        h ^= height_hash + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+        return h;
+    }
+};
+
 /**
  * @brief Информация о транзакции в mempool
  */
@@ -328,6 +344,7 @@ private:
     std::unordered_map<Hash256, size_t, MempoolHash256Hasher> pending_sidechain_txs_by_id_;
     std::unordered_map<Hash256, size_t, MempoolHash256Hasher> pending_committee_updates_by_id_;
     std::unordered_map<Hash256, Amount, MempoolHash256Hasher> pending_sidechain_fees_by_id_;
+    std::unordered_set<BatchCheckpointKey, BatchCheckpointKeyHasher> pending_batch_checkpoint_keys_;
 
     size_t max_size_;                           // Максимальный размер в байтах
     size_t current_size_;                       // Текущий размер в байтах

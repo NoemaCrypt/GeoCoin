@@ -1,6 +1,7 @@
 #include "geocoin/node/node.hpp"
 
 #include "geocoin/node/node_status_utils.hpp"
+#include "geocoin/storage/read_status.hpp"
 #include "geocoin/utils/metrics.hpp"
 
 #include <algorithm>
@@ -154,16 +155,27 @@ bool Node::is_initial_block_download() const {
     }
 
     // IBD если последний блок старше 24 часов И мы отстаем от пиров.
-    core::Block tip_block;
-    if (blockchain_->get_block_by_height(our_height, tip_block)) {
-        uint64_t now = std::chrono::duration_cast<std::chrono::seconds>(
-            std::chrono::system_clock::now().time_since_epoch()
-        ).count();
+    if (running_.load(std::memory_order_acquire) && block_storage_ && block_storage_->is_open()) {
+        core::Block tip_block;
+        bool has_tip_block = false;
+        try {
+            has_tip_block = blockchain_->get_block_by_height(our_height, tip_block);
+        } catch (const storage::ReadError&) {
+            if (!running_.load(std::memory_order_acquire) || !block_storage_->is_open()) {
+                return false;
+            }
+            throw;
+        }
+        if (has_tip_block) {
+            const int64_t now_seconds = std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::system_clock::now().time_since_epoch()
+            ).count();
 
-        if (tip_block.header.timestamp < now - 24 * 60 * 60 &&
-            (sync_stats.status == network::SyncStatus::SYNCING ||
-             detail::is_height_behind(our_height, validated_target))) {
-            return true;
+            if (detail::is_tip_stale_for_ibd(tip_block.header.timestamp, now_seconds) &&
+                (sync_stats.status == network::SyncStatus::SYNCING ||
+                 detail::is_height_behind(our_height, validated_target))) {
+                return true;
+            }
         }
     }
 

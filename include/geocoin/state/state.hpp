@@ -407,6 +407,8 @@ public:
 
     // Есть ли восстановимый derived state (для decision-логики при старте node/blockchain).
     bool has_derived_state_snapshot() const;
+    void rebuild_active_tx_index_from_active_chain();
+    bool revalidate_active_tx_index();
     bool prepare_rebuild();
     bool finish_rebuild();
     bool has_utxo_count_snapshot() const;
@@ -783,7 +785,8 @@ private:
         bool enforce_local_feature_policy,
         std::optional<Height> applying_height = std::nullopt,
         const Hash256* known_txid = nullptr,
-        bool syntax_already_checked = false
+        bool syntax_already_checked = false,
+        consensus::ValidationState* validation = nullptr
     ) const;
 
     struct JournalEntry {
@@ -907,6 +910,15 @@ private:
     // its pair, or internally inconsistent. Blockchain startup must rebuild
     // instead of treating a partial snapshot as authoritative.
     bool derived_state_storage_valid_{true};
+    // False when the persisted active transaction / query index disagreed with
+    // BlockStorage's active chain at attach time. Kept separate from
+    // derived_state_storage_valid_ so active-chain crash recovery can repair
+    // BlockStorage and re-validate the index without forcing a full rebuild.
+    bool active_tx_index_valid_{true};
+    // Transaction IDs belonging to the block currently being applied. When
+    // block_storage_ is null, hide them from get_transaction()/has_active_transaction()
+    // until block application finishes, matching live active_tx_index_ semantics.
+    std::set<Hash256> applying_block_txids_;
     // Runtime apply/revert failures may leave the in-memory view only partly
     // changed. Unlike a malformed startup snapshot, no direct mutation or
     // validation is safe until clear()+active-chain rebuild completes.
@@ -929,7 +941,10 @@ private:
     void load_index_epoch_from_storage();
     void load_delegations_from_storage_();
     bool persist_delegation_(const std::string& txid);
-    bool resolve_angle_commitments_(const std::vector<Hash256>& hashes) const;
+    bool resolve_angle_commitments_(
+        const std::vector<Hash256>& hashes,
+        multisig::AngleCommitmentStore& out_store
+    ) const;
     static std::string generate_index_epoch();
 
     void load_nft_registry_from_storage();
@@ -997,7 +1012,8 @@ private:
     bool validate_nft_transaction_(
         const core::Transaction& tx,
         std::optional<Height> evaluation_height = std::nullopt,
-        bool require_canonical = true
+        bool require_canonical = true,
+        consensus::ValidationState* validation = nullptr
     ) const;
     bool apply_sidechain_transaction_(const core::Transaction& tx, Height height);
     // relay_hardening enables the hardening soft-fork rules before their
@@ -1005,13 +1021,16 @@ private:
     bool validate_sidechain_transaction_(
         const core::Transaction& tx,
         bool relay_hardening = false,
-        std::optional<Height> evaluation_height = std::nullopt
+        std::optional<Height> evaluation_height = std::nullopt,
+        consensus::ValidationState* validation = nullptr
     ) const;
+    bool preflight_card_transaction_(const core::Transaction& tx, Height height) const;
     bool apply_card_transaction_(const core::Transaction& tx, Height height);
     bool validate_card_transaction_(
         const core::Transaction& tx,
         std::optional<Height> evaluation_height = std::nullopt,
-        bool require_canonical = true
+        bool require_canonical = true,
+        consensus::ValidationState* validation = nullptr
     ) const;
     void cache_card_instance_(const CardInstanceEntry& card);
     void erase_card_instance_(const Hash256& uid);
@@ -1032,11 +1051,15 @@ private:
     ) const;
     bool apply_interest_distribution_(const core::Transaction& tx, Height height);
     bool interest_distribution_matches_(const core::Transaction& tx, Height height) const;
-    bool validate_interest_distribution_(const core::Transaction& tx) const;
+    bool validate_interest_distribution_(
+        const core::Transaction& tx,
+        Height evaluation_height
+    ) const;
     bool revert_interest_distribution_(const core::Transaction& tx);
     bool apply_angle_commitment_(const core::Transaction& tx, Height height);
     bool apply_delegation_proof_(const core::Transaction& tx, Height height);
     bool apply_revoke_delegation_(const core::Transaction& tx, Height height);
+    bool preflight_multisig_spend_effects_(const core::Transaction& tx) const;
     bool apply_multisig_spend_effects_(const core::Transaction& tx, Amount total_input);
     bool validate_angle_commitment_(
         const core::Transaction& tx,
@@ -1055,7 +1078,8 @@ private:
     bool validate_multisig_spend_(
         const core::Transaction& tx,
         std::optional<Height> evaluation_height = std::nullopt,
-        bool require_canonical = true
+        bool require_canonical = true,
+        consensus::ValidationState* validation = nullptr
     ) const;
     bool revert_delegation_nonce_(const core::Transaction& tx);
     bool revert_multisig_indexes_(const core::Transaction& tx, const TxUndo& tx_undo);
@@ -1069,7 +1093,8 @@ private:
         const core::Transaction& tx,
         Amount* actual_fee = nullptr,
         std::optional<Height> evaluation_height = std::nullopt,
-        bool require_canonical = true
+        bool require_canonical = true,
+        consensus::ValidationState* validation = nullptr
     ) const;
     bool collect_spendable_inputs_(
         const core::Transaction& tx,
@@ -1095,7 +1120,6 @@ private:
 
     void cache_witness_payload(const Hash256& block_hash, const bytes& payload);
     bool active_tx_record_(const Hash256& txid, storage::ActiveTransactionRecord& record) const;
-    void rebuild_active_tx_index_from_active_chain();
     void persist_active_tx_index_for_block(
         const core::Block& block,
         Height height,

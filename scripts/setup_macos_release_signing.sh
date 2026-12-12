@@ -26,6 +26,12 @@ if [[ -n "$notary_key$notary_key_id$notary_issuer" && ( -z "$notary_key" || -z "
   echo "Set the App Store Connect API key, key ID and issuer together to enable notarization." >&2
   exit 1
 fi
+if [[ "${GITHUB_EVENT_NAME:-}" == "push" && "${GEOCOIN_ALLOW_ADHOC_MACOS_RELEASE:-0}" != "1" && "${GEOCOIN_ALLOW_UNNOTARIZED_MACOS_RELEASE:-0}" != "1" ]]; then
+  if [[ -z "$notary_key" || -z "$notary_key_id" || -z "$notary_issuer" ]]; then
+    echo "Refusing unnotarized macOS release on a tagged release. Configure GEOCOIN_MACOS_NOTARY_KEY_B64, GEOCOIN_MACOS_NOTARY_KEY_ID and GEOCOIN_MACOS_NOTARY_ISSUER or explicitly set GEOCOIN_ALLOW_UNNOTARIZED_MACOS_RELEASE=1." >&2
+    exit 1
+  fi
+fi
 
 umask 077
 temporary="$(mktemp -d "${RUNNER_TEMP:?}/geocoin-signing.XXXXXX")"

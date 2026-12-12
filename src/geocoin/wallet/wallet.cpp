@@ -56,7 +56,9 @@ void Wallet::clear() {
     ++wallet_revision_;
     vault_mode_ = false;
     vault_keys_dirty_ = true;
+    vault_needs_primary_repair_ = false;
     vault_saved_checksum_ = {};
+    vault_saved_revision_ = (std::numeric_limits<uint64_t>::max)();
     wrapped_master_key_.clear();
     encrypted_keys_.clear();
     vault_meta_mac_.clear();

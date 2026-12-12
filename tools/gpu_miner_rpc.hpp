@@ -150,11 +150,18 @@ inline HttpResponse cancellable_http_post(const std::string& url, const std::str
         Socket s = ::socket(address->ai_family, address->ai_socktype, address->ai_protocol);
         if (s == invalid) continue;
         guard.socket = s;
+#ifdef SO_NOSIGPIPE
+        {
+            const int no_sigpipe = 1;
+            (void)::setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe, sizeof(no_sigpipe));
+        }
+#endif
 #ifdef _WIN32
         u_long nonblocking = 1;
         const bool configured = ioctlsocket(s, FIONBIO, &nonblocking) == 0;
 #else
-        const bool configured = fcntl(s, F_SETFL, O_NONBLOCK) == 0;
+        const int fd_flags = fcntl(s, F_GETFL, 0);
+        const bool configured = fd_flags >= 0 && fcntl(s, F_SETFL, fd_flags | O_NONBLOCK) == 0;
 #endif
         if (configured) {
             const int rc = ::connect(s, address->ai_addr, static_cast<int>(address->ai_addrlen));

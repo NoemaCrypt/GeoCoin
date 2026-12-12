@@ -46,7 +46,8 @@
         [self applyLanguage];
 
         __weak GeoCoinOverviewPage* weakSelf = self;
-        [core observeBalances:^(double available, double pending, double immature, double watchOnly) {
+        [core observeBalances:^(int64_t available, int64_t pending, int64_t immature, int64_t watchOnly) {
+            (void)watchOnly;
             [weakSelf updateBalances:available pending:pending immature:immature];
         }];
         [core observeAddress:^(NSString* address) { [weakSelf updateAddress:address]; }];
@@ -230,24 +231,33 @@
     self.connectionsLabel.stringValue = [NSString stringWithFormat:@"%ld", (long)count];
 }
 
-- (void)updateBalances:(double)available pending:(double)pending immature:(double)immature
+- (void)updateBalances:(int64_t)available pending:(int64_t)pending immature:(int64_t)immature
 {
-    NSArray<NSNumber*>* amounts = @[@(available), @(pending), @(immature), @(available + pending + immature)];
-    [self updateLabels:self.balanceValues withAmounts:amounts];
+    [self updateLabels:self.balanceValues available:available pending:pending immature:immature];
     NSArray<NSNumber*>* watch = self.core.watchOnlyBalances;
+    const int64_t watchAvailable = watch.count >= 1 ? watch[0].longLongValue : 0;
+    const int64_t watchPending = watch.count >= 2 ? watch[1].longLongValue : 0;
+    const int64_t watchImmature = watch.count >= 3 ? watch[2].longLongValue : 0;
     self.watchOnlyGroup.hidden = watch.count < 3 ||
-        (watch[0].doubleValue == 0 && watch[1].doubleValue == 0 && watch[2].doubleValue == 0);
+        (watchAvailable == 0 && watchPending == 0 && watchImmature == 0);
     if (!self.watchOnlyGroup.hidden) {
-        [self updateLabels:self.watchOnlyValues withAmounts:@[watch[0], watch[1], watch[2],
-            @([watch[0] doubleValue] + [watch[1] doubleValue] + [watch[2] doubleValue])]];
+        [self updateLabels:self.watchOnlyValues
+                 available:watchAvailable
+                   pending:watchPending
+                  immature:watchImmature];
     }
 }
 
-- (void)updateLabels:(NSArray<NSTextField*>*)labels withAmounts:(NSArray<NSNumber*>*)amounts
+- (void)updateLabels:(NSArray<NSTextField*>*)labels
+           available:(int64_t)available
+             pending:(int64_t)pending
+            immature:(int64_t)immature
 {
-    for (NSUInteger i = 0; i < labels.count; ++i) {
-        labels[i].stringValue = [NSString stringWithFormat:@"%.8f GC", [amounts[i] doubleValue]];
-    }
+    if (labels.count < 4) return;
+    labels[0].stringValue = [self.core formatAmountWithUnit:available];
+    labels[1].stringValue = [self.core formatAmountWithUnit:pending];
+    labels[2].stringValue = [self.core formatAmountWithUnit:immature];
+    labels[3].stringValue = [self.core formatBalanceTotalWithUnit:available pending:pending immature:immature];
 }
 
 - (void)applyTheme

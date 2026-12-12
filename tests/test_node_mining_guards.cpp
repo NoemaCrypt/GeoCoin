@@ -56,6 +56,59 @@ struct BlockchainTestAccess {
         blockchain.chain_active_.set_tip(index_ptr);
         return hash;
     }
+
+    static chain::BlockIndex* append_synthetic_active_block(
+        Blockchain& blockchain,
+        storage::BlockStorage& storage,
+        const Address& miner_address,
+        const Address& foundation_address
+    ) {
+        std::lock_guard lock(blockchain.mutex_);
+        auto* prev = blockchain.chain_active_.tip();
+        const Height next_height = prev ? prev->height + 1 : 0;
+
+        Block block;
+        block.header.version = 1;
+        block.header.prev_block_hash = prev ? prev->get_block_hash() : Hash256{};
+        block.header.timestamp = prev
+            ? static_cast<Timestamp>(prev->get_block_time() + consensus::params::TARGET_BLOCK_TIME)
+            : 1700000000;
+        block.header.bits = consensus::calculate_next_difficulty(prev, block.header.timestamp);
+        block.transactions.push_back(Transaction::create_coinbase(
+            next_height,
+            miner_address,
+            consensus::ProofOfWork::calculate_block_reward(next_height),
+            0,
+            foundation_address
+        ));
+        block.transactions.front().timestamp = block.header.timestamp;
+        block.header.merkle_root = block.calculate_merkle_root();
+        block.header.witness_commitment = block.calculate_witness_commitment();
+
+        int32_t file = 0;
+        uint32_t pos = 0;
+        if (!storage.save_block_with_pos(block, next_height, file, pos, false)) {
+            throw std::runtime_error("append_synthetic_active_block failed to save block");
+        }
+        auto index = std::make_unique<chain::BlockIndex>(block.header);
+        index->hash = block.get_hash();
+        index->prev = prev;
+        index->height = next_height;
+        index->block_pos.file = file;
+        index->block_pos.pos = pos;
+        index->status = chain::BlockStatus::HAVE_DATA | chain::BlockStatus::VALID_TRANSACTIONS;
+        index->chain_work = consensus::calculate_chainwork(prev, block.header.bits);
+        index->build_skip();
+
+        auto* index_ptr = index.get();
+        blockchain.block_index_[index->hash] = std::move(index);
+        consensus::ValidationState vs;
+        if (!blockchain.connect_tip(vs, index_ptr)) {
+            throw std::runtime_error("append_synthetic_active_block failed connect_tip: " +
+                                     vs.get_reject_reason());
+        }
+        return index_ptr;
+    }
 };
 
 } // namespace geocoin::core
@@ -146,6 +199,22 @@ struct NodeTestAccess {
     {
         std::lock_guard<std::mutex> lock(node.mining_control_mutex_);
         return node.mining_threads_.size();
+    }
+
+    static std::shared_ptr<storage::BlockStorage> block_storage(Node& node)
+    {
+        return node.block_storage_;
+    }
+
+    static void set_pruned_retention_for_floor_test(Node& node, Height retention)
+    {
+        std::lock_guard<std::mutex> lock(node.lifecycle_control_mutex_);
+        node.config_.pruned_block_retention = retention;
+    }
+
+    static void run_pruning(Node& node)
+    {
+        node.prune_old_block_bodies_if_needed();
     }
 };
 
@@ -830,6 +899,184 @@ void test_status_hashrate_without_starting_miner()
     }
 }
 
+void test_f_node_10_invalid_mining_address_rejected_without_config_mutation()
+{
+    const auto dir = make_temp_dir("geocoin-fnode10-invalid-mining-addr");
+    std::error_code ec;
+    try {
+        geocoin::wallet::Wallet valid_wallet;
+        expect(valid_wallet.initialize(make_key(0x7a)), "F-NODE-10 valid wallet initializes");
+        const geocoin::Address valid_addr = valid_wallet.get_address();
+
+        // 1. start_mining(threads, invalid_address) rejects WITHOUT mutating config_.
+        {
+            auto config = base_config(dir / "overload");
+            config.network = "degree-load";
+            config.mining_address = valid_addr;
+            config.mining_threads = 1;
+            config.enable_mining = false;
+
+            geocoin::node::Node node(config);
+            expect(node.start(make_key(0x7b)), "F-NODE-10 node starts");
+
+            expect(!node.start_mining(4, geocoin::Address("GEOinvalid-checksum-address")),
+                   "F-NODE-10 start_mining overload rejects invalid address");
+            auto after_invalid = node.get_config();
+            expect(after_invalid.mining_threads == 1 &&
+                       after_invalid.mining_address == valid_addr &&
+                       !after_invalid.enable_mining,
+                   "F-NODE-10 invalid address rejection leaves config_ untouched");
+            expect(!node.is_mining() && !node.get_status().mining_error.empty(),
+                   "F-NODE-10 invalid address rejection does not start workers and records error");
+
+            expect(!node.start_mining(4, geocoin::Address("")),
+                   "F-NODE-10 start_mining overload rejects empty address");
+            auto after_empty = node.get_config();
+            expect(after_empty.mining_threads == 1 &&
+                       after_empty.mining_address == valid_addr &&
+                       !after_empty.enable_mining,
+                   "F-NODE-10 empty address rejection leaves config_ untouched");
+
+            node.stop();
+        }
+
+        // 2. start_mining() with preconfigured invalid address rejects in start_mining_unlocked().
+        {
+            auto config = base_config(dir / "preconfigured");
+            config.network = "degree-load";
+            config.mining_address = geocoin::Address("GEOnot-a-valid-address");
+            config.mining_threads = 1;
+
+            geocoin::node::Node node(config);
+            expect(node.start(make_key(0x7c)), "F-NODE-10 preconfigured node starts");
+            expect(!node.start_mining(),
+                   "F-NODE-10 start_mining_unlocked rejects invalid configured mining address");
+            expect(!node.is_mining() &&
+                       node.get_status().mining_error == "Invalid mining address",
+                   "F-NODE-10 start_mining_unlocked records invalid address error without spawning workers");
+            node.stop();
+        }
+
+        std::filesystem::remove_all(dir, ec);
+    } catch (...) {
+        std::filesystem::remove_all(dir, ec);
+        throw;
+    }
+}
+
+void test_f_node_02_runtime_pruning_floors_preserve_reorg_and_daa_windows()
+{
+    const auto dir = make_temp_dir("geocoin-fnode02-pruning-floors");
+    std::error_code ec;
+    try {
+        geocoin::wallet::Wallet miner_wallet;
+        expect(miner_wallet.initialize(make_key(0x7d)), "F-NODE-02 miner wallet initializes");
+        const auto miner_addr = miner_wallet.get_address();
+
+        // 1. Fixed-difficulty network (degree-load):
+        //    body floor = MAX_REORG_DEPTH + 1 = 145
+        //    index floor = MAX_REORG_DEPTH + MEDIAN_TIME_SPAN = 155
+        {
+            auto config = base_config(dir / "fixed");
+            config.network = "degree-load";
+            config.node_type = geocoin::node::NodeType::PRUNED;
+            config.pruned_block_retention = geocoin::consensus::params::MAX_REORG_DEPTH + 1;
+            config.pruned_delete_old_blocks = true;
+            config.pruned_delete_old_indexes = true;
+
+            geocoin::node::Node node(config);
+            expect(node.start(make_key(0x7e)), "F-NODE-02 fixed-diff pruned node starts");
+            auto storage = geocoin::node::NodeTestAccess::block_storage(node);
+            auto blockchain = node.get_blockchain();
+            const auto foundation = node.get_chain_state()->get_foundation_address();
+
+            std::vector<geocoin::Hash256> hashes{blockchain->get_tip()->get_block_hash()};
+            constexpr geocoin::Height kFixedTip = 160;
+            for (geocoin::Height h = 1; h <= kFixedTip; ++h) {
+                auto* idx = geocoin::core::BlockchainTestAccess::append_synthetic_active_block(
+                    *blockchain, *storage, miner_addr, foundation);
+                hashes.push_back(idx->get_block_hash());
+            }
+
+            // Force retention below floor to verify runtime clamp in node_pruning.cpp!
+            geocoin::node::NodeTestAccess::set_pruned_retention_for_floor_test(node, 10);
+            geocoin::node::NodeTestAccess::run_pruning(node);
+
+            // Body retention clamped to 145 -> keep_from = 160 - 145 + 1 = 16 -> 0..15 pruned, 16..160 kept.
+            expect(!storage->has_block(hashes[15]),
+                   "F-NODE-02 fixed-diff body pruning removes height tip - 145");
+            expect(storage->has_block(hashes[16]),
+                   "F-NODE-02 fixed-diff body pruning retains last 145 block bodies (MAX_REORG_DEPTH + 1)");
+
+            // Index retention clamped to 155 -> keep_from = 160 - 155 + 1 = 6 -> anchor at height 5.
+            geocoin::storage::BlockStorage::PrunedIndexAnchor anchor;
+            expect(storage->get_pruned_index_anchor(anchor) &&
+                       anchor.height == 5 && anchor.hash == hashes[5],
+                   "F-NODE-02 fixed-diff index pruning clamps retention floor to 155 (anchor height 5)");
+
+            node.stop();
+        }
+
+        // 2. Dynamic-difficulty network (degree-test):
+        //    body floor = MAX_REORG_DEPTH + 1 = 145
+        //    index floor = MAX_REORG_DEPTH + MEDIAN_TIME_SPAN + DIFFICULTY_DAA_WINDOW = 215
+        {
+            auto config = base_config(dir / "dynamic");
+            config.network = "degree-test";
+            config.node_type = geocoin::node::NodeType::PRUNED;
+            config.pruned_block_retention = geocoin::consensus::params::MAX_REORG_DEPTH + 1;
+            config.pruned_delete_old_blocks = true;
+            config.pruned_delete_old_indexes = true;
+
+            geocoin::node::Node node(config);
+            expect(node.start(make_key(0x7f)), "F-NODE-02 dynamic-diff pruned node starts");
+            auto storage = geocoin::node::NodeTestAccess::block_storage(node);
+            auto blockchain = node.get_blockchain();
+            const auto foundation = node.get_chain_state()->get_foundation_address();
+
+            std::vector<geocoin::Hash256> hashes{blockchain->get_tip()->get_block_hash()};
+            constexpr geocoin::Height kDynTip = 220;
+            for (geocoin::Height h = 1; h <= kDynTip; ++h) {
+                auto* idx = geocoin::core::BlockchainTestAccess::append_synthetic_active_block(
+                    *blockchain, *storage, miner_addr, foundation);
+                hashes.push_back(idx->get_block_hash());
+            }
+
+            geocoin::node::NodeTestAccess::set_pruned_retention_for_floor_test(node, 10);
+            geocoin::node::NodeTestAccess::run_pruning(node);
+
+            // Body retention clamped to 145 -> keep_from = 220 - 145 + 1 = 76 -> 0..75 pruned, 76..220 kept.
+            expect(!storage->has_block(hashes[75]),
+                   "F-NODE-02 dynamic-diff body pruning removes height tip - 145");
+            expect(storage->has_block(hashes[76]),
+                   "F-NODE-02 dynamic-diff body pruning retains last 145 block bodies");
+
+            // Index retention clamped to 215 -> keep_from = 220 - 215 + 1 = 6 -> anchor at height 5.
+            geocoin::storage::BlockStorage::PrunedIndexAnchor anchor;
+            expect(storage->get_pruned_index_anchor(anchor) &&
+                       anchor.height == 5 && anchor.hash == hashes[5],
+                   "F-NODE-02 dynamic-diff index pruning clamps retention floor to 215 (anchor height 5)");
+
+            // Verify DAA + MTP remain computable at the worst-case MAX_REORG_DEPTH fork point (height 76)!
+            const auto* worst_fork_parent = blockchain->find_block_index(hashes[76]);
+            expect(worst_fork_parent != nullptr, "F-NODE-02 worst-case reorg fork point retained");
+            uint32_t next_bits = 0;
+            expect(geocoin::consensus::try_calculate_next_difficulty(
+                       worst_fork_parent,
+                       worst_fork_parent->get_block_time() + geocoin::consensus::params::TARGET_BLOCK_TIME,
+                       next_bits),
+                   "F-NODE-02 dynamic-diff index floor preserves F-CONS-03 DAA+MTP context at MAX_REORG_DEPTH");
+
+            node.stop();
+        }
+
+        std::filesystem::remove_all(dir, ec);
+    } catch (...) {
+        std::filesystem::remove_all(dir, ec);
+        throw;
+    }
+}
+
 } // namespace
 
 int main()
@@ -846,6 +1093,8 @@ int main()
         test_status_ibd_and_pruning_guards();
         test_status_treats_authenticated_peer_height_as_untrusted_hint();
         test_status_hashrate_without_starting_miner();
+        test_f_node_10_invalid_mining_address_rejected_without_config_mutation();
+        test_f_node_02_runtime_pruning_floors_preserve_reorg_and_daa_windows();
         std::cout << "test_node_mining_guards: ok\n";
         return 0;
     } catch (const std::exception& e) {

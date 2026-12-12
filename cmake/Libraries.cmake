@@ -33,6 +33,7 @@ add_library(geocoin_core STATIC
 add_library(geocoin_crypto STATIC
     src/geocoin/crypto/geo_area.cpp
     src/geocoin/crypto/signatures.cpp
+    src/geocoin/crypto/oqs_init.cpp
     src/geocoin/crypto/falcon512.cpp
     src/geocoin/crypto/ml_kem768.cpp
     src/geocoin/crypto/addresses.cpp

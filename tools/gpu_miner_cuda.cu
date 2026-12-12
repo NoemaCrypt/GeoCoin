@@ -835,6 +835,22 @@ void check_cuda(cudaError_t error, const char* operation)
     }
 }
 
+template <typename T>
+struct DeviceBuffer {
+    T* ptr = nullptr;
+    DeviceBuffer() = default;
+    ~DeviceBuffer()
+    {
+        if (ptr != nullptr) {
+            (void)cudaFree(ptr);
+        }
+    }
+    DeviceBuffer(const DeviceBuffer&) = delete;
+    DeviceBuffer& operator=(const DeviceBuffer&) = delete;
+    void** out_ptr() { return reinterpret_cast<void**>(&ptr); }
+    T* get() const { return ptr; }
+};
+
 geocoin::uint256 bits_to_target(uint32_t bits)
 {
     const uint8_t exponent = static_cast<uint8_t>(bits >> 24);
@@ -1165,9 +1181,8 @@ MiningResult mine_cuda(const MiningJob& job, const std::vector<int>& device_ids)
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(job.timeout_sec);
     const CudaWork host_work = make_cuda_work(job.block_bytes, job.bits);
 
-    std::atomic<bool> found{false};
+    MultiGpuCoordinator coordinator;
     std::atomic<uint64_t> total_hashes{0};
-    std::mutex result_mutex;
     std::mutex progress_mutex;
     auto next_progress = std::chrono::steady_clock::now();
     const auto progress_interval = std::chrono::milliseconds(
@@ -1180,7 +1195,7 @@ MiningResult mine_cuda(const MiningJob& job, const std::vector<int>& device_ids)
             const int device_id = selected[lane];
             uint64_t lane_hashes = 0;
             try {
-                if (job_cancelled(job)) return;
+                if (job_cancelled(job) || coordinator.should_stop()) return;
                 check_cuda(cudaSetDevice(device_id), "cudaSetDevice");
                 cudaDeviceProp prop{};
                 check_cuda(cudaGetDeviceProperties(&prop, device_id), "cudaGetDeviceProperties");
@@ -1193,26 +1208,24 @@ MiningResult mine_cuda(const MiningJob& job, const std::vector<int>& device_ids)
                            "cudaFuncSetCacheConfig(geocoin_mine_kernel_fast)");
 #endif
 #if !GEOCOIN_CUDA_CONSTANT_WORK
-                CudaWork* d_work = nullptr;
+                DeviceBuffer<CudaWork> d_work;
+                check_cuda(cudaMalloc(d_work.out_ptr(), sizeof(CudaWork)), "cudaMalloc(work)");
 #endif
-                unsigned char* d_hash = nullptr;
-                int* d_found = nullptr;
-                uint64_t* d_nonce = nullptr;
-#if !GEOCOIN_CUDA_CONSTANT_WORK
-                check_cuda(cudaMalloc(reinterpret_cast<void**>(&d_work), sizeof(CudaWork)), "cudaMalloc(work)");
-#endif
-                check_cuda(cudaMalloc(reinterpret_cast<void**>(&d_hash), 32), "cudaMalloc(hash)");
-                check_cuda(cudaMalloc(reinterpret_cast<void**>(&d_found), sizeof(int)), "cudaMalloc(found)");
-                check_cuda(cudaMalloc(reinterpret_cast<void**>(&d_nonce), sizeof(uint64_t)), "cudaMalloc(nonce)");
+                DeviceBuffer<unsigned char> d_hash;
+                DeviceBuffer<int> d_found;
+                DeviceBuffer<uint64_t> d_nonce;
+                check_cuda(cudaMalloc(d_hash.out_ptr(), 32), "cudaMalloc(hash)");
+                check_cuda(cudaMalloc(d_found.out_ptr(), sizeof(int)), "cudaMalloc(found)");
+                check_cuda(cudaMalloc(d_nonce.out_ptr(), sizeof(uint64_t)), "cudaMalloc(nonce)");
 #if GEOCOIN_CUDA_CONSTANT_WORK
                 check_cuda(cudaMemcpyToSymbol(kCudaWork, &host_work, sizeof(CudaWork)), "cudaMemcpyToSymbol(work)");
 #else
-                check_cuda(cudaMemcpy(d_work, &host_work, sizeof(CudaWork), cudaMemcpyHostToDevice), "cudaMemcpy(work)");
+                check_cuda(cudaMemcpy(d_work.get(), &host_work, sizeof(CudaWork), cudaMemcpyHostToDevice), "cudaMemcpy(work)");
 #endif
                 int zero = 0;
                 uint64_t zero_nonce = 0;
-                check_cuda(cudaMemcpy(d_found, &zero, sizeof(int), cudaMemcpyHostToDevice), "cudaMemcpy(found=0)");
-                check_cuda(cudaMemcpy(d_nonce, &zero_nonce, sizeof(uint64_t), cudaMemcpyHostToDevice), "cudaMemcpy(nonce=0)");
+                check_cuda(cudaMemcpy(d_found.get(), &zero, sizeof(int), cudaMemcpyHostToDevice), "cudaMemcpy(found=0)");
+                check_cuda(cudaMemcpy(d_nonce.get(), &zero_nonce, sizeof(uint64_t), cudaMemcpyHostToDevice), "cudaMemcpy(nonce=0)");
 
                 const int threads = GEOCOIN_CUDA_THREADS_PER_BLOCK;
                 LaunchSizer sizing(job);
@@ -1226,7 +1239,7 @@ MiningResult mine_cuda(const MiningJob& job, const std::vector<int>& device_ids)
 #endif
                 NonceCursor nonces(job.start_nonce, lane, nonce_stride);
 
-                while (!found.load(std::memory_order_relaxed) &&
+                while (!coordinator.should_stop() &&
                        !job_cancelled(job) &&
                        std::chrono::steady_clock::now() < deadline) {
                     const uint64_t attempts_per_lane = std::max<uint64_t>(threads, sizing.attempts());
@@ -1241,18 +1254,18 @@ MiningResult mine_cuda(const MiningJob& job, const std::vector<int>& device_ids)
                     const auto launch_start = std::chrono::steady_clock::now();
                     geocoin_mine_kernel_fast<<<static_cast<unsigned int>(blocks), threads>>>(
 #if !GEOCOIN_CUDA_CONSTANT_WORK
-                        d_work,
+                        d_work.get(),
 #endif
                         base_nonce,
                         nonce_stride,
                         launch_attempts,
-                        d_found,
-                        d_nonce,
-                        d_hash);
+                        d_found.get(),
+                        d_nonce.get(),
+                        d_hash.get());
                     check_cuda(cudaGetLastError(), "geocoin_mine_kernel_fast");
                     // The read synchronizes this launch before counting completed work.
                     int host_found = 0;
-                    check_cuda(cudaMemcpy(&host_found, d_found, sizeof(int), cudaMemcpyDeviceToHost), "cudaMemcpy(found)");
+                    check_cuda(cudaMemcpy(&host_found, d_found.get(), sizeof(int), cudaMemcpyDeviceToHost), "cudaMemcpy(found)");
                     sizing.completed(launch_attempts, std::chrono::steady_clock::now() - launch_start);
                     lane_hashes += launch_attempts;
                     const uint64_t total_after =
@@ -1274,28 +1287,16 @@ MiningResult mine_cuda(const MiningJob& job, const std::vector<int>& device_ids)
                     }
 
                     if (host_found != 0) {
-                        bool expected = false;
-                        if (found.compare_exchange_strong(expected, true)) {
-                            std::lock_guard<std::mutex> lock(result_mutex);
-                            final_result.found = true;
-                            final_result.device_id = device_id;
-                            check_cuda(cudaMemcpy(&final_result.nonce, d_nonce, sizeof(uint64_t), cudaMemcpyDeviceToHost), "cudaMemcpy(nonce)");
-                            check_cuda(cudaMemcpy(final_result.hash.data(), d_hash, 32, cudaMemcpyDeviceToHost), "cudaMemcpy(hash)");
-                        }
+                        uint64_t winning_nonce = 0;
+                        Hash256 winning_hash{};
+                        check_cuda(cudaMemcpy(&winning_nonce, d_nonce.get(), sizeof(uint64_t), cudaMemcpyDeviceToHost), "cudaMemcpy(nonce)");
+                        check_cuda(cudaMemcpy(winning_hash.data(), d_hash.get(), 32, cudaMemcpyDeviceToHost), "cudaMemcpy(hash)");
+                        (void)coordinator.record_solution(final_result, device_id, winning_nonce, winning_hash);
                         break;
                     }
                 }
-
-#if !GEOCOIN_CUDA_CONSTANT_WORK
-                cudaFree(d_work);
-#endif
-                cudaFree(d_hash);
-                cudaFree(d_found);
-                cudaFree(d_nonce);
             } catch (const std::exception& e) {
-                found.store(true, std::memory_order_relaxed);
-                std::lock_guard<std::mutex> lock(result_mutex);
-                final_result.error = e.what();
+                coordinator.record_error(final_result, e.what());
             }
             if (lane < final_result.device_hashes.size()) {
                 final_result.device_hashes[lane] = lane_hashes;

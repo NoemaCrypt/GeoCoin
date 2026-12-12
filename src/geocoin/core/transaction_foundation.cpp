@@ -5,6 +5,7 @@
 #include "geocoin/crypto/signatures.hpp"
 
 #include <algorithm>
+#include <set>
 #include <stdexcept>
 #include <string>
 
@@ -121,9 +122,17 @@ bytes build_foundation_update_payload_for_signing(const Transaction& tx) {
 }
 
 bool verify_foundation_transaction(const Transaction& tx, bool require_canonical) {
-    if (tx.foundation_signatures.empty()) {
+    if (tx.foundation_m == 0 || tx.foundation_n == 0 ||
+        tx.foundation_m > tx.foundation_n ||
+        tx.foundation_participants.size() != tx.foundation_n ||
+        tx.foundation_signatures.size() < tx.foundation_m) {
         return false;
     }
+    const std::set<Address> participants(
+        tx.foundation_participants.begin(),
+        tx.foundation_participants.end()
+    );
+    std::set<Address> seen_signers;
     bytes payload = build_foundation_update_payload_for_signing(tx);
     Hash256 msg32 = crypto::sha256(payload);
     for (const auto& sig : tx.foundation_signatures) {
@@ -131,8 +140,14 @@ bool verify_foundation_transaction(const Transaction& tx, bool require_canonical
         if (!crypto::recover_signer_address_from_signed_message(msg32, sig, signer, require_canonical)) {
             return false;
         }
+        if (!participants.count(signer) || !seen_signers.insert(signer).second) {
+            if (require_canonical) {
+                return false;
+            }
+            continue;
+        }
     }
-    return true;
+    return seen_signers.size() >= tx.foundation_m;
 }
 
 } // namespace geocoin::core

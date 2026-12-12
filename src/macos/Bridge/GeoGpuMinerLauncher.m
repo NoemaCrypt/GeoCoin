@@ -4,11 +4,12 @@
 @implementation GeoGpuDeviceInfo
 @end
 
+static const NSUInteger kMaxOutputBufferBytes = 1024 * 1024;
+
 @interface GeoGpuMinerLauncher ()
 @property (nonatomic, strong, nullable) NSTask* minerTask;
 @property (nonatomic, strong, nullable) NSTask* probeTask;
 @property (nonatomic, strong, nullable) NSFileHandle* minerStdin;
-@property (nonatomic, strong) NSMutableData* outputBuffer;
 @end
 
 @implementation GeoGpuMinerLauncher
@@ -19,7 +20,6 @@
         _backend = @"auto";
         _intensity = 0;
         _selectedDeviceIds = @[];
-        _outputBuffer = [NSMutableData data];
     }
     return self;
 }
@@ -150,58 +150,137 @@
     task.standardInput = inPipe;
     self.minerStdin = inPipe.fileHandleForWriting;
     self.minerTask = task;
-    self.outputBuffer.length = 0;
 
+    NSMutableData* buffer = [NSMutableData data];
     __weak GeoGpuMinerLauncher* weakSelf = self;
     NSFileHandle* fh = outPipe.fileHandleForReading;
     fh.readabilityHandler = ^(NSFileHandle* handle) {
         GeoGpuMinerLauncher* s = weakSelf;
-        if (!s) { return; }
-        NSData* data = handle.availableData;
-        if (data.length == 0) { return; }
-        [s.outputBuffer appendData:data];
-        NSString* whole = [[NSString alloc]
-            initWithData:s.outputBuffer encoding:NSUTF8StringEncoding];
-        NSRange lastNL = [whole rangeOfString:@"\n" options:NSBackwardsSearch];
-        if (lastNL.location == NSNotFound) { return; }
-        NSString* complete = [whole substringToIndex:lastNL.location];
-        NSString* rest = [whole substringFromIndex:NSMaxRange(lastNL)];
-        s.outputBuffer.length = 0;
-        [s.outputBuffer appendData:[rest dataUsingEncoding:NSUTF8StringEncoding]];
-        for (NSString* raw in [complete componentsSeparatedByString:@"\n"]) {
-            NSString* line = [raw stringByTrimmingCharactersInSet:
-                              [NSCharacterSet whitespaceAndNewlineCharacterSet]];
-            if (line.length == 0) { continue; }
-            NSData* json = [line dataUsingEncoding:NSUTF8StringEncoding];
-            id parsed = [NSJSONSerialization JSONObjectWithData:json options:0 error:nil];
+        if (!s) {
+            handle.readabilityHandler = nil;
+            return;
+        }
+        NSData* data = nil;
+        @try {
+            data = handle.availableData;
+        } @catch (NSException* exception) {
+            (void)exception;
+            handle.readabilityHandler = nil;
+            return;
+        }
+        if (data.length == 0) {
+            handle.readabilityHandler = nil;
+            return;
+        }
+        if (buffer.length + data.length > kMaxOutputBufferBytes) {
+            buffer.length = 0;
+            if (data.length > kMaxOutputBufferBytes) {
+                const NSUInteger offset = data.length - kMaxOutputBufferBytes;
+                [buffer appendBytes:(const uint8_t*)data.bytes + offset length:kMaxOutputBufferBytes];
+            } else {
+                [buffer appendData:data];
+            }
+        } else {
+            [buffer appendData:data];
+        }
+
+        const uint8_t* bytes = (const uint8_t*)buffer.bytes;
+        const NSUInteger totalLength = buffer.length;
+        NSUInteger lineStart = 0;
+        for (NSUInteger i = 0; i < totalLength; ++i) {
+            if (bytes[i] != 0x0A) {
+                continue;
+            }
+            NSUInteger lineLen = i - lineStart;
+            if (lineLen > 0 && bytes[lineStart + lineLen - 1] == 0x0D) {
+                --lineLen;
+            }
+            NSData* lineData = [NSData dataWithBytes:bytes + lineStart length:lineLen];
+            lineStart = i + 1;
+            if (lineData.length == 0) {
+                continue;
+            }
+            id parsed = [NSJSONSerialization JSONObjectWithData:lineData options:0 error:nil];
+            NSString* decodedLine = nil;
+            if (![parsed isKindOfClass:[NSDictionary class]]) {
+                decodedLine = [[NSString alloc] initWithData:lineData encoding:NSUTF8StringEncoding];
+                if (!decodedLine) {
+                    decodedLine = [[NSString alloc] initWithData:lineData encoding:NSISOLatin1StringEncoding] ?: @"";
+                }
+                decodedLine = [decodedLine stringByTrimmingCharactersInSet:
+                               [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                if (decodedLine.length == 0) {
+                    continue;
+                }
+            }
             dispatch_async(dispatch_get_main_queue(), ^{
+                GeoGpuMinerLauncher* launcher = weakSelf;
+                if (!launcher) { return; }
                 if ([parsed isKindOfClass:[NSDictionary class]]) {
-                    if (s.onStats) { s.onStats(parsed); }
+                    if (launcher.onStats) { launcher.onStats(parsed); }
                 } else {
-                    s.lastError = [line substringToIndex:MIN(line.length, 1024)];
-                    if (s.onStats) {
-                        s.onStats(@{ @"event": @"raw", @"message": s.lastError });
+                    launcher.lastError = [decodedLine substringToIndex:MIN(decodedLine.length, (NSUInteger)1024)];
+                    if (launcher.onStats) {
+                        launcher.onStats(@{ @"event": @"raw", @"message": launcher.lastError });
                     }
                 }
             });
         }
+        if (lineStart > 0) {
+            [buffer replaceBytesInRange:NSMakeRange(0, lineStart) withBytes:NULL length:0];
+        }
+        if (buffer.length >= kMaxOutputBufferBytes) {
+            buffer.length = 0;
+        }
     };
     task.terminationHandler = ^(NSTask* finished) {
-        GeoGpuMinerLauncher* s = weakSelf;
+        fh.readabilityHandler = nil;
         dispatch_async(dispatch_get_main_queue(), ^{
+            GeoGpuMinerLauncher* s = weakSelf;
+            if (!s) { return; }
+            if (s.minerTask == finished) {
+                s.minerStdin = nil;
+                s.minerTask = nil;
+            }
             if (s.onExited) { s.onExited(finished.terminationStatus); }
         });
     };
     NSError* error = nil;
-    @try { [task launchAndReturnError:&error]; } @catch (NSException* e) {
+    BOOL launched = NO;
+    @try {
+        launched = [task launchAndReturnError:&error];
+    } @catch (NSException* e) {
         self.lastError = e.reason;
+        launched = NO;
     }
-    if (error) { self.lastError = error.localizedDescription; }
+    if (!launched) {
+        fh.readabilityHandler = nil;
+        self.minerStdin = nil;
+        self.minerTask = nil;
+        if (error) { self.lastError = error.localizedDescription; }
+        if (self.onStats) {
+            self.onStats(@{ @"event": @"error",
+                            @"message": self.lastError ?: @"Failed to launch GPU miner." });
+        }
+    }
 }
 
 - (void)stop
 {
-    [self.minerStdin writeData:[@"stop\n" dataUsingEncoding:NSUTF8StringEncoding]];
+    NSFileHandle* stdinHandle = self.minerStdin;
+    if (!stdinHandle) { return; }
+    NSData* stopCommand = [@"stop\n" dataUsingEncoding:NSUTF8StringEncoding];
+    if (@available(macOS 10.15, *)) {
+        NSError* error = nil;
+        (void)[stdinHandle writeData:stopCommand error:&error];
+    } else {
+        @try {
+            [stdinHandle writeData:stopCommand];
+        } @catch (NSException* exception) {
+            (void)exception;
+            // Pipe may already be closed if the miner exited concurrently.
+        }
+    }
 }
 
 @end

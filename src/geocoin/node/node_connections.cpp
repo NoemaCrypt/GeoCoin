@@ -14,6 +14,7 @@
 #include <atomic>
 #include <chrono>
 #include <filesystem>
+#include <iterator>
 #include <memory>
 #include <set>
 #include <string>
@@ -39,6 +40,80 @@ namespace {
 constexpr int kMaxAddrManSelectionsPerCycle = 8;
 
 }  // namespace
+
+void Node::record_outbound_reconnect_target_(const std::string& address, bool manual) {
+    if (address.empty()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(outbound_reconnect_targets_mutex_);
+    const auto it = outbound_reconnect_targets_.find(address);
+    if (it != outbound_reconnect_targets_.end()) {
+        it->second->consecutive_failures = 0;
+        if (manual) {
+            it->second->manual = true;
+        }
+        outbound_reconnect_targets_lru_.splice(
+            outbound_reconnect_targets_lru_.begin(),
+            outbound_reconnect_targets_lru_,
+            it->second
+        );
+        return;
+    }
+
+    if (outbound_reconnect_targets_.size() >= kMaxOutboundReconnectTargets) {
+        auto victim = outbound_reconnect_targets_lru_.end();
+        for (auto rit = outbound_reconnect_targets_lru_.rbegin();
+             rit != outbound_reconnect_targets_lru_.rend();
+             ++rit) {
+            if (!rit->manual) {
+                victim = std::prev(rit.base());
+                break;
+            }
+        }
+        if (victim == outbound_reconnect_targets_lru_.end()) {
+            if (!manual) {
+                return;
+            }
+            victim = std::prev(outbound_reconnect_targets_lru_.end());
+        }
+        outbound_reconnect_targets_.erase(victim->address);
+        outbound_reconnect_targets_lru_.erase(victim);
+    }
+
+    outbound_reconnect_targets_lru_.push_front(OutboundReconnectTarget{address, 0, manual});
+    outbound_reconnect_targets_.emplace(address, outbound_reconnect_targets_lru_.begin());
+}
+
+void Node::record_outbound_reconnect_failure_(const std::string& address, bool manual_target) {
+    if (address.empty() || manual_target) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(outbound_reconnect_targets_mutex_);
+    const auto it = outbound_reconnect_targets_.find(address);
+    if (it == outbound_reconnect_targets_.end() || it->second->manual) {
+        return;
+    }
+    ++it->second->consecutive_failures;
+    if (it->second->consecutive_failures >= kMaxConsecutiveReconnectFailures) {
+        outbound_reconnect_targets_lru_.erase(it->second);
+        outbound_reconnect_targets_.erase(it);
+    }
+}
+
+std::vector<std::string> Node::snapshot_outbound_reconnect_targets_(
+    std::set<std::string>* manual_targets_out
+) const {
+    std::lock_guard<std::mutex> lock(outbound_reconnect_targets_mutex_);
+    std::vector<std::string> targets;
+    targets.reserve(outbound_reconnect_targets_lru_.size());
+    for (const auto& entry : outbound_reconnect_targets_lru_) {
+        targets.push_back(entry.address);
+        if (manual_targets_out && entry.manual) {
+            manual_targets_out->insert(entry.address);
+        }
+    }
+    return targets;
+}
 
 std::vector<std::string> Node::get_default_seed_nodes() const {
     if (consensus::Params().get_network() == consensus::Network::LOADNET) {
@@ -293,11 +368,7 @@ void Node::connection_loop() {
         std::set<std::string> manual_targets(config_.connect_nodes.begin(), config_.connect_nodes.end());
         manual_targets.insert(config_.seed_nodes.begin(), config_.seed_nodes.end());
         if (!connect_only_mode) {
-            std::set<std::string> reconnect_targets;
-            {
-                std::lock_guard<std::mutex> lock(outbound_reconnect_targets_mutex_);
-                reconnect_targets = outbound_reconnect_targets_;
-            }
+            const auto reconnect_targets = snapshot_outbound_reconnect_targets_(&manual_targets);
             const auto added_nodes = peer_manager_->get_added_nodes();
             manual_targets.insert(added_nodes.begin(), added_nodes.end());
             append_runtime_priority_targets(
@@ -335,8 +406,9 @@ void Node::connection_loop() {
                 if (success && !connect_only_mode) {
                     addrman->add(target, "outbound");
                     addrman->good(target);
-                    std::lock_guard<std::mutex> lock(outbound_reconnect_targets_mutex_);
-                    outbound_reconnect_targets_.insert(target);
+                    record_outbound_reconnect_target_(target, manual_target);
+                } else if (!success && !connect_only_mode) {
+                    record_outbound_reconnect_failure_(target, manual_target);
                 }
                 if (success && !first_outbound_logged) {
                     first_outbound_logged = true;
@@ -412,10 +484,7 @@ void Node::connection_loop() {
                 addrman->attempt(addr, success);
 
                 if (success) {
-                    {
-                        std::lock_guard<std::mutex> lock(outbound_reconnect_targets_mutex_);
-                        outbound_reconnect_targets_.insert(addr);
-                    }
+                    record_outbound_reconnect_target_(addr, /*manual=*/false);
                     if (detail::node_verbose_enabled()) {
                         LogPrintf("Successfully connected to %s\n", addr.c_str());
                     }
@@ -427,8 +496,11 @@ void Node::connection_loop() {
                         GEO_LOG_INFO("node", "First outbound peer connected after " << elapsed_ms
                             << " ms: " << addr);
                     }
-                } else if (detail::node_verbose_enabled()) {
-                    LogPrintf("Failed to connect to %s\n", addr.c_str());
+                } else {
+                    record_outbound_reconnect_failure_(addr, /*manual_target=*/false);
+                    if (detail::node_verbose_enabled()) {
+                        LogPrintf("Failed to connect to %s\n", addr.c_str());
+                    }
                 }
                 // One real attempt per cycle keeps the previous pacing.
                 break;

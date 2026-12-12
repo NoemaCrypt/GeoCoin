@@ -4,6 +4,7 @@
 #include "geocoin/wallet/wallet_application_service.hpp"
 
 #include <algorithm>
+#include <optional>
 
 namespace geocoin::rpc {
 
@@ -144,8 +145,20 @@ void RPCServer::register_wallet_multisig_legacy_methods() {
                 config.participants.push_back(participant);
             }
 
+            const auto wallet_ptr = require_wallet_ptr();
+            auto& wallet = *wallet_ptr;
+            std::lock_guard<std::mutex> wallet_lock(wallet_lifecycle_mutex_);
+
+            std::optional<wallet::MultisigConfig> previous_config;
+            for (const auto& existing : wallet.get_multisig_addresses()) {
+                if (existing.address.str() == multisig_addr_str) {
+                    previous_config = existing;
+                    break;
+                }
+            }
+
             wallet::WalletApplicationService use_cases(
-                wallet_, chain_state_, chain_mutations_);
+                wallet_ptr, chain_state_, chain_mutations_);
             std::string registration_error;
             if (!use_cases.remember_multisig_config(config, registration_error)) {
                 throw RPCException(
@@ -154,6 +167,13 @@ void RPCServer::register_wallet_multisig_legacy_methods() {
                         ? "Конфигурация не соответствует multisig адресу или содержит неверные адреса"
                         : registration_error
                 );
+            }
+
+            if (!wallet.save("")) {
+                if (wallet.last_save_status() == wallet::Wallet::SaveStatus::FAILED) {
+                    wallet.restore_multisig_address(multisig_addr_str, previous_config);
+                }
+                throw RPCException(RPC_WALLET_ERROR, "Не удалось сохранить кошелек");
             }
 
             json result;

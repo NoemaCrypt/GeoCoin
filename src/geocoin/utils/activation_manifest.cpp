@@ -1,4 +1,5 @@
 #include "geocoin/utils/activation_manifest.hpp"
+#include "geocoin/utils/filesystem.hpp"
 
 #include "nlohmann_json.hpp"
 
@@ -128,6 +129,15 @@ bool ActivationManifest::has_risky_features_enabled() const {
 }
 
 void ActivationManifest::validate_or_throw() const {
+    if (manifest_version != 1) {
+        throw std::runtime_error(
+            "Unsupported activation manifest version: " + std::to_string(manifest_version)
+        );
+    }
+    if (network.empty()) {
+        throw std::runtime_error("Activation manifest network must not be empty");
+    }
+
     if (internal_signoff_signed_off && !is_internal_signoff_valid()) {
         throw std::runtime_error(
             "Activation manifest internal sign-off is invalid: need at least two distinct non-empty signers"
@@ -170,7 +180,7 @@ std::string ActivationManifest::to_json_string(int indent) const {
 }
 
 ActivationManifest read_activation_manifest(const std::string& path) {
-    std::ifstream in(path, std::ios::binary);
+    std::ifstream in(path_from_utf8(path), std::ios::binary);
     if (!in.good()) {
         throw std::runtime_error("Activation manifest not found: " + path);
     }
@@ -214,12 +224,12 @@ ActivationManifest read_activation_manifest(const std::string& path) {
 }
 
 bool write_activation_manifest(const std::string& path, const ActivationManifest& manifest) {
-    std::filesystem::path fs_path(path);
+    const std::filesystem::path fs_path = path_from_utf8(path);
     if (!fs_path.parent_path().empty()) {
         std::filesystem::create_directories(fs_path.parent_path());
     }
 
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    std::ofstream out(fs_path, std::ios::binary | std::ios::trunc);
     if (!out.good()) {
         return false;
     }
@@ -233,9 +243,10 @@ ActivationManifest ensure_activation_manifest(
     const std::string& network,
     bool create_if_missing
 ) {
-    if (std::filesystem::exists(path)) {
+    const std::filesystem::path fs_path = path_from_utf8(path);
+    if (std::filesystem::exists(fs_path)) {
         ActivationManifest manifest = read_activation_manifest(path);
-        if (!manifest.network.empty() && manifest.network != network) {
+        if (manifest.network != network) {
             throw std::runtime_error(
                 "Activation manifest network mismatch: expected " + network + ", got " + manifest.network
             );

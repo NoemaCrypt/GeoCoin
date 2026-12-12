@@ -13,7 +13,9 @@
 #include "geocoin/services/chain_mutation.hpp"
 #include "geocoin/utils/activation_manifest.hpp"
 #include <chrono>
+#include <condition_variable>
 #include <deque>
+#include <list>
 #include <memory>
 #include <atomic>
 #include <mutex>
@@ -274,6 +276,7 @@ private:
     // while joining workers: event consumers may query Node services there.
     std::mutex stop_control_mutex_;
     mutable std::mutex lifecycle_control_mutex_;
+    std::condition_variable lifecycle_cv_;
     LifecycleState lifecycle_state_{LifecycleState::CREATED};
     mutable std::mutex mining_control_mutex_;
     std::atomic<size_t> mining_threads_requested_{0};
@@ -324,8 +327,22 @@ private:
     Hash256 pending_block_inventory_{};
     std::shared_ptr<network::AddrMan> addrman_;
     mutable std::mutex addrman_mutex_;
-    std::set<std::string> outbound_reconnect_targets_;
+    static constexpr size_t kMaxOutboundReconnectTargets = 64;
+    static constexpr uint32_t kMaxConsecutiveReconnectFailures = 3;
+    struct OutboundReconnectTarget {
+        std::string address;
+        uint32_t consecutive_failures = 0;
+        bool manual = false;
+    };
+    std::list<OutboundReconnectTarget> outbound_reconnect_targets_lru_;
+    std::map<std::string, std::list<OutboundReconnectTarget>::iterator> outbound_reconnect_targets_;
     mutable std::mutex outbound_reconnect_targets_mutex_;
+
+    void record_outbound_reconnect_target_(const std::string& address, bool manual = false);
+    void record_outbound_reconnect_failure_(const std::string& address, bool manual_target);
+    std::vector<std::string> snapshot_outbound_reconnect_targets_(
+        std::set<std::string>* manual_targets_out = nullptr
+    ) const;
 
     /**
      * @brief Получить список seed nodes по умолчанию

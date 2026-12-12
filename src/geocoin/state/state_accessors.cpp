@@ -115,8 +115,15 @@ bool ChainState::active_tx_record_(const Hash256& txid, storage::ActiveTransacti
 
 void ChainState::rebuild_active_tx_index_from_active_chain() {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
+    active_tx_index_valid_ = false;
     active_tx_index_.clear(); active_address_tx_index_.clear(); active_nft_tx_index_.clear();
-    if (!block_storage_ || journal_recovery_required_) return;
+    if (!block_storage_) {
+        active_tx_index_valid_ = true;
+        return;
+    }
+    if (journal_recovery_required_) {
+        return;
+    }
     if (!storage_) {
         for (Height h = 0;; ++h) {
             core::Block block;
@@ -130,9 +137,11 @@ void ChainState::rebuild_active_tx_index_from_active_chain() {
             }
             if (h == current_height_) break;
         }
+        active_tx_index_valid_ = true;
         return;
     }
     // Validate compact membership records; leave tx bodies and query history on disk.
+    bool valid = true;
     std::map<Height, std::pair<uint64_t, uint64_t>> counts;
     storage::BlockStorage::PrunedIndexAnchor anchor;
     const bool pruned = block_storage_->get_pruned_index_anchor(anchor);
@@ -146,7 +155,7 @@ void ChainState::rebuild_active_tx_index_from_active_chain() {
                 !storage_->get_metadata(key, value) ||
                 !storage::ActiveTransactionRecord::decode(value, record) ||
                 record.height > current_height_ || is_zero_hash_accessors(record.block_hash)) {
-                derived_state_storage_valid_ = false;
+                valid = false;
                 continue;
             }
             const auto& [height, bound, expected] = record;
@@ -154,23 +163,33 @@ void ChainState::rebuild_active_tx_index_from_active_chain() {
             const bool member = block_storage_->get_active_block_hash(height, active)
                 ? active == bound
                 : pruned && height <= anchor.height && (height < anchor.height || bound == anchor.hash);
-            if (!member) { derived_state_storage_valid_ = false; continue; }
+            if (!member) { valid = false; continue; }
             auto& count = counts[height];
-            if (count.first != 0 && count.second != expected) derived_state_storage_valid_ = false;
+            if (count.first != 0 && count.second != expected) valid = false;
             ++count.first; count.second = expected;
         }
         if (keys.size() < 1024) break;
         after = keys.back();
     }
-    if (is_zero_hash_accessors(current_tip_hash_)) return; // Fresh state, before genesis.
-    if (counts.empty() || current_height_ != counts.size() - 1) derived_state_storage_valid_ = false;
+    if (is_zero_hash_accessors(current_tip_hash_)) {
+        active_tx_index_valid_ = valid && counts.empty();
+        return; // Fresh state, before genesis.
+    }
+    if (counts.empty() || current_height_ != counts.size() - 1) valid = false;
     for (const auto& [height, count] : counts) {
-        if (count.first != count.second) derived_state_storage_valid_ = false;
+        if (count.first != count.second) valid = false;
     }
     bytes tip;
     if (!storage_->get_metadata("query_index_tip", tip) || tip != query_tip(current_height_, current_tip_hash_)) {
-        derived_state_storage_valid_ = false;
+        valid = false;
     }
+    active_tx_index_valid_ = valid;
+}
+
+bool ChainState::revalidate_active_tx_index() {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    rebuild_active_tx_index_from_active_chain();
+    return active_tx_index_valid_;
 }
 
 void ChainState::persist_active_tx_index_for_block(
@@ -436,6 +455,8 @@ void ChainState::clear() {
     witness_pubkey_bytes_saved_ = 0;
     witness_pubkey_stats_dirty_events_ = 0;
     derived_state_storage_valid_ = true;
+    active_tx_index_valid_ = true;
+    applying_block_txids_.clear();
     state_transition_poisoned_ = false;
     transition_persistence_ok_ = true;
     transition_in_progress_ = false;
@@ -489,6 +510,9 @@ bool ChainState::is_block_body_pruned(Height height) const {
 bool ChainState::has_active_transaction(const Hash256& tx_hash) const {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (!block_storage_) {
+        if (applying_block_txids_.count(tx_hash) != 0) {
+            return false;
+        }
         return storage_ && storage_->has_transaction(tx_hash);
     }
     storage::ActiveTransactionRecord record;
@@ -499,7 +523,7 @@ std::unique_ptr<core::Transaction> ChainState::get_transaction(const Hash256& tx
     std::lock_guard<std::recursive_mutex> lock(mutex_);
 
     if (!block_storage_) {
-        if (!storage_) {
+        if (!storage_ || applying_block_txids_.count(tx_hash) != 0) {
             return nullptr;
         }
         core::Transaction tx;

@@ -72,45 +72,6 @@ Signature pack_falcon_signature(
     return out;
 }
 
-bool unpack_falcon_signature(
-    const Signature& payload,
-    bytes& out_public_key,
-    bytes& out_signature
-) {
-    out_public_key.clear();
-    out_signature.clear();
-
-    if (payload.size() < kFalconSigMinSize || payload.size() > kFalconSigMaxSize) {
-        return false;
-    }
-
-    size_t off = 0;
-    if (!std::equal(kFalconMagic.begin(), kFalconMagic.end(), payload.begin())) {
-        return false;
-    }
-    off += kFalconMagic.size();
-
-    const uint16_t pub_len = read_u16_be(payload.data() + off);
-    off += 2;
-    const uint16_t sig_len = read_u16_be(payload.data() + off);
-    off += 2;
-
-    if (pub_len == 0 || sig_len == 0) {
-        return false;
-    }
-    if (off + pub_len + sig_len != payload.size()) {
-        return false;
-    }
-
-    out_public_key.assign(payload.begin() + static_cast<ptrdiff_t>(off),
-                          payload.begin() + static_cast<ptrdiff_t>(off + pub_len));
-    off += pub_len;
-    out_signature.assign(payload.begin() + static_cast<ptrdiff_t>(off),
-                         payload.begin() + static_cast<ptrdiff_t>(off + sig_len));
-
-    return true;
-}
-
 bool sign_with_msg32(
     const Hash256& msg32,
     const bytes& private_key,
@@ -186,6 +147,45 @@ Hash256 standard_input_message_hash(
 }
 
 } // namespace
+
+bool unpack_falcon_signature(
+    const Signature& packed,
+    bytes& pub_out,
+    Signature& sig_out
+) {
+    pub_out.clear();
+    sig_out.clear();
+
+    if (packed.size() < kFalconSigMinSize || packed.size() > kFalconSigMaxSize) {
+        return false;
+    }
+
+    size_t off = 0;
+    if (!std::equal(kFalconMagic.begin(), kFalconMagic.end(), packed.begin())) {
+        return false;
+    }
+    off += kFalconMagic.size();
+
+    const uint16_t pub_len = read_u16_be(packed.data() + off);
+    off += 2;
+    const uint16_t sig_len = read_u16_be(packed.data() + off);
+    off += 2;
+
+    if (pub_len == 0 || sig_len == 0) {
+        return false;
+    }
+    if (off + pub_len + sig_len != packed.size()) {
+        return false;
+    }
+
+    pub_out.assign(packed.begin() + static_cast<ptrdiff_t>(off),
+                   packed.begin() + static_cast<ptrdiff_t>(off + pub_len));
+    off += pub_len;
+    sig_out.assign(packed.begin() + static_cast<ptrdiff_t>(off),
+                   packed.begin() + static_cast<ptrdiff_t>(off + sig_len));
+
+    return true;
+}
 
 bool has_canonical_signature_encoding(const Signature& signature) {
     if (signature.empty()) {

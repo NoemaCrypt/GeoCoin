@@ -58,6 +58,7 @@ public:
     /** Join an in-flight CPU mining stop before core/node destruction. */
     void waitForPendingMiningStop();
     void beginShutdown();
+    bool confirmBeforeShutdown();
     bool minersStopped();
     void openWalletPath(const QString& filename, const QString& password = QString());
 #ifdef GEOCOIN_NATIVE_MACOS
@@ -90,11 +91,18 @@ private:
     bool nativeWorkflowsHosted_ = false;
 #endif
     bool closing_ = false;
+    bool confirmingShutdown_ = false;
     bool walletTransition_ = false;
     bool walletTransitionFinalizing_ = false;
     ManagedAsyncAction walletMiningStop_;
-    void finishWalletTransition(bool closeOnly);
-    void startWalletTransition(bool closeOnly);
+    enum class WalletTransitionMode {
+        SwitchStaged,
+        CloseOnly,
+        ReplaceImport
+    };
+    void finishWalletTransition(WalletTransitionMode mode);
+    void startWalletTransition(WalletTransitionMode mode);
+    bool runReplacePrivateKeyImport();
     void showWalletOperationError(const QString& title);
     bool statusCpuMiningEnabled = false;
     int statusCpuMiningThreads = 0;

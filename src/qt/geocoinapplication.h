@@ -71,7 +71,7 @@ public:
     void setMiningSha256Backend(const QString& backend);
 
     /** Password supplied by the startup wallet prompt. */
-    void setStartupWalletPassword(const QString& password);
+    void setStartupWalletPassword(QString password);
     void setStartupWalletPath(const QString& path) { startupWalletPath_ = path; }
     void setNetwork(const QString& network) { network_ = network; }
     void setP2pPort(quint16 port) { p2pPort_ = port; }

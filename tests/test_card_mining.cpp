@@ -1,6 +1,8 @@
 #include "card_registry_fixture.hpp"
 #include "geocoin/consensus/chainparams.hpp"
+#include "geocoin/consensus/consensus.hpp"
 #include "geocoin/network/mempool.hpp"
+#include "geocoin/state/card_projection.hpp"
 #include "nlohmann_json.hpp"
 
 #include <fstream>
@@ -250,6 +252,68 @@ void test_resume_order() {
     selection_case("revoke-before-resume", f, {revoke, resume}, {0});
     selection_case("resume-before-revoke", f, {resume, revoke}, {0, 1});
 }
+
+void test_projection_hardening_enforcement() {
+    // F-STATE-10: CardProjection::try_apply() must enforce transaction hardening
+    // at activation height (rejecting corporate v1 CARD_PROGRAM_DEFINE without a
+    // card_issuer authorization input).
+    const Height act = consensus::Params().transaction_hardening_activation_height();
+    const Address victim = test::address_from_seed(141);
+    const Address attacker = test::address_from_seed(142);
+    const bytes victim_key = test::make_key(141);
+    const bytes attacker_key = test::make_key(142);
+
+    auto db = std::make_unique<state::MemoryStorage>();
+    expect(db->put_metadata("chainstate_height", utils::encode_u64_le(act)), "seed height");
+    expect(db->put_metadata("chainstate_utxo_count", utils::encode_u64_le(0)), "seed utxo count");
+    expect(db->put_metadata("idx_epoch", bytes(32, '1')), "seed idx_epoch");
+    state::ChainState state(std::move(db));
+    expect(state.set_height(act), "set height");
+
+    const auto attacker_cb = Transaction::create_coinbase(1, attacker, 10 * COIN);
+    const auto victim_cb = Transaction::create_coinbase(2, victim, 10 * COIN);
+    expect(state.apply_transaction(attacker_cb, 1, true), "seed attacker cb");
+    expect(state.apply_transaction(victim_cb, 2, true), "seed victim cb");
+
+    Transaction spoofed;
+    spoofed.version = 2;
+    spoofed.type = TransactionType::CARD_PROGRAM_DEFINE;
+    spoofed.timestamp = 1700000300;
+    spoofed.card_program_id = test::hash_from_seed(143);
+    spoofed.card_issuer = victim;
+    spoofed.card_policy_id = 1;
+    spoofed.card_chip_vendor = "NXP";
+    spoofed.card_chip_os = "JCOP4";
+    spoofed.card_applet_aid = "A0000001";
+    spoofed.card_applet_version = 1;
+    spoofed.card_applet_package_hash = test::hash_from_seed(144);
+    spoofed.card_scope_id = test::hash_from_seed(145);
+    spoofed.card_corporate_policy.version = 1;
+    spoofed.card_corporate_policy.mint = {1, {attacker}};
+    spoofed.card_corporate_policy.freeze = {1, {attacker}};
+    spoofed.card_corporate_policy.operations = {1, {attacker}};
+    spoofed.card_corporate_policy.recovery = {1, {attacker}};
+    spoofed.card_corporate_policy.compliance_policy_hash = test::hash_from_seed(146);
+    spoofed.inputs = {{attacker_cb.get_hash(), 0}};
+    spoofed.outputs = {{attacker_cb.outputs[0].value - 50000, attacker, {}}};
+    spoofed.sign_input(0, attacker_key);
+
+    state::CardProjection post_hardening(state, act);
+    check(!post_hardening.try_apply(spoofed),
+          "F-STATE-10 CardProjection rejects spoofed CARD_PROGRAM_DEFINE v1 at hardening height");
+
+    state::CardProjection pre_hardening(state, act - 1);
+    check(pre_hardening.try_apply(spoofed),
+          "F-STATE-10 CardProjection preserves pre-activation compatibility below hardening height");
+
+    Transaction legitimate = spoofed;
+    legitimate.inputs = {{attacker_cb.get_hash(), 0}, {victim_cb.get_hash(), 0}};
+    legitimate.outputs = {{attacker_cb.outputs[0].value + victim_cb.outputs[0].value - 50000, victim, {}}};
+    legitimate.sign_input(0, attacker_key);
+    legitimate.sign_input(1, victim_key);
+    check(post_hardening.try_apply(legitimate),
+          "F-STATE-10 CardProjection accepts authorized CARD_PROGRAM_DEFINE v1 with card_issuer input");
+}
 }
 
 int main(int argc, char** argv) {
@@ -263,6 +327,7 @@ int main(int argc, char** argv) {
             test_capacity_and_rejection();
             test_program_isolation();
             test_resume_order();
+            test_projection_hardening_enforcement();
         }
         size_t failed = 0;
         for (const auto& result : checks) {

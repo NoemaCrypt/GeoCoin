@@ -98,7 +98,7 @@ bool verify_merkle_path(const Hash256& tx_hash,
         current_index /= 2;
     }
 
-    return current_hash == merkle_root;
+    return current_index == 0 && current_hash == merkle_root;
 }
 
 } // namespace geocoin::core

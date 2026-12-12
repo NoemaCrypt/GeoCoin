@@ -202,12 +202,12 @@ bool ChainState::interest_distribution_matches_(const core::Transaction& tx, Hei
     return true;
 }
 
-bool ChainState::validate_interest_distribution_(const core::Transaction& tx) const {
+bool ChainState::validate_interest_distribution_(
+    const core::Transaction& tx,
+    Height evaluation_height
+) const {
     // Common rules were checked by validate_transaction_impl before dispatch.
-    if (current_height_ == (std::numeric_limits<Height>::max)()) {
-        return false;
-    }
-    return interest_distribution_matches_(tx, current_height_ + 1);
+    return interest_distribution_matches_(tx, evaluation_height);
 }
 
 bool ChainState::revert_interest_distribution_(const core::Transaction& tx) {

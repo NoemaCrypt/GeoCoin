@@ -2,11 +2,13 @@
 
 #include "geocoin/types.hpp"
 
-#include <cstdint>
 #include <algorithm>
-#include <functional>
-#include <cstdio>
+#include <atomic>
 #include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <functional>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -89,6 +91,37 @@ public:
         const auto us = std::max<int64_t>(1, std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count());
         const auto estimate = static_cast<uint64_t>(static_cast<long double>(hashes) * 100000.0L / us);
         attempts_ = std::max<uint64_t>(1024, std::min({limit_, attempts_ * 4, estimate}));
+    }
+};
+
+class MultiGpuCoordinator {
+    std::atomic<bool> stop_{false};
+    std::atomic<bool> found_{false};
+    std::mutex mutex_;
+public:
+    bool should_stop() const noexcept { return stop_.load(std::memory_order_acquire); }
+    bool has_found() const noexcept { return found_.load(std::memory_order_acquire); }
+    bool record_solution(MiningResult& result, int device_id, uint64_t nonce, const Hash256& hash)
+    {
+        bool expected = false;
+        if (!found_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+            return false;
+        }
+        stop_.store(true, std::memory_order_release);
+        std::lock_guard<std::mutex> lock(mutex_);
+        result.nonce = nonce;
+        result.hash = hash;
+        result.device_id = device_id;
+        result.found = true;
+        return true;
+    }
+    void record_error(MiningResult& result, const std::string& message)
+    {
+        stop_.store(true, std::memory_order_release);
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (result.error.empty()) {
+            result.error = message;
+        }
     }
 };
 

@@ -169,18 +169,52 @@ def check(source, profile, platform, root=ROOT):
     return len(files)
 
 
+def create_zip(source: Path, output: Path):
+    source = source.resolve()
+    if not source.is_dir():
+        raise ValueError(f"Zip source directory does not exist: {source}")
+    output_resolved = output.resolve()
+    if output_resolved.is_relative_to(source):
+        raise ValueError("Zip output path must not be inside the source directory")
+    files = []
+    for path in source.rglob("*"):
+        if path.is_symlink():
+            raise ValueError(f"Unexpected symbolic link: {path.relative_to(source)}")
+        if path.is_file():
+            rel = path.relative_to(source).as_posix()
+            relative_path(rel)
+            files.append((rel, path))
+    files.sort(key=lambda item: item[0])
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for rel, path in files:
+            archive.write(path, arcname=rel)
+    return len(files)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("stage", "check", "notices"))
+    parser.add_argument("command", choices=("stage", "check", "notices", "zip"))
     parser.add_argument("--root", type=Path, default=ROOT)
-    parser.add_argument("--profile", choices=("user", "admin", "sdk"), required=True)
-    parser.add_argument("--platform", choices=("linux", "windows"), required=True)
+    parser.add_argument("--profile", choices=("user", "admin", "sdk"))
+    parser.add_argument("--platform", choices=("linux", "windows"))
     parser.add_argument("--build-dir", type=Path)
+    parser.add_argument("--source", type=Path)
     parser.add_argument("--library", type=Path, action="append", default=[])
     parser.add_argument("--dependencies-root", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     try:
+        if args.command == "zip":
+            if args.source is None:
+                parser.error("zip requires --source")
+            count = create_zip(args.source, args.output)
+            print(f"Created zip archive {args.output}: {count} files")
+            return
+        if args.profile is None:
+            parser.error(f"{args.command} requires --profile")
+        if args.platform is None:
+            parser.error(f"{args.command} requires --platform")
         if args.command == "stage":
             if args.build_dir is None:
                 parser.error("stage requires --build-dir")

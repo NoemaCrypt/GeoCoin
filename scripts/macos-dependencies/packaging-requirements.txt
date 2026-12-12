@@ -1,3 +1,9 @@
+# Pinned macOS DMG packaging dependencies.
+# Regenerate with verified SHA-256 digests on macOS arm64 using pip-tools:
+#   pip-compile --generate-hashes --output-file=scripts/macos-dependencies/packaging-requirements.txt \
+#     scripts/macos-dependencies/packaging-requirements.in
+# When --hash=sha256: entries are present, scripts/bootstrap-macos.sh
+# automatically passes --require-hashes to pip install.
 dmgbuild==1.6.7
 ds-store==1.3.4
 mac-alias==2.2.4

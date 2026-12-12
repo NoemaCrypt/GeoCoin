@@ -275,7 +275,7 @@ public:
      */
     Height get_height() const {
         std::lock_guard<std::recursive_mutex> lock(mutex_);
-        return chain_active_.height();
+        return chain_active_.empty() ? 0 : chain_active_.height();
     }
 
     /**
@@ -322,6 +322,12 @@ public:
      * Получить блок по высоте (из активной цепи)
      */
     bool get_block_by_height(Height height, Block& block) const;
+
+    /**
+     * Восстановить witness-данные для уже сохранённого блока без изменения
+     * активной цепи, best tip или метаданных индекса.
+     */
+    bool restore_block_witness(const Block& block);
 
     /**
      * Получить снимок всех "tip" веток (активной и форков).
@@ -422,6 +428,7 @@ private:
 
     // Shared transition/compensation path for automatic and explicit switches.
     bool transition_to_tip(chain::BlockIndex* target_tip, consensus::ValidationState& state);
+    void rebase_policy_checkpoint_if_needed(const chain::BlockIndex* fork);
 
     /**
      * Пометить всех потомков failed-блока как FAILED_CHILD.

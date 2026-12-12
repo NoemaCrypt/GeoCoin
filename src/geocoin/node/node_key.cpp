@@ -115,7 +115,7 @@ int open_existing_key(const std::filesystem::path& path)
 #if defined(_WIN32)
     HANDLE handle = ::CreateFileW(
         path.c_str(),
-        GENERIC_READ | READ_CONTROL | WRITE_DAC,
+        GENERIC_READ | READ_CONTROL,
         FILE_SHARE_READ,
         nullptr,
         OPEN_EXISTING,
@@ -130,7 +130,7 @@ int open_existing_key(const std::filesystem::path& path)
         return -1;
     }
     if (!utils::is_regular_nonreparse_file(handle) ||
-        !utils::restrict_file_to_current_user(handle)) {
+        !utils::is_file_private_to_current_user(handle)) {
         (void)::CloseHandle(handle);
         errno = EACCES;
         return -1;
@@ -141,7 +141,11 @@ int open_existing_key(const std::filesystem::path& path)
     }
     return fd;
 #else
-    return ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    int open_flags = O_RDONLY | O_NOFOLLOW | O_CLOEXEC;
+#ifdef O_NONBLOCK
+    open_flags |= O_NONBLOCK;
+#endif
+    return ::open(path.c_str(), open_flags);
 #endif
 }
 

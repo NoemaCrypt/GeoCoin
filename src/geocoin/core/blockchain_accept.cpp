@@ -26,10 +26,59 @@ bool Blockchain::process_new_block(
         return false;
     }
 
+    const Hash256 block_hash = block.get_hash();
     const chain::BlockIndex* prev_index = nullptr;
     const bool is_genesis = (block.header.prev_block_hash == Hash256{});
+    struct VerifyModeGuard {
+        std::optional<Hash256>& slot;
+        std::optional<Hash256> previous;
+        ~VerifyModeGuard() { slot = previous; }
+    };
+    const auto accept_and_activate_locked = [&](bool mark_preverified) {
+        const auto previous_preverified = preverified_block_hash_;
+        if (mark_preverified) {
+            preverified_block_hash_ = block_hash;
+        } else {
+            preverified_block_hash_.reset();
+        }
+        VerifyModeGuard guard{preverified_block_hash_, previous_preverified};
+
+        // Этап 2: Принять блок в индекс
+        chain::BlockIndex* index = nullptr;
+        if (!accept_block(block, state, &index)) {
+            record_block_reject_(state, false);
+            return false;
+        }
+
+        // Этап 3: Активировать лучшую цепь
+        const bool ok = activate_best_chain(state, &block);
+        if (!ok) {
+            const bool policy_reject =
+                (state.get_reject_code() == consensus::RejectCode::CHECKPOINT) &&
+                (state.get_reject_reason().rfind("policy-checkpoint", 0) == 0);
+            record_block_reject_(state, policy_reject);
+        }
+        return ok;
+    };
+
     {
         std::lock_guard<std::recursive_mutex> lock(mutex_);
+        if (const chain::BlockIndex* known_index = find_block_index(block_hash)) {
+            if (known_index->is_failed()) {
+                state.invalid(
+                    consensus::RejectCode::DUPLICATE,
+                    "duplicate-invalid",
+                    "block is already known to be invalid"
+                );
+                record_block_reject_(state, false);
+                return false;
+            }
+            if (known_index->has_data()) {
+                // Stay under mutex_ so concurrent prune_history() cannot clear
+                // HAVE_DATA between this check and accept_block().
+                return accept_and_activate_locked(/*mark_preverified=*/false);
+            }
+        }
         if (!is_genesis) {
             prev_index = find_block_index(block.header.prev_block_hash);
             if (!prev_index) {
@@ -64,30 +113,7 @@ bool Blockchain::process_new_block(
     }
 
     std::lock_guard<std::recursive_mutex> lock(mutex_);
-    const auto previous_preverified = preverified_block_hash_;
-    preverified_block_hash_ = block.get_hash();
-    struct VerifyModeGuard {
-        std::optional<Hash256>& slot;
-        std::optional<Hash256> previous;
-        ~VerifyModeGuard() { slot = previous; }
-    } guard{preverified_block_hash_, previous_preverified};
-
-    // Этап 2: Принять блок в индекс
-    chain::BlockIndex* index = nullptr;
-    if (!accept_block(block, state, &index)) {
-        record_block_reject_(state, false);
-        return false;
-    }
-
-    // Этап 3: Активировать лучшую цепь
-    const bool ok = activate_best_chain(state, &block);
-    if (!ok) {
-        const bool policy_reject =
-            (state.get_reject_code() == consensus::RejectCode::CHECKPOINT) &&
-            (state.get_reject_reason().rfind("policy-checkpoint", 0) == 0);
-        record_block_reject_(state, policy_reject);
-    }
-    return ok;
+    return accept_and_activate_locked(/*mark_preverified=*/true);
 }
 
 bool Blockchain::accept_block(
@@ -138,6 +164,9 @@ bool Blockchain::accept_block(
                                  "block precedes or diverges from retained history", false);
         }
     }
+    if (!is_genesis && !prev_index->has_data() && !chain_active_.contains(prev_index)) {
+        return state.error("prev block body missing");
+    }
     if (known_index && known_index->has_data()) {
         if (out_index) *out_index = known_index;
         return true;
@@ -149,27 +178,28 @@ bool Blockchain::accept_block(
     }
 
     // Добавляем в индекс
+    const bool inserted_new_index = (known_index == nullptr);
     chain::BlockIndex* index = known_index;
     if (!index) {
         index = add_to_block_index(block);
         if (!index) {
             return state.error("failed to add to index");
         }
+        index->height = height;
+        index->chain_work = compute_chainwork(prev_index, block.header.bits);
+        build_skip(index);
     } else if (index->height != height || index->prev != prev_index) {
         record_permanent_failure(index);
         return state.error("known block index context mismatch");
     }
 
-    index->height = height;
-
-    // Вычисляем chainwork
-    index->chain_work = compute_chainwork(prev_index, block.header.bits);
-
-    // Строим skip указатель
-    build_skip(index);
-
     // Сохраняем на диск
     if (!save_block_to_disk(block, index, height)) {
+        if (inserted_new_index) {
+            block_index_candidates_.erase(index);
+            valid_ancestry_.erase(index);
+            block_index_.erase(block_hash);
+        }
         return state.error("failed to save to disk");
     }
     if (block_storage_ &&
@@ -185,7 +215,7 @@ bool Blockchain::accept_block(
 
     // Помечаем, что данные есть
     index->status |= chain::BlockStatus::HAVE_DATA;
-    index->status |= chain::BlockStatus::VALID_TRANSACTIONS;
+    index->raise_validity(chain::BlockStatus::VALID_TRANSACTIONS);
 
     // Добавляем в кандидаты
     block_index_candidates_.insert(index);

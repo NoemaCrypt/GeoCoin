@@ -159,4 +159,46 @@ void Blockchain::maybe_update_policy_checkpoint() {
     );
 }
 
+void Blockchain::rebase_policy_checkpoint_if_needed(const chain::BlockIndex* fork) {
+    if (!has_policy_checkpoint_) {
+        return;
+    }
+
+    const chain::BlockIndex* active_cp = chain_active_[policy_checkpoint_height_];
+    if (active_cp && active_cp->get_block_hash() == policy_checkpoint_hash_) {
+        return;
+    }
+
+    const chain::BlockIndex* rebased =
+        (fork && chain_active_.contains(fork))
+            ? fork
+            : (chain_active_[0] ? chain_active_[0] : chain_active_.tip());
+
+    if (!rebased) {
+        has_policy_checkpoint_ = false;
+        policy_checkpoint_height_ = 0;
+        policy_checkpoint_hash_ = {};
+        return;
+    }
+
+    const Height rebased_height = rebased->height;
+    const Hash256 rebased_hash = rebased->get_block_hash();
+    if (block_storage_ && !block_storage_->set_policy_checkpoint(rebased_hash, rebased_height)) {
+        GEO_LOG_WARN(
+            "blockchain",
+            "Failed to persist rebased policy checkpoint at height " << rebased_height
+        );
+    }
+
+    has_policy_checkpoint_ = true;
+    policy_checkpoint_height_ = rebased_height;
+    policy_checkpoint_hash_ = rebased_hash;
+
+    GEO_LOG_INFO(
+        "blockchain",
+        "Policy checkpoint rebased after reorg: height=" << rebased_height
+            << ", hash=" << HashToHex(rebased_hash)
+    );
+}
+
 } // namespace geocoin::core

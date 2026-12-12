@@ -17,6 +17,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #else
+#include <arpa/inet.h>
 #include <fcntl.h>
 #include <netdb.h>
 #include <poll.h>
@@ -114,6 +115,44 @@ size_t max_socket_io_size() noexcept {
 #endif
 }
 
+std::string sockaddr_to_normalized_ip(const sockaddr* addr) {
+    if (!addr) {
+        return {};
+    }
+    char ip_text[INET6_ADDRSTRLEN] = {};
+    if (addr->sa_family == AF_INET) {
+        const auto* in4 = reinterpret_cast<const sockaddr_in*>(addr);
+        if (::inet_ntop(AF_INET, &in4->sin_addr, ip_text, sizeof(ip_text)) != nullptr) {
+            return NetworkUtils::normalize_ip_address(ip_text);
+        }
+    } else if (addr->sa_family == AF_INET6) {
+        const auto* in6 = reinterpret_cast<const sockaddr_in6*>(addr);
+        if (::inet_ntop(AF_INET6, &in6->sin6_addr, ip_text, sizeof(ip_text)) != nullptr) {
+            return NetworkUtils::normalize_ip_address(ip_text);
+        }
+    }
+    return {};
+}
+
+std::string peer_ip_from_socket(SocketHandle fd) {
+    if (fd < 0) {
+        return {};
+    }
+    sockaddr_storage storage{};
+    socket_length_t length = sizeof(storage);
+    if (::getpeername(
+#ifdef _WIN32
+            static_cast<SOCKET>(fd),
+#else
+            fd,
+#endif
+            reinterpret_cast<sockaddr*>(&storage),
+            &length) != 0) {
+        return {};
+    }
+    return sockaddr_to_normalized_ip(reinterpret_cast<const sockaddr*>(&storage));
+}
+
 int wait_writable(SocketHandle fd, std::chrono::milliseconds timeout) noexcept {
     if (timeout.count() <= 0) {
         timeout = std::chrono::milliseconds(1);
@@ -149,9 +188,12 @@ public:
     TcpPeerTransport(std::string address, detail::SocketOwner connected_socket)
         : address_(std::move(address)), socket_(std::move(connected_socket)) {
         ensure_socket_runtime_initialized();
-        if (socket_.get() >= 0 && !set_non_blocking(socket_.get())) {
-            GEO_LOG_WARN("network", "Failed to set accepted peer socket non-blocking");
-            close();
+        if (socket_.get() >= 0) {
+            remote_ip_ = peer_ip_from_socket(socket_.get());
+            if (!set_non_blocking(socket_.get())) {
+                GEO_LOG_WARN("network", "Failed to set accepted peer socket non-blocking");
+                close();
+            }
         }
     }
 
@@ -284,7 +326,12 @@ public:
                 }
             }
 
-            socket_.reset(fd);
+            const std::string resolved_ip = sockaddr_to_normalized_ip(candidate->ai_addr);
+            {
+                std::lock_guard<std::mutex> lock(send_mutex_);
+                socket_.reset(fd);
+                remote_ip_ = resolved_ip;
+            }
             return true;
         }
 
@@ -300,15 +347,16 @@ public:
 
     void close() noexcept override {
         std::lock_guard<std::mutex> lock(send_mutex_);
-        outbound_chunks_.clear();
-        outbound_offset_ = 0;
-        outbound_queued_bytes_ = 0;
-        outbound_stalled_ = false;
-        socket_.reset();
+        close_locked();
     }
 
     bool is_open() const noexcept override {
         return socket_.get() >= 0;
+    }
+
+    std::string remote_ip() const override {
+        std::lock_guard<std::mutex> lock(send_mutex_);
+        return remote_ip_;
     }
 
     std::ptrdiff_t send(const bytes& data) override {
@@ -323,7 +371,6 @@ public:
 
         size_t total_sent = 0;
         if (outbound_chunks_.empty()) {
-            const auto wait_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(80);
             while (total_sent < data.size()) {
                 const size_t chunk_size = std::min(data.size() - total_sent, max_socket_io_size());
                 const std::ptrdiff_t sent = send_nonblocking_once(
@@ -332,24 +379,9 @@ public:
                 );
                 if (sent > 0) {
                     total_sent += static_cast<size_t>(sent);
-                    outbound_stalled_ = false;
                     continue;
                 }
                 if (sent == kWouldBlock) {
-                    // Allow a live peer's small kernel buffer a brief bounded budget (<=80ms total)
-                    // to drain; once stalled, subsequent sends spend 0ms waiting so slow-read
-                    // peers cannot freeze the P2P event loop.
-                    if (!outbound_stalled_) {
-                        const auto now = std::chrono::steady_clock::now();
-                        if (now < wait_deadline) {
-                            const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                wait_deadline - now
-                            );
-                            if (rem.count() > 0 && wait_writable(socket_.get(), rem) > 0) {
-                                continue;
-                            }
-                        }
-                    }
                     break;
                 }
                 GEO_LOG_WARN("network", "Peer transport send failed (error=" << last_socket_error() << ")");
@@ -373,9 +405,9 @@ public:
             }
             outbound_chunks_.emplace_back(data.begin() + static_cast<std::ptrdiff_t>(total_sent), data.end());
             outbound_queued_bytes_ += remaining;
-            if (!outbound_stalled_) {
-                outbound_stalled_ = true;
-                outbound_stall_since_ = std::chrono::steady_clock::now();
+            if (outbound_progress_window_start_ == std::chrono::steady_clock::time_point{}) {
+                outbound_progress_window_start_ = std::chrono::steady_clock::now();
+                outbound_progress_window_bytes_ = 0;
             }
         }
 
@@ -445,12 +477,15 @@ public:
 
 private:
     static constexpr std::ptrdiff_t kWouldBlock = -2;
+    static constexpr size_t kMinOutboundDrainBytesPerWindow = 64 * 1024;
+    static constexpr auto kOutboundProgressWindow = std::chrono::seconds(15);
 
     void close_locked() noexcept {
         outbound_chunks_.clear();
         outbound_offset_ = 0;
         outbound_queued_bytes_ = 0;
-        outbound_stalled_ = false;
+        outbound_progress_window_start_ = {};
+        outbound_progress_window_bytes_ = 0;
         socket_.reset();
     }
 
@@ -506,7 +541,15 @@ private:
                 outbound_queued_bytes_ = (advanced >= outbound_queued_bytes_)
                     ? 0
                     : (outbound_queued_bytes_ - advanced);
-                outbound_stalled_ = false;
+                const size_t max_size_t = (std::numeric_limits<size_t>::max)();
+                outbound_progress_window_bytes_ =
+                    (advanced > max_size_t - outbound_progress_window_bytes_)
+                        ? max_size_t
+                        : (outbound_progress_window_bytes_ + advanced);
+                if (outbound_progress_window_bytes_ >= kMinOutboundDrainBytesPerWindow) {
+                    outbound_progress_window_start_ = std::chrono::steady_clock::now();
+                    outbound_progress_window_bytes_ = 0;
+                }
                 if (outbound_offset_ >= front.size()) {
                     outbound_chunks_.pop_front();
                     outbound_offset_ = 0;
@@ -515,29 +558,40 @@ private:
             }
             if (sent == kWouldBlock) {
                 const auto now = std::chrono::steady_clock::now();
-                if (!outbound_stalled_) {
-                    outbound_stalled_ = true;
-                    outbound_stall_since_ = now;
-                } else if (now - outbound_stall_since_ > std::chrono::seconds(15)) {
-                    GEO_LOG_WARN("network", "Peer outbound send stalled >15s; closing " << address_);
-                    return false;
+                if (outbound_progress_window_start_ == std::chrono::steady_clock::time_point{}) {
+                    outbound_progress_window_start_ = now;
+                    outbound_progress_window_bytes_ = 0;
+                } else if (now - outbound_progress_window_start_ > kOutboundProgressWindow) {
+                    if (outbound_progress_window_bytes_ >= kMinOutboundDrainBytesPerWindow) {
+                        outbound_progress_window_start_ = now;
+                        outbound_progress_window_bytes_ = 0;
+                    } else {
+                        GEO_LOG_WARN(
+                            "network",
+                            "Peer outbound drain stalled (" << outbound_progress_window_bytes_
+                                << " bytes in >15s); closing " << address_
+                        );
+                        return false;
+                    }
                 }
                 return true;
             }
             return false;
         }
-        outbound_stalled_ = false;
+        outbound_progress_window_start_ = {};
+        outbound_progress_window_bytes_ = 0;
         return true;
     }
 
     std::string address_;
+    std::string remote_ip_;
     detail::SocketOwner socket_;
     mutable std::mutex send_mutex_;
     std::deque<bytes> outbound_chunks_;
     size_t outbound_offset_{0};
     size_t outbound_queued_bytes_{0};
-    bool outbound_stalled_{false};
-    std::chrono::steady_clock::time_point outbound_stall_since_{};
+    std::chrono::steady_clock::time_point outbound_progress_window_start_{};
+    size_t outbound_progress_window_bytes_{0};
 };
 
 } // namespace

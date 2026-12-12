@@ -25,6 +25,10 @@ struct DiscoveredPeer {
     bool is_seed;           // Является ли seed нодой
 
     std::string to_string() const {
+        if (ip.find(':') != std::string::npos &&
+            !(ip.size() >= 2 && ip.front() == '[' && ip.back() == ']')) {
+            return "[" + ip + "]:" + std::to_string(port);
+        }
         return ip + ":" + std::to_string(port);
     }
 };
@@ -116,6 +120,7 @@ public:
      * @param force Принудительно запросить DNS даже если есть пиры
      */
     void start_dns_thread(size_t peer_count = 0, bool force = false);
+    void start_dns_thread(std::function<size_t()> peer_count_provider, bool force = false);
 
     /**
      * @brief Остановить поток DNS разрешения

@@ -54,6 +54,11 @@ bool MultisigVerifier::verify_multisig_spend(
     const MultisigConfig& multisig_config,
     bool require_canonical
 ) const {
+    if (!angle_store_) {
+        GEO_LOG_ERROR("multisig", "Angle commitment store is not available");
+        return false;
+    }
+
     if (SyncDebugEnabled()) {
         GEO_LOG_DEBUG("multisig", "Verifying MULTISIG_SPEND transaction");
     }
@@ -283,6 +288,11 @@ bool MultisigVerifier::verify_multisig_spend(
     const core::Transaction& tx,
     bool require_canonical
 ) const {
+    if (!angle_store_) {
+        GEO_LOG_ERROR("multisig", "Angle commitment store is not available");
+        return false;
+    }
+
     // Получаем multisig адрес из первого angle commitment
     if (tx.angle_commitment_hashes.empty()) {
         GEO_LOG_ERROR("multisig", "No angle commitments in MULTISIG_SPEND");
@@ -337,6 +347,11 @@ bool MultisigVerifier::verify_delegation_proof(
     const core::Transaction& tx,
     bool require_canonical
 ) const {
+    if (!angle_store_) {
+        GEO_LOG_ERROR("multisig", "Angle commitment store is not available");
+        return false;
+    }
+
     if (SyncDebugEnabled()) {
         GEO_LOG_DEBUG("multisig", "Verifying DELEGATION_PROOF transaction");
     }
@@ -375,6 +390,14 @@ bool MultisigVerifier::verify_delegation_proof(
         GEO_LOG_ERROR("multisig", "primary_participants contains duplicates");
         return false;
     }
+    if (require_canonical) {
+        for (const auto& participant : tx.primary_participants) {
+            if (!crypto::verify_address(participant)) {
+                GEO_LOG_ERROR("multisig", "primary_participants contains invalid address");
+                return false;
+            }
+        }
+    }
     if (!address_matches_multisig_config(tx.primary_multisig_address, primary_m, primary_n, tx.primary_participants)) {
         GEO_LOG_ERROR("multisig", "primary_multisig_address does not match (m,n,primary_participants)");
         return false;
@@ -393,6 +416,14 @@ bool MultisigVerifier::verify_delegation_proof(
     if (!unique_addresses(tx.delegated_participants)) {
         GEO_LOG_ERROR("multisig", "delegated_participants contains duplicates");
         return false;
+    }
+    if (require_canonical) {
+        for (const auto& participant : tx.delegated_participants) {
+            if (!crypto::verify_address(participant)) {
+                GEO_LOG_ERROR("multisig", "delegated_participants contains invalid address");
+                return false;
+            }
+        }
     }
     if (!address_matches_multisig_config(
             tx.delegated_multisig_address, delegated_m, delegated_n, tx.delegated_participants)) {
@@ -524,6 +555,11 @@ bool MultisigVerifier::verify_revoke_delegation(
     const core::Transaction& delegation_proof_tx,
     bool require_canonical
 ) const {
+    if (!angle_store_) {
+        GEO_LOG_ERROR("multisig", "Angle commitment store is not available");
+        return false;
+    }
+
     if (SyncDebugEnabled()) {
         GEO_LOG_DEBUG("multisig", "Verifying REVOKE_DELEGATION transaction");
     }
@@ -698,6 +734,11 @@ bool MultisigVerifier::verify_hierarchical_spend(
     const core::Transaction& delegation_proof_tx,
     bool require_canonical
 ) const {
+    if (!angle_store_) {
+        GEO_LOG_ERROR("multisig", "Angle commitment store is not available");
+        return false;
+    }
+
     if (SyncDebugEnabled()) {
         GEO_LOG_DEBUG("multisig", "Verifying HIERARCHICAL_SPEND transaction");
     }

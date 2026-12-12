@@ -5,14 +5,33 @@
 
 namespace geocoin::utils {
 
-/** Overwrite and clear a contiguous mutable container. */
+/** Overwrite a contiguous mutable container in place without changing its size. */
 template <typename Container>
-void cleanse_container(Container& value) noexcept
+void secure_zero_container(Container& value) noexcept
 {
     if (!value.empty()) {
         using Element = typename Container::value_type;
         OPENSSL_cleanse(value.data(), value.size() * sizeof(Element));
-        value.clear();
+    }
+}
+
+/** Overwrite and clear a contiguous mutable container. */
+template <typename Container>
+void cleanse_container(Container& value) noexcept
+{
+    secure_zero_container(value);
+    value.clear();
+}
+
+/** Overwrite, clear, and shrink a contiguous mutable container. */
+template <typename Container>
+void secure_clear_and_shrink(Container& c) noexcept
+{
+    secure_zero_container(c);
+    c.clear();
+    try {
+        c.shrink_to_fit();
+    } catch (...) {
     }
 }
 

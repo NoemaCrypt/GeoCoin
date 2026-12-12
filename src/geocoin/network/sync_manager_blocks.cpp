@@ -429,6 +429,83 @@ bool SyncManager::handle_block(std::shared_ptr<Peer> peer, const core::Block& bl
         return submission;
     };
 
+    auto drain_active_pending = [&]() {
+        while (true) {
+            const Height next_height = blockchain_->get_height() + 1;
+            const auto* active_tip = blockchain_->get_tip();
+            const Hash256 expected_prev = active_tip ? active_tip->get_block_hash() : Hash256{};
+            std::shared_ptr<core::Block> pending_block;
+            {
+                std::lock_guard<std::mutex> lock(pending_mutex_);
+                auto it = pending_blocks_.find(next_height);
+                if (it == pending_blocks_.end()) {
+                    break;
+                }
+                if (!it->second) {
+                    pending_blocks_.erase(it);
+                    break;
+                }
+                if (expected_prev != Hash256{} &&
+                    it->second->header.prev_block_hash != expected_prev) {
+                    break;
+                }
+                pending_block = it->second;
+                pending_blocks_.erase(it);
+            }
+
+            if (SyncDebugEnabled()) {
+                GEO_LOG_DEBUG("sync", "Applying buffered block at height " << next_height);
+            }
+
+            if (!timed_apply(*pending_block, next_height, false).is_accepted()) {
+                if (!discard_failed_header_branch(pending_block->get_hash())) {
+                    requeue_block_download(pending_block->get_hash());
+                }
+                break;
+            }
+
+            on_block_applied(*pending_block, next_height);
+        }
+    };
+
+    auto drain_side_branch_pending = [&](Hash256 parent_hash, Height parent_height) {
+        while (true) {
+            if (parent_height == (std::numeric_limits<Height>::max)()) {
+                break;
+            }
+            const Height next_height = parent_height + 1;
+            std::shared_ptr<core::Block> pending_block;
+            {
+                std::lock_guard<std::mutex> lock(pending_mutex_);
+                auto it = pending_blocks_.find(next_height);
+                if (it == pending_blocks_.end() || !it->second ||
+                    it->second->header.prev_block_hash != parent_hash) {
+                    break;
+                }
+                pending_block = it->second;
+                pending_blocks_.erase(it);
+            }
+
+            const Height height_before = blockchain_->get_height();
+            if (!timed_apply(*pending_block, next_height, true).is_accepted()) {
+                if (!discard_failed_header_branch(pending_block->get_hash())) {
+                    requeue_block_download(pending_block->get_hash());
+                }
+                break;
+            }
+
+            const Hash256 child_hash = pending_block->get_hash();
+            if (blockchain_->get_height() > height_before) {
+                on_block_applied(*pending_block, next_height);
+                drain_active_pending();
+                break;
+            }
+            drain_orphan_blocks(child_hash);
+            parent_hash = child_hash;
+            parent_height = next_height;
+        }
+    };
+
     if (block_height == our_height + 1) {
         if (SyncDebugEnabled()) {
             GEO_LOG_DEBUG("sync", "Applying next block at height " << block_height);
@@ -452,83 +529,83 @@ bool SyncManager::handle_block(std::shared_ptr<Peer> peer, const core::Block& bl
             retry_failed_download(submission.outcome == services::SubmissionOutcome::REJECTED);
             return false;
         }
-        on_block_applied(block, block_height);
-
-        while (true) {
-            const Height next_height = blockchain_->get_height() + 1;
-            std::shared_ptr<core::Block> pending_block;
-            {
-                std::lock_guard<std::mutex> lock(pending_mutex_);
-                auto it = pending_blocks_.find(next_height);
-                if (it == pending_blocks_.end()) {
-                    break;
-                }
-                pending_block = it->second;
-                pending_blocks_.erase(it);
-            }
-
-            if (SyncDebugEnabled()) {
-                GEO_LOG_DEBUG("sync", "Applying buffered block at height " << next_height);
-            }
-
-            if (!pending_block) break;
-            if (!timed_apply(*pending_block, next_height, false).is_accepted()) {
-                if (!discard_failed_header_branch(pending_block->get_hash())) {
-                    requeue_block_download(pending_block->get_hash());
-                }
-                break;
-            }
-
-            on_block_applied(*pending_block, next_height);
+        if (blockchain_->get_height() > our_height) {
+            on_block_applied(block, block_height);
+            drain_active_pending();
+        } else {
+            drain_orphan_blocks(block_hash);
+            drain_side_branch_pending(block_hash, block_height);
         }
     } else if (block_height > our_height + 1) {
-        if (SyncDebugEnabled()) {
-            GEO_LOG_DEBUG(
-                "sync",
-                "Buffering out-of-order block (expected " << (our_height + 1)
-                    << ", got " << block_height << ")"
-            );
-        }
-        consensus::ValidationState pending_state;
-        if (!block_prev_index ||
-            !consensus::contextual_check_block_header(
-                block.header,
-                pending_state,
-                block_prev_index) ||
-            !consensus::check_block(
-                block,
-                pending_state,
-                consensus::ValidationMode::HEADER_ONLY)) {
-            GEO_LOG_WARN(
-                "sync",
-                "Rejecting invalid out-of-order block before buffering: "
-                    << pending_state.get_reject_reason()
-            );
-            retry_failed_download(true);
-            return false;
-        }
-        std::vector<Hash256> evicted;
-        {
-            std::lock_guard<std::mutex> lock(pending_mutex_);
-            const auto existing = pending_blocks_.find(block_height);
-            if (existing != pending_blocks_.end() && existing->second &&
-                existing->second->get_hash() != block_hash) {
-                evicted.push_back(existing->second->get_hash());
-            }
-            pending_blocks_[block_height] = std::make_shared<core::Block>(block);
-            while (pending_blocks_.size() > max_pending_blocks_) {
-                auto last = std::prev(pending_blocks_.end());
-                if (last->second) evicted.push_back(last->second->get_hash());
-                pending_blocks_.erase(last);
-            }
-        }
-        for (const auto& hash : evicted) requeue_block_download(hash);
-
-        if (block_height > our_height + 2 && status_.load(std::memory_order_relaxed) == SyncStatus::SYNCING) {
+        if (block_prev_index && block_prev_index->has_data()) {
             if (SyncDebugEnabled()) {
-                GEO_LOG_DEBUG("sync", "Gap detected, requesting missing blocks...");
+                GEO_LOG_DEBUG(
+                    "sync",
+                    "Applying side-branch block with known parent data at height " << block_height
+                        << " (our height: " << our_height << ")"
+                );
             }
-            send_getheaders(peer);
+            const auto submission = timed_apply(block, block_height, true);
+            if (!submission.is_accepted()) {
+                retry_failed_download(submission.outcome == services::SubmissionOutcome::REJECTED);
+                return false;
+            }
+            if (blockchain_->get_height() > our_height) {
+                on_block_applied(block, block_height);
+                drain_active_pending();
+            } else {
+                drain_orphan_blocks(block_hash);
+                drain_side_branch_pending(block_hash, block_height);
+            }
+        } else {
+            if (SyncDebugEnabled()) {
+                GEO_LOG_DEBUG(
+                    "sync",
+                    "Buffering out-of-order block (expected " << (our_height + 1)
+                        << ", got " << block_height << ")"
+                );
+            }
+            consensus::ValidationState pending_state;
+            if (!block_prev_index ||
+                !consensus::contextual_check_block_header(
+                    block.header,
+                    pending_state,
+                    block_prev_index) ||
+                !consensus::check_block(
+                    block,
+                    pending_state,
+                    consensus::ValidationMode::HEADER_ONLY)) {
+                GEO_LOG_WARN(
+                    "sync",
+                    "Rejecting invalid out-of-order block before buffering: "
+                        << pending_state.get_reject_reason()
+                );
+                retry_failed_download(true);
+                return false;
+            }
+            std::vector<Hash256> evicted;
+            {
+                std::lock_guard<std::mutex> lock(pending_mutex_);
+                const auto existing = pending_blocks_.find(block_height);
+                if (existing != pending_blocks_.end() && existing->second &&
+                    existing->second->get_hash() != block_hash) {
+                    evicted.push_back(existing->second->get_hash());
+                }
+                pending_blocks_[block_height] = std::make_shared<core::Block>(block);
+                while (pending_blocks_.size() > max_pending_blocks_) {
+                    auto last = std::prev(pending_blocks_.end());
+                    if (last->second) evicted.push_back(last->second->get_hash());
+                    pending_blocks_.erase(last);
+                }
+            }
+            for (const auto& hash : evicted) requeue_block_download(hash);
+
+            if (block_height > our_height + 2 && status_.load(std::memory_order_relaxed) == SyncStatus::SYNCING) {
+                if (SyncDebugEnabled()) {
+                    GEO_LOG_DEBUG("sync", "Gap detected, requesting missing blocks...");
+                }
+                send_getheaders(peer);
+            }
         }
     } else {
         // Блок с высотой <= нашей текущей высоты
@@ -570,6 +647,11 @@ bool SyncManager::handle_block(std::shared_ptr<Peer> peer, const core::Block& bl
         // A retained side-branch body supplies parent context even before its
         // chain has enough work to replace the active tip.
         drain_orphan_blocks(block_hash);
+        if (blockchain_->get_height() > our_height) {
+            drain_active_pending();
+        } else {
+            drain_side_branch_pending(block_hash, block_height);
+        }
 
         if (SyncDebugEnabled()) {
             GEO_LOG_DEBUG("sync", "Alternative block processed");
@@ -611,10 +693,24 @@ bool SyncManager::handle_block(std::shared_ptr<Peer> peer, const core::Block& bl
     return true;
 }
 
+void SyncManager::prune_disconnected_peers() {
+    std::lock_guard<std::mutex> lock(peers_mutex_);
+    for (auto it = sync_peers_.begin(); it != sync_peers_.end();) {
+        if ((!it->second.peer || !it->second.peer->is_connected()) &&
+            it->second.requested_blocks.empty()) {
+            it = sync_peers_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    GEO_METRIC_SET("sync.active_peers", static_cast<int64_t>(sync_peers_.size()));
+}
+
 void SyncManager::update() {
     // Discovery can be pending before any target is validated, or after the
     // last known body completes. Service it independently of download status.
     update_headers_requests();
+    prune_disconnected_peers();
     if (status_.load(std::memory_order_relaxed) != SyncStatus::SYNCING) {
         return;
     }
@@ -1236,17 +1332,23 @@ void SyncManager::record_block_download_failure(const BlockDownloadInfo& info, b
     std::shared_ptr<Peer> peer_to_disconnect;
     {
         std::lock_guard<std::mutex> lock(peers_mutex_);
+        PeerSyncInfo* entry = nullptr;
         auto it = sync_peers_.find(info.peer_address);
         if (it == sync_peers_.end()) {
-            return;
+            if (!invalid_block || !info.peer) {
+                return;
+            }
+            entry = &get_sync_peer_locked(info.peer);
+        } else {
+            entry = &it->second;
         }
 
-        it->second.failed_blocks += 1;
-        if (invalid_block && it->second.invalid_block_score < std::numeric_limits<uint32_t>::max()) {
-            it->second.invalid_block_score += 1;
+        entry->failed_blocks += 1;
+        if (invalid_block && entry->invalid_block_score < std::numeric_limits<uint32_t>::max()) {
+            entry->invalid_block_score += 1;
         }
-        if (invalid_block && it->second.invalid_block_score >= 4) {
-            peer_to_disconnect = it->second.peer;
+        if (invalid_block && entry->invalid_block_score >= 4) {
+            peer_to_disconnect = entry->peer;
         }
     }
 

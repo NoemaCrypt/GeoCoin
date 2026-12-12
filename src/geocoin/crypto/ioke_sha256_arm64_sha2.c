@@ -32,15 +32,10 @@ void ioke_sha256_compress_arm64_sha2(uint32_t state[8], const uint8_t* data, siz
         ABEF_SAVE = STATE0;
         CDGH_SAVE = STATE1;
 
-        MSG0 = vld1q_u32((const uint32_t*)(data + 0));
-        MSG1 = vld1q_u32((const uint32_t*)(data + 16));
-        MSG2 = vld1q_u32((const uint32_t*)(data + 32));
-        MSG3 = vld1q_u32((const uint32_t*)(data + 48));
-
-        MSG0 = vreinterpretq_u32_u8(vrev32q_u8(vreinterpretq_u8_u32(MSG0)));
-        MSG1 = vreinterpretq_u32_u8(vrev32q_u8(vreinterpretq_u8_u32(MSG1)));
-        MSG2 = vreinterpretq_u32_u8(vrev32q_u8(vreinterpretq_u8_u32(MSG2)));
-        MSG3 = vreinterpretq_u32_u8(vrev32q_u8(vreinterpretq_u8_u32(MSG3)));
+        MSG0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(data + 0)));
+        MSG1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(data + 16)));
+        MSG2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(data + 32)));
+        MSG3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(data + 48)));
 
         TMP0 = vaddq_u32(MSG0, vld1q_u32(&SHA256_K_ARM64[0x00]));
 

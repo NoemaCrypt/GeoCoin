@@ -36,6 +36,28 @@
 
 namespace geocoin::wallet {
 
+namespace {
+bool witnesses_populated(const core::Transaction& tx) {
+    if (tx.inputs.empty() || tx.witnesses.size() != tx.inputs.size()) {
+        return false;
+    }
+    for (const auto& w : tx.witnesses) {
+        if (w.signature.empty() || w.public_key.empty()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool within_max_tx_size(const core::Transaction& tx) {
+    try {
+        return tx.serialize().size() <= consensus::params::MAX_TX_SIZE;
+    } catch (...) {
+        return false;
+    }
+}
+} // namespace
+
 bool Wallet::create_nft_create(
     const nft::NFTMetadata& metadata,
     uint32_t royalty_percent,
@@ -47,15 +69,25 @@ bool Wallet::create_nft_create(
     if (!chain_state) {
         return false;
     }
-    if (fee < consensus::params::MIN_TX_FEE) {
+    if (fee < consensus::params::MIN_TX_FEE || royalty_percent > 10000) {
         return false;
     }
 
     const Address creator = get_address();
+    if (creator.empty() || !crypto::verify_address(creator)) {
+        return false;
+    }
     bytes owner_key;
     utils::ScopedContainerCleanser owner_key_cleanser(owner_key);
-    auto utxos = select_utxos_for_address(creator, 0, fee, chain_state, &owner_key, pending);
-    if (utxos.empty() || owner_key.empty()) {
+    auto utxos = select_utxos_for_address(
+        creator,
+        static_cast<Amount>(consensus::params::DUST_LIMIT),
+        fee,
+        chain_state,
+        &owner_key,
+        pending
+    );
+    if (utxos.empty() || utxos.size() > consensus::params::MAX_TX_INPUTS || owner_key.size() != 32) {
         return false;
     }
 
@@ -69,20 +101,19 @@ bool Wallet::create_nft_create(
         return false;
     }
 
-    tx.inputs.clear();
-    tx.outputs.clear();
-    tx.version = 2;
-    tx.type = core::TransactionType::NFT_CREATE;
-    tx.timestamp = std::chrono::duration_cast<std::chrono::seconds>(
+    core::Transaction built;
+    built.version = 2;
+    built.type = core::TransactionType::NFT_CREATE;
+    built.timestamp = std::chrono::duration_cast<std::chrono::seconds>(
         std::chrono::system_clock::now().time_since_epoch()
     ).count();
-    tx.lock_time = 0;
+    built.lock_time = 0;
 
     for (const auto& u : utxos) {
         core::TxInput input;
         input.prev_tx_hash = u.tx_hash;
         input.vout = u.vout;
-        tx.inputs.push_back(input);
+        built.inputs.push_back(input);
     }
 
     Amount change = 0;
@@ -92,12 +123,10 @@ bool Wallet::create_nft_create(
     if (change < static_cast<Amount>(consensus::params::DUST_LIMIT)) {
         return false;
     }
-    if (change > 0) {
-        core::TxOutput out_change;
-        out_change.value = change;
-        out_change.address = utxos[0].address;
-        tx.outputs.push_back(out_change);
-    }
+    core::TxOutput out_change;
+    out_change.value = change;
+    out_change.address = utxos[0].address;
+    built.outputs.push_back(out_change);
 
     nft::NFTCreationTransaction p;
     p.metadata = metadata;
@@ -106,29 +135,39 @@ bool Wallet::create_nft_create(
     p.royalty_percent = royalty_percent;
     p.signature.clear();
 
+    built.nft_create = p;
+    if (!within_max_tx_size(built)) {
+        return false;
+    }
+
     const bytes unsigned_payload = p.serialize_for_signing();
     const Hash256 msg32 = crypto::sha256(unsigned_payload);
     if (auto expanded = get_expanded_keypair(creator)) {
         p.signature = crypto::sign_recoverable_message(msg32, *expanded);
-        tx.nft_create = p;
-        tx.sign(*expanded);
+        built.nft_create = p;
+        built.sign(*expanded);
     } else {
         p.signature = crypto::sign_recoverable_message(msg32, owner_key);
-        tx.nft_create = p;
-        tx.sign(owner_key);
+        built.nft_create = p;
+        built.sign(owner_key);
+    }
+    if (p.signature.empty() || !witnesses_populated(built) || !within_max_tx_size(built)) {
+        return false;
     }
 
     WalletTransaction wtx;
-    wtx.tx = tx;
-    wtx.tx_hash = tx.get_hash();
+    wtx.tx = built;
+    wtx.tx_hash = built.get_hash();
     wtx.block_height = 0;
-    wtx.timestamp = tx.timestamp;
+    wtx.timestamp = built.timestamp;
     if (!checked_sub_amount(0, fee, wtx.amount)) {
         return false;
     }
-    wtx.fee = fee;
+    wtx.fee = static_cast<uint64_t>(fee);
     wtx.is_coinbase = false;
     wtx.memo = "";
+
+    tx = std::move(built);
     const_cast<Wallet*>(this)->add_transaction(wtx);
     const_cast<Wallet*>(this)->mark_address_used(creator);
 
@@ -149,19 +188,26 @@ bool Wallet::create_nft_transfer(
     if (fee < consensus::params::MIN_TX_FEE) {
         return false;
     }
-    if (to.empty()) {
+    if (to.empty() || !crypto::verify_address(to)) {
         return false;
     }
 
     const Address owner = chain_state->get_nft_owner(nft_id);
-    if (owner.empty()) {
+    if (owner.empty() || !crypto::verify_address(owner)) {
         return false;
     }
 
     bytes owner_key;
     utils::ScopedContainerCleanser owner_key_cleanser(owner_key);
-    auto utxos = select_utxos_for_address(owner, 0, fee, chain_state, &owner_key, pending);
-    if (utxos.empty() || owner_key.empty()) {
+    auto utxos = select_utxos_for_address(
+        owner,
+        static_cast<Amount>(consensus::params::DUST_LIMIT),
+        fee,
+        chain_state,
+        &owner_key,
+        pending
+    );
+    if (utxos.empty() || utxos.size() > consensus::params::MAX_TX_INPUTS || owner_key.size() != 32) {
         return false;
     }
 
@@ -175,20 +221,19 @@ bool Wallet::create_nft_transfer(
         return false;
     }
 
-    tx.inputs.clear();
-    tx.outputs.clear();
-    tx.version = 2;
-    tx.type = core::TransactionType::NFT_TRANSFER;
-    tx.timestamp = std::chrono::duration_cast<std::chrono::seconds>(
+    core::Transaction built;
+    built.version = 2;
+    built.type = core::TransactionType::NFT_TRANSFER;
+    built.timestamp = std::chrono::duration_cast<std::chrono::seconds>(
         std::chrono::system_clock::now().time_since_epoch()
     ).count();
-    tx.lock_time = 0;
+    built.lock_time = 0;
 
     for (const auto& u : utxos) {
         core::TxInput input;
         input.prev_tx_hash = u.tx_hash;
         input.vout = u.vout;
-        tx.inputs.push_back(input);
+        built.inputs.push_back(input);
     }
 
     Amount change = 0;
@@ -198,12 +243,10 @@ bool Wallet::create_nft_transfer(
     if (change < static_cast<Amount>(consensus::params::DUST_LIMIT)) {
         return false;
     }
-    if (change > 0) {
-        core::TxOutput out_change;
-        out_change.value = change;
-        out_change.address = utxos[0].address;
-        tx.outputs.push_back(out_change);
-    }
+    core::TxOutput out_change;
+    out_change.value = change;
+    out_change.address = utxos[0].address;
+    built.outputs.push_back(out_change);
 
     nft::NFTTransferTransaction p;
     p.nft_id = nft_id;
@@ -212,31 +255,40 @@ bool Wallet::create_nft_transfer(
     p.fee = fee;
     p.signature.clear();
 
+    built.nft_transfer = p;
+    if (!within_max_tx_size(built)) {
+        return false;
+    }
+
     const bytes unsigned_payload = p.serialize_for_signing();
     const Hash256 msg32 = crypto::sha256(unsigned_payload);
     if (auto expanded = get_expanded_keypair(owner)) {
         p.signature = crypto::sign_recoverable_message(msg32, *expanded);
-        tx.nft_transfer = p;
-        tx.sign(*expanded);
+        built.nft_transfer = p;
+        built.sign(*expanded);
     } else {
         p.signature = crypto::sign_recoverable_message(msg32, owner_key);
-        tx.nft_transfer = p;
-        tx.sign(owner_key);
+        built.nft_transfer = p;
+        built.sign(owner_key);
+    }
+    if (p.signature.empty() || !witnesses_populated(built) || !within_max_tx_size(built)) {
+        return false;
     }
 
     WalletTransaction wtx;
-    wtx.tx = tx;
-    wtx.tx_hash = tx.get_hash();
+    wtx.tx = built;
+    wtx.tx_hash = built.get_hash();
     wtx.block_height = 0;
-    wtx.timestamp = tx.timestamp;
+    wtx.timestamp = built.timestamp;
     if (!checked_sub_amount(0, fee, wtx.amount)) {
         return false;
     }
-    wtx.fee = fee;
+    wtx.fee = static_cast<uint64_t>(fee);
     wtx.is_coinbase = false;
     wtx.memo = "";
-    const_cast<Wallet*>(this)->add_transaction(wtx);
 
+    tx = std::move(built);
+    const_cast<Wallet*>(this)->add_transaction(wtx);
     const_cast<Wallet*>(this)->mark_address_used(owner);
 
     return true;
@@ -257,14 +309,14 @@ bool Wallet::create_nft_burn(
     }
 
     const Address owner = chain_state->get_nft_owner(nft_id);
-    if (owner.empty()) {
+    if (owner.empty() || !crypto::verify_address(owner)) {
         return false;
     }
 
     bytes owner_key;
     utils::ScopedContainerCleanser owner_key_cleanser(owner_key);
     auto utxos = select_utxos_for_address(owner, 0, fee, chain_state, &owner_key, pending);
-    if (utxos.empty() || owner_key.empty()) {
+    if (utxos.empty() || utxos.size() > consensus::params::MAX_TX_INPUTS || owner_key.size() != 32) {
         return false;
     }
 
@@ -274,24 +326,23 @@ bool Wallet::create_nft_burn(
             return false;
         }
     }
-    if (total_input <= fee) {
+    if (total_input < fee) {
         return false;
     }
 
-    tx.inputs.clear();
-    tx.outputs.clear();
-    tx.version = 2;
-    tx.type = core::TransactionType::NFT_BURN;
-    tx.timestamp = std::chrono::duration_cast<std::chrono::seconds>(
+    core::Transaction built;
+    built.version = 2;
+    built.type = core::TransactionType::NFT_BURN;
+    built.timestamp = std::chrono::duration_cast<std::chrono::seconds>(
         std::chrono::system_clock::now().time_since_epoch()
     ).count();
-    tx.lock_time = 0;
+    built.lock_time = 0;
 
     for (const auto& u : utxos) {
         core::TxInput input;
         input.prev_tx_hash = u.tx_hash;
         input.vout = u.vout;
-        tx.inputs.push_back(input);
+        built.inputs.push_back(input);
     }
 
     Amount change = 0;
@@ -306,7 +357,7 @@ bool Wallet::create_nft_burn(
         core::TxOutput out_change;
         out_change.value = change;
         out_change.address = utxos[0].address;
-        tx.outputs.push_back(out_change);
+        built.outputs.push_back(out_change);
     }
 
     nft::NFTBurnTransaction p;
@@ -315,31 +366,40 @@ bool Wallet::create_nft_burn(
     p.fee = fee;
     p.signature.clear();
 
+    built.nft_burn = p;
+    if (!within_max_tx_size(built)) {
+        return false;
+    }
+
     const bytes unsigned_payload = p.serialize_for_signing();
     const Hash256 msg32 = crypto::sha256(unsigned_payload);
     if (auto expanded = get_expanded_keypair(owner)) {
         p.signature = crypto::sign_recoverable_message(msg32, *expanded);
-        tx.nft_burn = p;
-        tx.sign(*expanded);
+        built.nft_burn = p;
+        built.sign(*expanded);
     } else {
         p.signature = crypto::sign_recoverable_message(msg32, owner_key);
-        tx.nft_burn = p;
-        tx.sign(owner_key);
+        built.nft_burn = p;
+        built.sign(owner_key);
+    }
+    if (p.signature.empty() || !witnesses_populated(built) || !within_max_tx_size(built)) {
+        return false;
     }
 
     WalletTransaction wtx;
-    wtx.tx = tx;
-    wtx.tx_hash = tx.get_hash();
+    wtx.tx = built;
+    wtx.tx_hash = built.get_hash();
     wtx.block_height = 0;
-    wtx.timestamp = tx.timestamp;
+    wtx.timestamp = built.timestamp;
     if (!checked_sub_amount(0, fee, wtx.amount)) {
         return false;
     }
-    wtx.fee = fee;
+    wtx.fee = static_cast<uint64_t>(fee);
     wtx.is_coinbase = false;
     wtx.memo = "";
-    const_cast<Wallet*>(this)->add_transaction(wtx);
 
+    tx = std::move(built);
+    const_cast<Wallet*>(this)->add_transaction(wtx);
     const_cast<Wallet*>(this)->mark_address_used(owner);
 
     return true;

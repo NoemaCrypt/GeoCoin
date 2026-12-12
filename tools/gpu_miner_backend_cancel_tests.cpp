@@ -91,6 +91,17 @@ int main()
     const auto hip = gm::mine_hip(job, {});
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
     if (!cuda.cancelled || !opencl.cancelled || !hip.cancelled || ms >= 5000) return 1;
+    gm::MultiGpuCoordinator coordinator;
+    gm::MiningResult coord_res;
+    coordinator.record_error(coord_res, "first-error");
+    coordinator.record_error(coord_res, "second-error");
+    geocoin::Hash256 win_hash{};
+    win_hash[0] = 0x5a;
+    if (!coordinator.should_stop() || coordinator.has_found() || coord_res.error != "first-error" ||
+        !coordinator.record_solution(coord_res, 0, 123, win_hash) || !coord_res.found ||
+        coord_res.nonce != 123 || coord_res.hash != win_hash || coord_res.error != "first-error") {
+        return 1;
+    }
     std::cout << "Real CUDA/HIP/OpenCL pre-cancel paths passed in " << ms << "ms (no device initialization)\n";
     return 0;
 }

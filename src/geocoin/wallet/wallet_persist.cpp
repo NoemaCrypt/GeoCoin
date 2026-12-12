@@ -48,37 +48,14 @@ bool Wallet::change_password(
     const std::string& new_password
 ) {
     std::lock_guard<std::mutex> lock(mutex_);
+    last_save_status_ = SaveStatus::FAILED;
+    if (filename.empty() || filename.find('\0') != std::string::npos) {
+        return false;
+    }
     if (!file_path_.empty() && (loaded_format_ == WalletFileFormat::LEGACY_V11 ||
         loaded_format_ == WalletFileFormat::LEGACY_V12)) return false;
     if (vault_mode_) {
-        if (new_password.empty()) return false;
-        bytes master;
-        SensitiveBytesGuard guard{master};
-        if (!crypto::decrypt_aes256(wrapped_master_key_, old_password, master) || master.size() != 32) return false;
-        bytes replacement;
-        if (!crypto::encrypt_aes256(master, new_password, replacement)) return false;
-        bytes previous_mac = vault_meta_mac_;
-        wrapped_master_key_.swap(replacement);
-        if (!refresh_vault_meta_mac_locked(master.data(), master.size())) {
-            wrapped_master_key_.swap(replacement);
-            vault_meta_mac_.swap(previous_mac);
-            return false;
-        }
-        ++wallet_revision_;
-        if (!save_vault_locked(filename, false)) {
-            if (last_save_status_ == SaveStatus::FAILED) {
-                wrapped_master_key_.swap(replacement);
-                vault_meta_mac_.swap(previous_mac);
-            }
-            return false;
-        }
-        std::error_code error;
-        std::filesystem::remove(wallet_path(filename + ".bak"), error);
-        if (error || !sync_parent_directory(filename)) {
-            last_save_status_ = SaveStatus::COMMITTED_NOT_DURABLE;
-            return false;
-        }
-        return true;
+        return change_vault_password_locked(filename, old_password, new_password);
     }
     if (new_password.empty() || !has_password_hash_ ||
         !verify_password_material(
@@ -163,8 +140,22 @@ bool Wallet::save_to_file_locked(
         effective_has_password_hash = true;
     }
 
-    bytes buffer;
-    SensitiveBytesGuard buffer_guard{buffer};
+    secure_bytes buffer;
+    {
+        size_t estimated_size = 64;
+        for (const auto& [address, info] : keys_) {
+            (void)address;
+            estimated_size += 32 + 4 + info.label.size() + 8 + 1;
+        }
+        for (const auto& wtx : transactions_) {
+            estimated_size += 73 + wtx.memo.size() + 256;
+        }
+        for (const auto& [address, config] : multisig_addresses_) {
+            estimated_size += 4 + address.size() + 6 +
+                std::max(config.participants.size(), config.addresses.size()) * 48;
+        }
+        buffer.reserve(estimated_size);
+    }
 
     // Verifier пароля:
     // 0 = no verifier, 2 = the current PBKDF2 verifier (hash + salt + iterations).
@@ -337,11 +328,15 @@ bool Wallet::save_to_file_locked(
     bytes encrypted;
     SensitiveBytesGuard encrypted_guard{encrypted};
     if (!password.empty()) {
-        if (!crypto::encrypt_aes256(buffer, password, encrypted, crypto::kPbkdf2Iterations)) {
+        if (!crypto::encrypt_aes256(
+                std::span<const byte>(buffer.data(), buffer.size()),
+                password,
+                encrypted,
+                crypto::kPbkdf2Iterations)) {
             return false;
         }
     } else {
-        encrypted = buffer;  // Без шифрования
+        encrypted.assign(buffer.begin(), buffer.end());  // Без шифрования
     }
 
     if (encrypted.size() > kMaxWalletPayloadSize || encrypted.size() > std::numeric_limits<uint32_t>::max()) {
@@ -439,39 +434,24 @@ bool Wallet::save_to_file_locked(
             (previous_encryption_flag_known && !previous_wallet_was_plaintext);
         keep_previous_backup = preserve_backup && !replace_password_verifier && backup_is_safe;
 
-        std::filesystem::remove(wallet_path(bak_filename), ec);
-        if (ec) {
-            GEO_LOG_ERROR("wallet", "Failed to remove the previous wallet backup: " << ec.message());
-            std::filesystem::remove(wallet_path(tmp_filename), ec);
-            return false;
-        }
         if (keep_previous_backup) {
-            if (!rename_file_durably(filename, bak_filename, false, ec)) {
-                GEO_LOG_ERROR("wallet", "Failed to move wallet to backup: " << ec.message());
+            if (!create_crash_safe_backup(filename, bak_filename)) {
+                GEO_LOG_ERROR("wallet", "Failed to create crash-safe wallet backup");
                 std::filesystem::remove(wallet_path(tmp_filename), ec);
                 return false;
             }
-            if (!set_private_file_permissions(bak_filename)) {
-                GEO_LOG_ERROR("wallet", "Failed to secure wallet backup permissions");
-                std::error_code restore_ec;
-                (void)rename_file_durably(bak_filename, filename, false, restore_ec);
+        } else {
+            std::filesystem::remove(wallet_path(bak_filename), ec);
+            if (ec) {
+                GEO_LOG_ERROR("wallet", "Failed to remove the previous wallet backup: " << ec.message());
                 std::filesystem::remove(wallet_path(tmp_filename), ec);
                 return false;
             }
         }
     }
 
-    const bool replace_live_wallet = had_previous_wallet && !keep_previous_backup;
-    if (!rename_file_durably(tmp_filename, filename, replace_live_wallet, ec)) {
+    if (!rename_file_durably(tmp_filename, filename, had_previous_wallet, ec)) {
         GEO_LOG_ERROR("wallet", "Failed to finalize wallet save: " << ec.message());
-        // Пытаемся восстановить backup, если он есть.
-        if (keep_previous_backup) {
-            std::error_code exists_ec;
-            if (std::filesystem::exists(wallet_path(bak_filename), exists_ec) && !exists_ec) {
-                std::error_code restore_ec;
-                (void)rename_file_durably(bak_filename, filename, false, restore_ec);
-            }
-        }
         std::error_code remove_ec;
         std::filesystem::remove(wallet_path(tmp_filename), remove_ec);
         return false;

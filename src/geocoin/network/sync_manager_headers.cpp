@@ -454,17 +454,18 @@ bool SyncManager::handle_headers(
         if (!peer) {
             return;
         }
-        std::lock_guard<std::mutex> lock(peers_mutex_);
-        auto it = sync_peers_.find(peer->get_address());
-        if (it == sync_peers_.end()) {
-            return;
+        bool should_disconnect = false;
+        {
+            std::lock_guard<std::mutex> lock(peers_mutex_);
+            auto& info = get_sync_peer_locked(peer);
+            if (info.bad_headers_score > std::numeric_limits<uint32_t>::max() - score_inc) {
+                info.bad_headers_score = std::numeric_limits<uint32_t>::max();
+            } else {
+                info.bad_headers_score += score_inc;
+            }
+            should_disconnect = (info.bad_headers_score >= 8);
         }
-        if (it->second.bad_headers_score > std::numeric_limits<uint32_t>::max() - score_inc) {
-            it->second.bad_headers_score = std::numeric_limits<uint32_t>::max();
-        } else {
-            it->second.bad_headers_score += score_inc;
-        }
-        if (it->second.bad_headers_score >= 8) {
+        if (should_disconnect) {
             GEO_LOG_WARN("sync", "Disconnecting peer for invalid headers: " << peer->get_address());
             disconnect_peer(peer, "sync-invalid-headers");
         }
@@ -494,14 +495,9 @@ bool SyncManager::handle_headers(
     if (headers.empty()) {
         GEO_METRIC_INC("sync.headers_empty_total", 1);
         const Height our_height = blockchain_->get_height();
-#ifdef GEOCOIN_MACOS_ARM64
         // GETHEADERS can continue from a validated header whose block body is
         // still downloading. The peer has already supplied headers to this height.
         const Height validated_height = mark_peer_headers_exhausted(our_height);
-#else
-        mark_peer_headers_exhausted(our_height);
-        const Height validated_height = our_height;
-#endif
         const Height peer_height = peer ? peer->get_info().height : 0;
         if (peer && peer_height > validated_height) {
             GEO_METRIC_INC("sync.headers_empty_from_ahead_peer_total", 1);
@@ -630,8 +626,9 @@ bool SyncManager::handle_headers(
             GEO_LOG_DEBUG("sync", "handle_headers: all headers are already known");
         }
         const Height our_height = blockchain_->get_height();
-        mark_peer_headers_exhausted(our_height);
-        if (peer && peer->get_info().height > our_height) {
+        const Height known_height = known_anchor ? std::max(our_height, known_anchor->height) : our_height;
+        const Height validated_height = mark_peer_headers_exhausted(known_height);
+        if (peer && peer->get_info().height > validated_height) {
             GEO_METRIC_INC("sync.headers_known_only_from_ahead_peer_total", 1);
             penalize_peer(1);
         }
@@ -720,8 +717,19 @@ bool SyncManager::handle_headers(
         // bypass the side-branch header budget, so crafted tiny-target headers
         // cannot dodge rate limiting.
         if (projected_prev != nullptr) {
-            const uint32_t expected_bits = consensus::calculate_next_difficulty(
-                projected_prev, headers[i].timestamp);
+            uint32_t expected_bits = 0;
+            if (!consensus::try_calculate_next_difficulty(
+                    projected_prev, headers[i].timestamp, expected_bits)) {
+                GEO_METRIC_INC("sync.headers_rejected_total", 1);
+                GEO_LOG_WARN(
+                    "sync",
+                    "Rejecting headers: missing pruned difficulty context for pre-check"
+                        << ", peer=" << (peer ? peer->get_address() : "unknown")
+                        << ", prev_height=" << projected_prev->height
+                );
+                refresh_sync_target();
+                return false;
+            }
             if (headers[i].bits != expected_bits) {
                 GEO_METRIC_INC("sync.headers_rejected_total", 1);
                 penalize_peer(2);

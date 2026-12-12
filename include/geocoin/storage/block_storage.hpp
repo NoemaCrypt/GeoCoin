@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 #include <mutex>
+#include <condition_variable>
 #include <chrono>
 #include <cstdint>
 #include <limits>
@@ -144,6 +145,12 @@ public:
         uint32_t& pos,
         bool enforce_validation = true
     );
+
+    /**
+     * @brief Atomically replace the stored block body for an already-indexed block
+     *        without modifying block index, height, parent-child, or best-block keys.
+     */
+    bool replace_existing_block_body(const core::Block& block);
 
     /**
      * @brief Включить/выключить IBD режим записи.
@@ -328,6 +335,7 @@ public:
     bool prune_block_body_at_height(Height height, Hash256* pruned_hash = nullptr);
     // Invoked before removing transaction material. Failure leaves the source body intact.
     void set_transaction_archiver(std::function<bool(const core::Block&, Height)> archiver) {
+        std::lock_guard<std::recursive_mutex> lock(db_write_mutex_);
         transaction_archiver_ = std::move(archiver);
     }
 
@@ -467,8 +475,11 @@ private:
     friend struct BlockStorageTestAccess;
 #endif
 
-    std::unique_ptr<RocksDBStore> chain_db_;
-    std::unique_ptr<RocksDBStore> index_db_;
+    std::shared_ptr<RocksDBStore> chain_db_;
+    std::shared_ptr<RocksDBStore> index_db_;
+    mutable std::mutex db_handles_mutex_;
+    mutable std::condition_variable db_close_cv_;
+    mutable size_t active_db_ops_{0};
     std::string path_;
     std::string last_open_error_;
     std::string chaindata_path_;
@@ -487,9 +498,58 @@ private:
     mutable uint64_t size_cache_{0};
     mutable std::chrono::steady_clock::time_point size_cache_time_{};
 
+    class BorrowedStore {
+    public:
+        BorrowedStore() = default;
+        BorrowedStore(const BlockStorage* owner, std::shared_ptr<RocksDBStore> store) noexcept
+            : owner_(owner), store_(std::move(store)) {}
+        BorrowedStore(const BorrowedStore&) = delete;
+        BorrowedStore& operator=(const BorrowedStore&) = delete;
+        BorrowedStore(BorrowedStore&& other) noexcept
+            : owner_(std::exchange(other.owner_, nullptr)),
+              store_(std::move(other.store_)) {}
+        BorrowedStore& operator=(BorrowedStore&& other) noexcept {
+            if (this != &other) {
+                release();
+                owner_ = std::exchange(other.owner_, nullptr);
+                store_ = std::move(other.store_);
+            }
+            return *this;
+        }
+        ~BorrowedStore() { release(); }
+
+        explicit operator bool() const noexcept { return store_ != nullptr; }
+        RocksDBStore* get() const noexcept { return store_.get(); }
+        RocksDBStore* operator->() const noexcept { return store_.get(); }
+        RocksDBStore& operator*() const noexcept { return *store_; }
+
+        void release() noexcept {
+            if (owner_ != nullptr) {
+                store_.reset();
+                const BlockStorage* owner = std::exchange(owner_, nullptr);
+                std::lock_guard<std::mutex> lock(owner->db_handles_mutex_);
+                if (owner->active_db_ops_ > 0) {
+                    --owner->active_db_ops_;
+                }
+                if (owner->active_db_ops_ == 0) {
+                    owner->db_close_cv_.notify_all();
+                }
+            }
+        }
+
+    private:
+        const BlockStorage* owner_{nullptr};
+        std::shared_ptr<RocksDBStore> store_;
+    };
+
     bool next_ibd_sync_write();
     bool disable_wal_for_write() const;
-    RocksDBStore* db_for_key(const std::string& key) const;
+    BorrowedStore acquire_store_for_key(const std::string& key) const;
+    BorrowedStore acquire_chain_db() const;
+    BorrowedStore acquire_index_db() const;
+    BorrowedStore try_acquire_store_for_key(const std::string& key) const noexcept;
+    BorrowedStore try_acquire_chain_db() const noexcept;
+    BorrowedStore try_acquire_index_db() const noexcept;
     bool is_chaindata_key(const std::string& key) const;
     bool db_get(const std::string& key, std::string& value) const;
     bool db_put(const std::string& key, const std::string& value, bool sync);

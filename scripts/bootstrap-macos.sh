@@ -39,14 +39,38 @@ run() {
 }
 xcrun --find clang >/dev/null
 
+export HOMEBREW_NO_AUTO_UPDATE=1
+
+tool_available() {
+  local formula="$1"
+  case "$formula" in
+    cmake) command -v cmake >/dev/null 2>&1 ;;
+    ninja) command -v ninja >/dev/null 2>&1 ;;
+    pkgconf|pkg-config) command -v pkgconf >/dev/null 2>&1 || command -v pkg-config >/dev/null 2>&1 ;;
+    autoconf) command -v autoconf >/dev/null 2>&1 ;;
+    automake) command -v automake >/dev/null 2>&1 ;;
+    # macOS ships Apple's /usr/bin/libtool; require GNU glibtool/glibtoolize.
+    libtool) command -v glibtool >/dev/null 2>&1 && command -v glibtoolize >/dev/null 2>&1 ;;
+    *) return 1 ;;
+  esac
+}
+
 case "$profile" in
   dev)
-    run brew install cmake ninja pkg-config qt@5 rocksdb boost openssl@3 libqrencode
+    missing_tools=()
+    for formula in cmake ninja pkg-config qt@5 rocksdb boost openssl@3 libqrencode; do
+      if ! tool_available "$formula" && ! brew list --versions "$formula" >/dev/null 2>&1; then
+        missing_tools+=("$formula")
+      fi
+    done
+    if [[ ${#missing_tools[@]} -gt 0 ]]; then
+      run env HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install "${missing_tools[@]}"
+    fi
     ;;
   ci|release)
     missing_tools=()
     for formula in cmake ninja pkgconf autoconf autoconf-archive automake libtool; do
-      if ! brew list --versions "$formula" >/dev/null 2>&1; then
+      if ! tool_available "$formula" && ! brew list --versions "$formula" >/dev/null 2>&1; then
         missing_tools+=("$formula")
       fi
     done
@@ -64,8 +88,12 @@ case "$profile" in
     if [[ ! -x "$packaging/bin/python" ]]; then
       run python3 -m venv "$packaging"
     fi
-    run "$packaging/bin/python" -m pip --disable-pip-version-check install \
-      -r "$root/scripts/macos-dependencies/packaging-requirements.txt"
+    requirements="$root/scripts/macos-dependencies/packaging-requirements.txt"
+    pip_args=(--disable-pip-version-check install)
+    if grep -vE '^[[:space:]]*#' "$requirements" | grep -qE -- '--hash=sha256:[0-9a-fA-F]{64}'; then
+      pip_args+=(--require-hashes)
+    fi
+    run "$packaging/bin/python" -m pip "${pip_args[@]}" -r "$requirements"
 
     revision="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["builtin-baseline"])' "$root/scripts/macos-dependencies/vcpkg.json")"
     if [[ ! -d "$checkout/.git" ]]; then

@@ -5,6 +5,7 @@
 #ifndef GEOCOIN_QT_TRANSACTIONPAGE_H
 #define GEOCOIN_QT_TRANSACTIONPAGE_H
 
+#include <QPointer>
 #include <QWidget>
 
 class ClientModel;
@@ -35,7 +36,7 @@ public:
 private:
     ClientModel *clientModel;
     WalletModel *walletModel;
-    TransactionTableModel *transactionTableModel;
+    QPointer<TransactionTableModel> transactionTableModel;
     QSortFilterProxyModel *transactionFilterModel;
 
     QTableView *transactionView;

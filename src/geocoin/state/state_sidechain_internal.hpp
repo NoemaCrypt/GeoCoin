@@ -71,7 +71,8 @@ struct SidechainTransition : SidechainUpdates {
 
 bool prepare_sidechain_transition(
     const SidechainReadView& state, const core::Transaction& tx, Height height,
-    SidechainTransition& out, std::optional<Amount> collected_input = std::nullopt);
+    SidechainTransition& out, std::optional<Amount> collected_input = std::nullopt,
+    consensus::ValidationState* validation = nullptr);
 
 bool verify_checkpoint_for_registry(
     const core::BatchCheckpointItem& item,
@@ -115,7 +116,9 @@ bool top_up_covers_deposit(
 bool sum_existing_input_values(
     const SidechainReadView& state,
     const core::Transaction& tx,
-    Amount& total_input
+    Height check_height,
+    Amount& total_input,
+    consensus::ValidationState* validation = nullptr
 );
 bool top_up_registry_ok(
     const SidechainReadView& state,

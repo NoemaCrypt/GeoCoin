@@ -1570,11 +1570,31 @@ void test_wallet_account_rpc(
     expect_true(protected_signed["crypto"] == "FALCON-512",
                 "signmessage accepts correct wallet password");
     call_error(port, "sendtoaddress", json::array({unknown_wallet_address, 0.00000001}),
+               geocoin::rpc::RPC_INVALID_PARAMETER, "admin", "admin-pass");
+    call_error(port, "sendtoaddress", json::array({unknown_wallet_address, 1.0}),
                geocoin::rpc::RPC_WALLET_ERROR, "admin", "admin-pass");
     call_error(
         port,
         "signrawtransactionwithwallet",
         json::array({"00"}),
+        geocoin::rpc::RPC_INVALID_PARAMETER,
+        "admin",
+        "admin-pass"
+    );
+    const json valid_unsigned_raw = call_ok(
+        port,
+        "createrawtransaction",
+        json::array({
+            json::array({json{{"txid", hash_hex('9')}, {"vout", 0}}}),
+            json{{unknown_wallet_address, 1.0}},
+        }),
+        "admin",
+        "admin-pass"
+    );
+    call_error(
+        port,
+        "signrawtransactionwithwallet",
+        json::array({valid_unsigned_raw}),
         geocoin::rpc::RPC_WALLET_ERROR,
         "admin",
         "admin-pass"
@@ -1583,6 +1603,29 @@ void test_wallet_account_rpc(
         port,
         "createnft",
         json::array({json{{"metadata", json{{"name", "locked"}}}}}),
+        geocoin::rpc::RPC_INVALID_PARAMETER,
+        "admin",
+        "admin-pass"
+    );
+    call_error(
+        port,
+        "createnft",
+        json::array({json{
+            {"metadata", json{
+                {"name", "locked"},
+                {"content_hash", hash_hex('a')},
+                {"geometry", json{
+                    {"parts", json::array({json{
+                        {"exterior", json::array({
+                            json{{"lat_ndeg", 1000000}, {"lon_ndeg", 2000000}},
+                            json{{"lat_ndeg", 1000000}, {"lon_ndeg", 4000000}},
+                            json{{"lat_ndeg", 5000000}, {"lon_ndeg", 2000000}},
+                        })},
+                        {"holes", json::array()},
+                    }})},
+                }},
+            }},
+        }}),
         geocoin::rpc::RPC_WALLET_ERROR,
         "admin",
         "admin-pass"
@@ -1613,6 +1656,15 @@ int main()
     std::error_code ec;
     std::filesystem::remove_all(root, ec);
     std::filesystem::create_directories(root, ec);
+
+    struct DefaultWalletPathGuard {
+        std::string old_path;
+        ~DefaultWalletPathGuard()
+        {
+            geocoin::wallet::Wallet::set_default_wallet_path(old_path);
+        }
+    } main_default_path_guard{geocoin::wallet::Wallet::get_default_wallet_path()};
+    geocoin::wallet::Wallet::set_default_wallet_path((root / "info-wallet.dat").string());
 
     try {
         geocoin::node::NodeConfig config;

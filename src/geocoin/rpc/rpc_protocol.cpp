@@ -19,6 +19,8 @@ namespace {
 constexpr size_t kMaxHttpHeaderBytes = 64 * 1024;     // 64 KB
 constexpr size_t kMaxHttpBodyBytes =
     consensus::params::MAX_BLOCK_SIZE * 2 + 64 * 1024; // max block hex + JSON framing
+constexpr size_t kMaxReadOnlyHttpBodyBytes = 1024 * 1024; // 1 MiB
+constexpr size_t kMaxUnauthenticatedHttpBodyBytes = 64 * 1024; // 64 KiB
 constexpr size_t kMaxHttpUriBytes = 2048;
 constexpr std::chrono::seconds kHttpReadTimeout{15};
 constexpr std::chrono::seconds kHttpWriteTimeout{15};
@@ -100,6 +102,25 @@ bool is_valid_status_text(const std::string& value) {
         });
 }
 
+}
+
+size_t max_http_body_bytes() noexcept {
+    return kMaxHttpBodyBytes;
+}
+
+size_t max_http_body_bytes_for_role(RPCAuthRole role) noexcept {
+    switch (role) {
+        case RPCAuthRole::ADMIN:
+        case RPCAuthRole::MINER:
+            return kMaxHttpBodyBytes;
+        case RPCAuthRole::READONLY:
+            return kMaxReadOnlyHttpBodyBytes;
+        case RPCAuthRole::NONE:
+        default:
+            return kMaxUnauthenticatedHttpBodyBytes;
+    }
+}
+
 void cleanse_http_request_secrets(HTTPRequest& request) noexcept {
     utils::cleanse_container(request.auth_password);
     utils::cleanse_container(request.body);
@@ -109,6 +130,76 @@ void cleanse_http_request_secrets(HTTPRequest& request) noexcept {
         request.headers.erase(auth);
     }
 }
+
+HTTPBodyReservation::~HTTPBodyReservation() {
+    release();
+}
+
+HTTPBodyReservation::HTTPBodyReservation(HTTPBodyReservation&& other) noexcept
+    : budget_(std::move(other.budget_))
+    , bytes_(other.bytes_)
+    , valid_(other.valid_) {
+    other.bytes_ = 0;
+    other.valid_ = false;
+}
+
+HTTPBodyReservation& HTTPBodyReservation::operator=(HTTPBodyReservation&& other) noexcept {
+    if (this != &other) {
+        release();
+        budget_ = std::move(other.budget_);
+        bytes_ = other.bytes_;
+        valid_ = other.valid_;
+        other.bytes_ = 0;
+        other.valid_ = false;
+    }
+    return *this;
+}
+
+void HTTPBodyReservation::release() noexcept {
+    auto budget = std::move(budget_);
+    const size_t bytes = bytes_;
+    bytes_ = 0;
+    valid_ = false;
+    if (budget && bytes > 0) {
+        budget->release_bytes(bytes);
+    }
+}
+
+HTTPBodyReservation HTTPBodyBudget::try_reserve(size_t bytes) noexcept {
+    if (bytes == 0) {
+        return HTTPBodyReservation(nullptr, 0, true);
+    }
+    if (bytes > max_bytes_) {
+        return HTTPBodyReservation();
+    }
+    size_t current = reserved_bytes_.load(std::memory_order_relaxed);
+    while (current <= max_bytes_ && bytes <= max_bytes_ - current) {
+        if (reserved_bytes_.compare_exchange_weak(
+                current,
+                current + bytes,
+                std::memory_order_acq_rel,
+                std::memory_order_relaxed)) {
+            return HTTPBodyReservation(shared_from_this(), bytes, true);
+        }
+    }
+    return HTTPBodyReservation();
+}
+
+void HTTPBodyBudget::release_bytes(size_t bytes) noexcept {
+    if (bytes == 0) {
+        return;
+    }
+    size_t current = reserved_bytes_.load(std::memory_order_relaxed);
+    while (true) {
+        const size_t next = current >= bytes ? current - bytes : 0;
+        if (reserved_bytes_.compare_exchange_weak(
+                current,
+                next,
+                std::memory_order_acq_rel,
+                std::memory_order_relaxed)) {
+            return;
+        }
+    }
 }
 
 bool HTTPRequestGate::try_acquire() noexcept {
@@ -206,7 +297,8 @@ bool serve_http_client(
     std::function<HTTPResponse(const HTTPRequest&)> handler,
     const std::shared_ptr<HTTPRequestGate>& request_gate,
     HTTPPreflightHandler preflight_handler,
-    HTTPDispatchHandler dispatch) {
+    HTTPDispatchHandler dispatch,
+    const std::shared_ptr<HTTPBodyBudget>& body_budget) {
     HTTPRequest request;
     HTTPResponse response;
     std::array<char, 64 * 1024> body_chunk{};
@@ -338,6 +430,21 @@ bool serve_http_client(
             }
         }
 
+        HTTPBodyReservation body_reservation;
+        if (has_length && content_length > 0 && body_budget) {
+            body_reservation = body_budget->try_reserve(content_length);
+            if (!body_reservation) {
+                response = create_plain_response(
+                    503,
+                    "Service Unavailable",
+                    "RPC in-flight body memory budget exhausted");
+                response.headers["Retry-After"] = "1";
+                send_response(socket_fd, response);
+                socket_detail::shutdown_both(fd);
+                return true;
+            }
+        }
+
         if (has_length) {
             const size_t buffered = std::min(leftover.size(), content_length);
             request.body.assign(leftover.data(), buffered);
@@ -373,27 +480,20 @@ bool serve_http_client(
             socket_detail::shutdown_both(fd);
             return true;
         }
+        GatePermitGuard gate_guard(request_gate.get());
 
         if (dispatch) {
-            if (!dispatch(socket_fd, std::move(request))) {
-                request_gate->release();
+            if (!dispatch(socket_fd, std::move(request), std::move(body_reservation))) {
+                gate_guard.release();
                 response = create_plain_response(503, "Service Unavailable", "RPC server is stopping");
                 response.headers["Retry-After"] = "1";
                 send_response(socket_fd, response);
                 socket_detail::shutdown_both(fd);
                 return true;
             }
+            gate_guard.dismiss();
             return false;
         }
-
-        struct GateRelease {
-            HTTPRequestGate* gate = nullptr;
-            ~GateRelease() {
-                if (gate != nullptr) {
-                    gate->release();
-                }
-            }
-        } gate_release{request_gate.get()};
 
         try {
             if (handler) {
@@ -411,8 +511,7 @@ bool serve_http_client(
             GEO_LOG_ERROR("rpc", "Unhandled non-standard RPC handler exception");
             response = create_error_response("Internal RPC error");
         }
-        gate_release.gate = nullptr;
-        request_gate->release();
+        gate_guard.release();
     } catch (const HTTPParseException& error) {
         response = create_plain_response(error.status_code, error.status_text, error.what());
     } catch (const std::exception&) {
@@ -455,6 +554,7 @@ HTTPClientReader::HTTPClientReader(HTTPClientReader&& other) noexcept
     , has_length_(other.has_length_)
     , content_length_(other.content_length_)
     , request_(std::move(other.request_))
+    , body_reservation_(std::move(other.body_reservation_))
     , deadline_(other.deadline_) {
     other.socket_fd_ = -1;
     other.header_scan_offset_ = 0;
@@ -474,6 +574,7 @@ HTTPClientReader& HTTPClientReader::operator=(HTTPClientReader&& other) noexcept
         has_length_ = other.has_length_;
         content_length_ = other.content_length_;
         request_ = std::move(other.request_);
+        body_reservation_ = std::move(other.body_reservation_);
         deadline_ = other.deadline_;
         other.socket_fd_ = -1;
         other.header_scan_offset_ = 0;
@@ -487,6 +588,7 @@ HTTPClientReader& HTTPClientReader::operator=(HTTPClientReader&& other) noexcept
 void HTTPClientReader::cleanse_secrets() noexcept {
     cleanse_http_request_secrets(request_);
     utils::cleanse_container(raw_);
+    body_reservation_.release();
 }
 
 void HTTPClientReader::send_and_shutdown(const HTTPResponse& response) {
@@ -512,7 +614,8 @@ void HTTPClientReader::on_timeout() {
 HTTPReadStepResult HTTPClientReader::advance(
     const std::shared_ptr<HTTPRequestGate>& request_gate,
     const HTTPPreflightHandler& preflight_handler,
-    const HTTPDispatchHandler& dispatch) {
+    const HTTPDispatchHandler& dispatch,
+    const std::shared_ptr<HTTPBodyBudget>& body_budget) {
     if (socket_fd_ < 0) {
         return HTTPReadStepResult::Closed;
     }
@@ -659,6 +762,20 @@ HTTPReadStepResult HTTPClientReader::advance(
                 }
             }
 
+            if (has_length_ && content_length_ > 0 && body_budget) {
+                body_reservation_ = body_budget->try_reserve(content_length_);
+                if (!body_reservation_) {
+                    HTTPResponse busy = create_plain_response(
+                        503,
+                        "Service Unavailable",
+                        "RPC in-flight body memory budget exhausted");
+                    busy.headers["Retry-After"] = "1";
+                    send_and_shutdown(busy);
+                    cleanse_secrets();
+                    return HTTPReadStepResult::Closed;
+                }
+            }
+
             if (has_length_) {
                 const size_t buffered = std::min(leftover.size(), content_length_);
                 request_.body.assign(leftover.data(), buffered);
@@ -697,16 +814,18 @@ HTTPReadStepResult HTTPClientReader::advance(
             cleanse_secrets();
             return HTTPReadStepResult::Closed;
         }
+        GatePermitGuard gate_guard(request_gate.get());
 
         const std::intptr_t handoff_fd = socket_fd_;
-        if (!dispatch || !dispatch(handoff_fd, std::move(request_))) {
-            request_gate->release();
+        if (!dispatch || !dispatch(handoff_fd, std::move(request_), std::move(body_reservation_))) {
+            gate_guard.release();
             HTTPResponse stopping = create_plain_response(503, "Service Unavailable", "RPC server is stopping");
             stopping.headers["Retry-After"] = "1";
             send_and_shutdown(stopping);
             cleanse_secrets();
             return HTTPReadStepResult::Closed;
         }
+        gate_guard.dismiss();
         socket_fd_ = -1;
         return HTTPReadStepResult::Dispatched;
     } catch (const HTTPParseException& error) {

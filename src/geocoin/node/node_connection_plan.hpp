@@ -42,7 +42,7 @@ size_t add_bootstrap_endpoints(
 void append_runtime_priority_targets(
     std::vector<std::string>& targets,
     const std::vector<std::string>& added_nodes,
-    const std::set<std::string>& reconnect_targets
+    const std::vector<std::string>& reconnect_targets
 );
 
 }  // namespace geocoin::node::detail

@@ -58,7 +58,8 @@ std::string Node::describe_pruned_api_error(Height requested_height) const {
 }
 
 void Node::prune_old_block_bodies_if_needed() {
-    if (!is_pruned_mode() || !config_.pruned_delete_old_blocks || !block_storage_ || !blockchain_) {
+    if (!is_pruned_mode() || !config_.pruned_delete_old_blocks ||
+        !block_storage_ || !block_storage_->is_open() || !blockchain_) {
         return;
     }
 
@@ -67,22 +68,25 @@ void Node::prune_old_block_bodies_if_needed() {
         return;
     }
 
+    constexpr Height kMinBodyRetention = consensus::params::MAX_REORG_DEPTH + 1;
+    const Height body_retention = std::max(info.retention, kMinBodyRetention);
+
     uint64_t pruned_count = 0, pruned_index_count = 0;
-    if (!blockchain_->prune_history(info.retention, false, &pruned_count, nullptr)) {
+    if (!blockchain_->prune_history(body_retention, false, &pruned_count, nullptr)) {
         GEO_LOG_WARN("node", "History maintenance did not complete; source data retained where archival failed");
         return;
     }
     if (config_.pruned_delete_old_indexes) {
-        // Dynamic-difficulty networks (mainnet/testnet) require at least
-        // DIFFICULTY_DAA_WINDOW + MEDIAN_TIME_SPAN ancestors below the tip so
-        // LWMA and MTP remain identical after restarting a pruned node.
-        Height index_retention = info.retention;
-        if (!consensus::Params().fixed_difficulty()) {
-            const Height min_daa_retention =
-                consensus::params::DIFFICULTY_DAA_WINDOW +
-                consensus::params::MEDIAN_TIME_SPAN;
-            index_retention = std::max(index_retention, min_daa_retention);
-        }
+        // Retain enough ancestors below any permitted MAX_REORG_DEPTH fork so
+        // MTP and dynamic-difficulty LWMA remain identical after restarting a
+        // pruned node.
+        const Height min_index_retention =
+            consensus::params::MAX_REORG_DEPTH +
+            static_cast<Height>(consensus::params::MEDIAN_TIME_SPAN) +
+            (consensus::Params().fixed_difficulty()
+                 ? Height{0}
+                 : consensus::params::DIFFICULTY_DAA_WINDOW);
+        const Height index_retention = std::max(body_retention, min_index_retention);
         uint64_t extra_bodies = 0;
         if (!blockchain_->prune_history(index_retention, true, &extra_bodies, &pruned_index_count)) {
             GEO_LOG_WARN("node", "Block index pruning did not complete; retaining existing indexes");
@@ -93,7 +97,7 @@ void Node::prune_old_block_bodies_if_needed() {
         LogPrintf("Pruned %llu block bodies and %llu index records (retention=%llu)\n",
                   static_cast<unsigned long long>(pruned_count),
                   static_cast<unsigned long long>(pruned_index_count),
-                  static_cast<unsigned long long>(info.retention));
+                  static_cast<unsigned long long>(body_retention));
     }
 
 }

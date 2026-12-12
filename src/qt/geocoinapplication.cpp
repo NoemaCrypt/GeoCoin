@@ -19,6 +19,7 @@
 #include "geocoin/types.hpp"
 
 #include <QDebug>
+#include <QDialog>
 #include <QMessageBox>
 #ifdef GEOCOIN_NATIVE_MACOS
 #include "GeoCoinNativeFrontend.h"
@@ -212,9 +213,10 @@ void GeoCoinApplication::setMiningSha256Backend(const QString& backend)
     miningSha256Backend = backend;
 }
 
-void GeoCoinApplication::setStartupWalletPassword(const QString& password)
+void GeoCoinApplication::setStartupWalletPassword(QString password)
 {
-    startupWalletPassword_ = password;
+    GUIUtil::cleanseQString(startupWalletPassword_);
+    startupWalletPassword_ = std::move(password);
 }
 
 static QLocale localeFromCode(const QString& code) {
@@ -381,6 +383,7 @@ void GeoCoinApplication::requestShutdown()
 {
     if (shutdownRequested) return;
     shutdownRequested = true;
+    GUIUtil::cleanseQString(startupWalletPassword_);
     ++statusGeneration_;
     for (auto* timer : findChildren<QTimer*>(QString(), Qt::FindDirectChildrenOnly)) {
         timer->stop();
@@ -407,6 +410,14 @@ void GeoCoinApplication::requestShutdown()
             if (walletModel->walletOperationCode() == QStringLiteral("wallet_sync_stop_failed")) {
                 shutdownPollTimer_->stop();
                 shutdownFailed(walletModel->walletOperationError());
+            }
+            return;
+        }
+        if (QApplication::activeModalWidget() != nullptr) {
+            for (QWidget* widget : QApplication::topLevelWidgets()) {
+                if (auto* dialog = qobject_cast<QDialog*>(widget); dialog && dialog->isModal()) {
+                    dialog->reject();
+                }
             }
             return;
         }
@@ -905,6 +916,17 @@ void GeoCoinApplication::runGuiE2eTest()
 
 void GeoCoinApplication::initializeResult(bool success, const QString &error)
 {
+    bool passwordScheduledForOpen = false;
+    struct StartupPasswordGuard {
+        QString& password;
+        const bool& keep;
+        ~StartupPasswordGuard() {
+            if (!keep) {
+                GUIUtil::cleanseQString(password);
+            }
+        }
+    } startupPasswordGuard{startupWalletPassword_, passwordScheduledForOpen};
+
     if (shutdownRequested) return;
     // Set exit result
     returnValue = success ? 0 : 1;
@@ -971,10 +993,13 @@ void GeoCoinApplication::initializeResult(bool success, const QString &error)
             else if (QFileInfo::exists(legacyDefault)) initialPath = legacyDefault;
         }
         if (!guiE2eTestMode_ && !initialPath.isEmpty()) {
+            passwordScheduledForOpen = true;
             QTimer::singleShot(0, this, [this, initialPath]() {
-                if (shutdownRequested || !window) return;
-                window->openWalletPath(initialPath, startupWalletPassword_);
+                QString password = std::move(startupWalletPassword_);
+                GUIUtil::ScopedQStringCleanser passwordCleanser(password);
                 GUIUtil::cleanseQString(startupWalletPassword_);
+                if (shutdownRequested || !window) return;
+                window->openWalletPath(initialPath, password);
             });
         }
 

@@ -116,7 +116,7 @@ void test_witness_encoding() {
         check(throws([&] { (void)storage::serialize_witness_payload(malformed); }),
               "detached witness writer rejects public key size " + std::to_string(size));
         check(throws([&] { (void)malformed.serialize(); }) &&
-              malformed.calculate_witness_commitment() == Hash256{},
+              throws([&] { (void)malformed.calculate_witness_commitment(); }),
               "raw and commitment reject public key size " + std::to_string(size));
     }
     // Failure in the last transaction must not partially replace an earlier one.
@@ -154,7 +154,19 @@ void test_witness_encoding() {
     reject_payload(storage::serialize_witness_payload(malformed), "changed public key rejects against its hash");
     malformed = block;
     malformed.transactions[0].witnesses.emplace_back();
-    reject_payload(storage::serialize_witness_payload(malformed), "extra witness slot rejects atomically");
+    check(throws([&] { (void)storage::serialize_witness_payload(malformed); }) &&
+          throws([&] { (void)malformed.serialize(); }) &&
+          throws([&] { (void)malformed.calculate_witness_commitment(); }),
+          "extra witness slot is rejected by witness, raw, and commitment encoders");
+    {
+        bytes extra_slot_payload = payload;
+        bytes tx1_witness;
+        block.transactions[1].append_witness(tx1_witness);
+        const size_t tx0_end = extra_slot_payload.size() - tx1_witness.size();
+        extra_slot_payload[2] = 2; // wcount = 2 for 1-input tx0
+        extra_slot_payload.insert(extra_slot_payload.begin() + static_cast<ptrdiff_t>(tx0_end), 34, 0);
+        reject_payload(extra_slot_payload, "extra witness slot rejects atomically");
+    }
     for (const std::string field : {"hash", "signature", "key"}) {
         malformed = block;
         auto& witness = malformed.transactions[1].witnesses.emplace_back();

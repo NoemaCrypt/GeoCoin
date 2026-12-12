@@ -399,7 +399,17 @@ int IOKE_RIPEMD160_Init(IOKE_RIPEMD160_CTX* ctx) {
 }
 
 int IOKE_RIPEMD160_Update(IOKE_RIPEMD160_CTX* ctx, const void* data, size_t len) {
-    if (!ctx || (!data && len != 0)) {
+    if (!ctx || ctx->buffer_len >= IOKE_RIPEMD160_BLOCK_LENGTH) {
+        return 0;
+    }
+    if (len == 0) {
+        return 1;
+    }
+    if (!data) {
+        return 0;
+    }
+    if (ctx->total_len > (UINT64_MAX >> 3) ||
+        (uint64_t)len > (UINT64_MAX >> 3) - ctx->total_len) {
         return 0;
     }
 
@@ -407,7 +417,7 @@ int IOKE_RIPEMD160_Update(IOKE_RIPEMD160_CTX* ctx, const void* data, size_t len)
     ctx->total_len += (uint64_t)len;
 
     if (ctx->buffer_len > 0) {
-        const size_t need = 64 - (size_t)ctx->buffer_len;
+        const size_t need = IOKE_RIPEMD160_BLOCK_LENGTH - (size_t)ctx->buffer_len;
         if (len < need) {
             memcpy(ctx->buffer + ctx->buffer_len, p, len);
             ctx->buffer_len += (uint32_t)len;
@@ -420,10 +430,10 @@ int IOKE_RIPEMD160_Update(IOKE_RIPEMD160_CTX* ctx, const void* data, size_t len)
         len -= need;
     }
 
-    while (len >= 64) {
+    while (len >= IOKE_RIPEMD160_BLOCK_LENGTH) {
         rmd160_compress(ctx->state, p);
-        p += 64;
-        len -= 64;
+        p += IOKE_RIPEMD160_BLOCK_LENGTH;
+        len -= IOKE_RIPEMD160_BLOCK_LENGTH;
     }
 
     if (len > 0) {
@@ -435,12 +445,14 @@ int IOKE_RIPEMD160_Update(IOKE_RIPEMD160_CTX* ctx, const void* data, size_t len)
 }
 
 int IOKE_RIPEMD160_Final(unsigned char md[IOKE_RIPEMD160_DIGEST_LENGTH], IOKE_RIPEMD160_CTX* ctx) {
-    if (!ctx || !md) {
+    if (!ctx || !md ||
+        ctx->total_len > (UINT64_MAX >> 3) ||
+        ctx->buffer_len >= IOKE_RIPEMD160_BLOCK_LENGTH) {
         return 0;
     }
 
-    const uint64_t total_bits = ctx->total_len * 8;
-    size_t i = ctx->buffer_len;
+    const uint64_t total_bits = ctx->total_len << 3;
+    size_t i = (size_t)ctx->buffer_len;
     ctx->buffer[i++] = 0x80;
 
     if (i > 56) {

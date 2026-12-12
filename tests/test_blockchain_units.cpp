@@ -251,6 +251,7 @@ void test_null_and_empty_guards()
     geocoin::core::Blockchain no_storage_chain(state, nullptr);
 
     geocoin::core::Block block;
+    expect(no_storage_chain.get_height() == 0, "empty blockchain get_height returns 0 (not UINT64_MAX)");
     expect(!no_storage_chain.get_block(hash_from_seed(1), block), "null storage get_block fails");
     expect(!no_storage_chain.get_block_by_height(0, block), "null storage get_block_by_height fails");
     uint64_t pruned = 1;
@@ -392,6 +393,7 @@ void test_block_index_helpers()
     expect(active_chain.height() == -1, "empty active chain has sentinel height");
     expect(active_chain.get_locator().empty(), "empty active chain locator is empty");
     expect(active_chain.find_fork(nullptr) == nullptr, "find_fork rejects null index");
+    expect(active_chain.find_fork(tip) == nullptr, "find_fork returns null on empty chain");
 
     active_chain.set_tip(nullptr);
     expect(active_chain.empty(), "set_tip null clears active chain");
@@ -2242,6 +2244,365 @@ void test_interrupted_active_chain_transition_recovery()
            "successful transition recovery clears journal");
 }
 
+void test_f_cons_02_build_skip_and_pruned_ancestor_lookup()
+{
+    // Part 1: Pruned chain anchored at height 100..500: build_skip() must NEVER set
+    // skip = prev when get_skip_height(h) falls below the anchor; it must set skip = nullptr.
+    constexpr geocoin::Height kAnchor = 100;
+    constexpr geocoin::Height kTip = 500;
+    std::vector<std::unique_ptr<geocoin::chain::BlockIndex>> pruned;
+    pruned.reserve(static_cast<size_t>(kTip - kAnchor + 1));
+    for (geocoin::Height h = kAnchor; h <= kTip; ++h) {
+        geocoin::core::BlockHeader header;
+        header.version = 1;
+        header.timestamp = static_cast<uint32_t>(1'700'000'000 + h * 600);
+        header.bits = geocoin::consensus::ProofOfWork::get_initial_bits();
+        header.nonce = h;
+        header.prev_block_hash = pruned.empty() ? hash_from_seed(0x99) : pruned.back()->get_block_hash();
+        auto idx = std::make_unique<geocoin::chain::BlockIndex>(header);
+        idx->height = h;
+        idx->prev = pruned.empty() ? nullptr : pruned.back().get();
+        idx->build_skip();
+        if (idx->skip != nullptr) {
+            expect(idx->skip->height < h && idx->skip->height >= kAnchor,
+                   "F-CONS-02 skip pointer always targets an actual ancestor within retained range");
+            expect(idx->skip->height != h - 1 || h == 1,
+                   "F-CONS-02 build_skip never falls back to skip = prev");
+        }
+        pruned.push_back(std::move(idx));
+    }
+
+    // Height 104 has get_skip_height(104) == 96 < 100, so skip MUST be nullptr (not height 103).
+    expect(pruned[104 - kAnchor]->skip == nullptr,
+           "F-CONS-02 height 104 above anchor 100 has null skip instead of prev");
+    // Height 128 has get_skip_height(128) == 0 < 100, so skip MUST be nullptr.
+    expect(pruned[128 - kAnchor]->skip == nullptr,
+           "F-CONS-02 height 128 above anchor 100 has null skip instead of prev");
+
+    auto* pruned_tip = pruned.back().get();
+    for (geocoin::Height h = kAnchor; h <= kTip; ++h) {
+        expect(pruned_tip->get_ancestor(h) == pruned[static_cast<size_t>(h - kAnchor)].get(),
+               "F-CONS-02 get_ancestor returns exact node for every height >= anchor");
+    }
+    for (geocoin::Height h : {geocoin::Height{0}, geocoin::Height{1}, geocoin::Height{96}, geocoin::Height{99}}) {
+        expect(pruned_tip->get_ancestor(h) == nullptr,
+               "F-CONS-02 get_ancestor returns nullptr for pruned height < anchor");
+    }
+
+    // Part 2: Full chain of 4096 blocks achieves accurate O(log N) ancestor lookup.
+    constexpr geocoin::Height kDeepLen = 4096;
+    std::vector<std::unique_ptr<geocoin::chain::BlockIndex>> deep;
+    deep.reserve(static_cast<size_t>(kDeepLen));
+    for (geocoin::Height h = 0; h < kDeepLen; ++h) {
+        geocoin::core::BlockHeader header;
+        header.version = 1;
+        header.timestamp = static_cast<uint32_t>(1'700'000'000 + h);
+        header.bits = geocoin::consensus::ProofOfWork::get_initial_bits();
+        header.nonce = h;
+        header.prev_block_hash = deep.empty() ? geocoin::Hash256{} : deep.back()->get_block_hash();
+        auto idx = std::make_unique<geocoin::chain::BlockIndex>(header);
+        idx->height = h;
+        idx->prev = deep.empty() ? nullptr : deep.back().get();
+        idx->build_skip();
+        deep.push_back(std::move(idx));
+    }
+    auto* deep_tip = deep.back().get();
+    for (geocoin::Height target : {geocoin::Height{0}, geocoin::Height{1}, geocoin::Height{511},
+                                   geocoin::Height{512}, geocoin::Height{1025}, geocoin::Height{2047},
+                                   geocoin::Height{3333}, geocoin::Height{4095}}) {
+        expect(deep_tip->get_ancestor(target) == deep[static_cast<size_t>(target)].get(),
+               "F-CONS-02 deep chain get_ancestor resolves exact target");
+    }
+    expect(deep_tip->get_ancestor(kDeepLen) == nullptr,
+           "F-CONS-02 deep chain get_ancestor rejects target above tip");
+}
+
+void test_f_cons_08_atomic_block_status_and_raise_validity()
+{
+    using geocoin::chain::BlockIndex;
+    using geocoin::chain::BlockStatus;
+
+    geocoin::core::BlockHeader header;
+    header.timestamp = 1'700'000'000;
+    BlockIndex idx(header);
+    idx.status = BlockStatus::VALID_HEADER | BlockStatus::HAVE_DATA;
+    expect(idx.has_data() && !idx.has_undo(), "F-CONS-08 initial flags set");
+
+    expect(idx.raise_validity(BlockStatus::VALID_TRANSACTIONS),
+           "F-CONS-08 raise_validity advances VALID_HEADER -> VALID_TRANSACTIONS");
+    expect((static_cast<uint32_t>(idx.status.load()) & static_cast<uint32_t>(BlockStatus::VALID_MASK)) ==
+               static_cast<uint32_t>(BlockStatus::VALID_TRANSACTIONS),
+           "F-CONS-08 validity bits equal exact VALID_TRANSACTIONS");
+    expect(idx.has_data(), "F-CONS-08 raise_validity preserves HAVE_DATA");
+
+    // Bitwise OR of VALID_TRANSACTIONS (3) | VALID_CHAIN (4) would have produced invalid 7.
+    expect(idx.raise_validity(BlockStatus::VALID_CHAIN),
+           "F-CONS-08 raise_validity advances VALID_TRANSACTIONS -> VALID_CHAIN");
+    expect((static_cast<uint32_t>(idx.status.load()) & static_cast<uint32_t>(BlockStatus::VALID_MASK)) ==
+               static_cast<uint32_t>(BlockStatus::VALID_CHAIN),
+           "F-CONS-08 VALID_CHAIN does not corrupt validity mask to 7");
+    expect(!idx.is_valid(BlockStatus::VALID_SCRIPTS),
+           "F-CONS-08 VALID_CHAIN does not falsely report VALID_SCRIPTS");
+
+    expect(idx.raise_validity(BlockStatus::VALID_SCRIPTS),
+           "F-CONS-08 raise_validity advances VALID_CHAIN -> VALID_SCRIPTS");
+    expect(idx.is_valid(BlockStatus::VALID_SCRIPTS),
+           "F-CONS-08 VALID_SCRIPTS is recognized");
+    expect(!idx.raise_validity(BlockStatus::VALID_TREE),
+           "F-CONS-08 raise_validity is monotonic and refuses lowering");
+    expect(idx.is_valid(BlockStatus::VALID_SCRIPTS),
+           "F-CONS-08 failed lower leaves VALID_SCRIPTS intact");
+
+    idx.status |= BlockStatus::HAVE_UNDO;
+    expect(idx.has_data() && idx.has_undo(), "F-CONS-08 HAVE_UNDO OR preserves HAVE_DATA");
+    idx.status.clear_flags(BlockStatus::HAVE_DATA);
+    expect(!idx.has_data() && idx.has_undo() && idx.is_valid(BlockStatus::VALID_SCRIPTS),
+           "F-CONS-08 clear_flags atomically clears only HAVE_DATA");
+
+    // Concurrent readers + writers exercise atomic CAS without data races.
+    BlockIndex shared_idx(header);
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 4; ++t) {
+        threads.emplace_back([&shared_idx, t]() {
+            for (int iter = 0; iter < 500; ++iter) {
+                if (t == 0) {
+                    (void)shared_idx.raise_validity(BlockStatus::VALID_HEADER);
+                    (void)shared_idx.raise_validity(BlockStatus::VALID_TRANSACTIONS);
+                } else if (t == 1) {
+                    (void)shared_idx.raise_validity(BlockStatus::VALID_CHAIN);
+                    (void)shared_idx.raise_validity(BlockStatus::VALID_SCRIPTS);
+                } else if (t == 2) {
+                    shared_idx.status |= BlockStatus::HAVE_DATA;
+                    shared_idx.status |= BlockStatus::HAVE_UNDO;
+                } else {
+                    const uint32_t val = static_cast<uint32_t>(shared_idx.status.load()) &
+                                         static_cast<uint32_t>(BlockStatus::VALID_MASK);
+                    expect(val <= static_cast<uint32_t>(BlockStatus::VALID_SCRIPTS),
+                           "F-CONS-08 concurrent reader never sees corrupt validity bits > VALID_SCRIPTS");
+                }
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
+    expect(shared_idx.is_valid(BlockStatus::VALID_SCRIPTS) && shared_idx.has_data() && shared_idx.has_undo(),
+           "F-CONS-08 concurrent atomic updates converge cleanly");
+
+    shared_idx.status |= BlockStatus::FAILED_VALID;
+    expect(shared_idx.is_failed() && !shared_idx.is_valid(BlockStatus::VALID_HEADER),
+           "F-CONS-08 FAILED_VALID invalidates block");
+    expect(!shared_idx.raise_validity(BlockStatus::VALID_SCRIPTS),
+           "F-CONS-08 failed block refuses raise_validity");
+}
+
+void test_f_cons_04_is_chain_valid_and_prune_invalidates_ancestry()
+{
+    using Access = geocoin::core::BlockchainTestAccess;
+    constexpr auto have_data = geocoin::chain::BlockStatus::HAVE_DATA;
+    constexpr auto valid_header = geocoin::chain::BlockStatus::VALID_HEADER;
+
+    TempDir dir("geocoin-fcons04-ancestry");
+    auto storage = std::make_shared<geocoin::storage::BlockStorage>(dir.path().string());
+    expect(storage->is_open(), "F-CONS-04 storage opens");
+    auto state = std::make_shared<geocoin::state::ChainState>(
+        std::make_unique<geocoin::state::MemoryStorage>());
+    state->set_block_storage(storage);
+    geocoin::core::Blockchain blockchain(state, storage);
+    expect(blockchain.initialize(), "F-CONS-04 blockchain initializes");
+
+    auto* genesis = blockchain.get_tip();
+    const auto foundation = state->get_foundation_address();
+
+    // Active chain 0 -> 1 -> 2.
+    auto b1 = make_coinbase_block(1, genesis->get_block_hash(), geocoin::Address("GEOfcons04-1"), foundation);
+    int32_t file = 0; uint32_t pos = 0;
+    expect(storage->save_block_with_pos(b1, 1, file, pos, false), "save b1");
+    auto* b1_idx = Access::add_index(blockchain, b1, genesis, 1, 2, have_data);
+    geocoin::consensus::ValidationState vs;
+    expect(blockchain.connect_tip(vs, b1_idx), "connect b1");
+
+    auto b2 = make_coinbase_block(2, b1.get_hash(), geocoin::Address("GEOfcons04-2"), foundation);
+    expect(storage->save_block_with_pos(b2, 2, file, pos, false), "save b2");
+    auto* b2_idx = Access::add_index(blockchain, b2, b1_idx, 2, 3, have_data);
+    expect(blockchain.connect_tip(vs, b2_idx), "connect b2");
+
+    // Non-active fork: b1 -> f2 (missing HAVE_DATA) -> f3 (has HAVE_DATA).
+    auto f2 = make_coinbase_block(2, b1.get_hash(), geocoin::Address("GEOfcons04-f2"), foundation);
+    f2.header.nonce = 200;
+    auto* f2_idx = Access::add_index(blockchain, f2, b1_idx, 2, 10, valid_header);
+    auto f3 = make_coinbase_block(3, f2.get_hash(), geocoin::Address("GEOfcons04-f3"), foundation);
+    f3.header.nonce = 201;
+    auto* f3_idx = Access::add_index(blockchain, f3, f2_idx, 3, 20, have_data);
+
+    expect(!Access::is_chain_valid(blockchain, f3_idx),
+           "F-CONS-04 is_chain_valid rejects fork with bodyless non-active ancestor");
+
+    // Populate valid_ancestry_ for a valid fork first, then prune_block_index_below_height
+    // clears HAVE_DATA and must invalidate valid_ancestry_.
+    f2_idx->status |= have_data;
+    expect(Access::is_chain_valid(blockchain, f3_idx),
+           "F-CONS-04 fork is valid once ancestor has data");
+
+    // Add an older fork off genesis (below anchor 1) so pruning clears its HAVE_DATA.
+    auto old_f1 = make_coinbase_block(1, genesis->get_block_hash(), geocoin::Address("GEOfcons04-old"), foundation);
+    old_f1.header.nonce = 300;
+    auto* old_f1_idx = Access::add_index(blockchain, old_f1, genesis, 1, 5, have_data);
+    auto old_f2 = make_coinbase_block(2, old_f1.get_hash(), geocoin::Address("GEOfcons04-old2"), foundation);
+    old_f2.header.nonce = 301;
+    auto* old_f2_idx = Access::add_index(blockchain, old_f2, old_f1_idx, 2, 6, have_data);
+    expect(Access::is_chain_valid(blockchain, old_f2_idx), "populate valid_ancestry_ for old fork");
+
+    uint64_t pruned = 0;
+    expect(state->prune_block_bodies_below_height(2), "archive/prune active bodies below height 2");
+    expect(blockchain.prune_block_index_below_height(2, &pruned), "prune below height 2");
+    expect(!old_f1_idx->has_data() && !old_f2_idx->has_data(), "pruning clears HAVE_DATA on discarded fork");
+    // Even if only old_f2 regained HAVE_DATA, old_f1 lacks HAVE_DATA and valid_ancestry_ was cleared.
+    old_f2_idx->status |= have_data;
+    expect(!Access::is_chain_valid(blockchain, old_f2_idx),
+           "F-CONS-04 prune_block_index_below_height invalidates cached valid_ancestry_");
+}
+
+void test_f_node_01_restore_block_witness()
+{
+    using Access = geocoin::core::BlockchainTestAccess;
+    constexpr auto have_data = geocoin::chain::BlockStatus::HAVE_DATA;
+
+    TempDir dir("geocoin-fnode01-restore-witness");
+    auto storage = std::make_shared<geocoin::storage::BlockStorage>(dir.path().string());
+    expect(storage->is_open(), "F-NODE-01 storage opens");
+    auto state = std::make_shared<geocoin::state::ChainState>(
+        std::make_unique<geocoin::state::MemoryStorage>());
+    state->set_block_storage(storage);
+    geocoin::core::Blockchain blockchain(state, storage);
+    expect(blockchain.initialize(), "F-NODE-01 blockchain initializes");
+
+    auto* genesis = blockchain.get_tip();
+    const auto foundation = state->get_foundation_address();
+
+    auto b1 = make_coinbase_block(1, genesis->get_block_hash(), geocoin::Address("GEOfnode01-1"), foundation);
+    b1.transactions[0].witnesses.resize(1);
+    b1.transactions[0].witnesses[0].signature = {0x11, 0x22, 0x33, 0x44};
+    b1.header.merkle_root = b1.calculate_merkle_root();
+    b1.header.witness_commitment = b1.calculate_witness_commitment();
+
+    int32_t file = 0; uint32_t pos = 0;
+    expect(storage->save_block_with_pos(b1, 1, file, pos, false), "save b1");
+    auto* b1_idx = Access::add_index(blockchain, b1, genesis, 1, 2, have_data);
+    geocoin::consensus::ValidationState vs;
+    expect(blockchain.connect_tip(vs, b1_idx), "connect b1");
+
+    auto b2 = make_coinbase_block(2, b1.get_hash(), geocoin::Address("GEOfnode01-2"), foundation);
+    expect(storage->save_block_with_pos(b2, 2, file, pos, false), "save b2");
+    auto* b2_idx = Access::add_index(blockchain, b2, b1_idx, 2, 3, have_data);
+    expect(blockchain.connect_tip(vs, b2_idx), "connect b2");
+
+    // 1. Rejects unknown block.
+    auto unknown = make_coinbase_block(3, b2.get_hash(), geocoin::Address("GEOfnode01-unknown"), foundation);
+    expect(!blockchain.restore_block_witness(unknown),
+           "F-NODE-01 restore_block_witness rejects unknown block");
+
+    // 2. Rejects header / commitment mismatch.
+    auto tampered_witness = b1;
+    tampered_witness.transactions[0].witnesses[0].signature = {0x99, 0x88};
+    expect(!blockchain.restore_block_witness(tampered_witness),
+           "F-NODE-01 restore_block_witness rejects witness commitment mismatch");
+
+    auto tampered_merkle = b1;
+    tampered_merkle.transactions[0].timestamp += 1;
+    expect(!blockchain.restore_block_witness(tampered_merkle),
+           "F-NODE-01 restore_block_witness rejects merkle commitment mismatch");
+
+    // 3. Rejects indexed block without HAVE_DATA.
+    auto bodyless = make_coinbase_block(2, b1.get_hash(), geocoin::Address("GEOfnode01-bodyless"), foundation);
+    bodyless.header.nonce = 777;
+    (void)Access::add_index(blockchain, bodyless, b1_idx, 2, 4, geocoin::chain::BlockStatus::VALID_HEADER);
+    expect(!blockchain.restore_block_witness(bodyless),
+           "F-NODE-01 restore_block_witness rejects block without HAVE_DATA");
+
+    // 4. Strip witness from stored b1 body, then restore via restore_block_witness(b1)
+    // and verify active chain, best tip, and block index metadata remain untouched.
+    auto stripped_b1 = b1;
+    stripped_b1.transactions[0].witnesses.clear();
+    expect(storage->save_block(stripped_b1, 1, false), "seed witness-stripped body for b1");
+    geocoin::core::Block stripped;
+    expect(storage->get_block(b1.get_hash(), stripped, false) &&
+               !stripped.transactions[0].witnesses.empty() &&
+               stripped.transactions[0].witnesses[0].signature.empty(),
+           "b1 witness signature is stripped on disk before restore");
+
+    const auto prev_tip_hash = blockchain.get_tip()->get_block_hash();
+    const auto prev_height = blockchain.get_height();
+    const auto prev_best_height = storage->get_best_height();
+    const auto prev_status = b1_idx->status.load();
+    const auto prev_chainwork = b1_idx->chain_work;
+
+    expect(blockchain.restore_block_witness(b1),
+           "F-NODE-01 restore_block_witness succeeds on matching existing block body");
+
+    geocoin::core::Block restored;
+    expect(blockchain.get_block(b1.get_hash(), restored) &&
+               restored.transactions[0].witnesses.size() == 1 &&
+               restored.transactions[0].witnesses[0].signature == b1.transactions[0].witnesses[0].signature,
+           "F-NODE-01 restored block body carries verified witness");
+    expect(blockchain.get_tip()->get_block_hash() == prev_tip_hash &&
+               blockchain.get_height() == prev_height &&
+               storage->get_best_height() == prev_best_height &&
+               b1_idx->status.load() == prev_status &&
+               b1_idx->chain_work == prev_chainwork,
+           "F-NODE-01 restore_block_witness preserves active chain, best tip, and index metadata");
+
+    // 5. Rejects FAILED_VALID block with HAVE_DATA, and genuinely reaches the
+    // pruned_index_anchor guard for both below-anchor and off-anchor blocks even
+    // when a disk body + HAVE_DATA are present (where replace_existing_block_body
+    // alone would succeed).
+    auto failed_blk = make_coinbase_block(3, b2.get_hash(), geocoin::Address("GEOfnode01-failed"), foundation);
+    expect(storage->save_block_with_pos(failed_blk, 3, file, pos, false), "save failed_blk body");
+    (void)Access::add_index(
+        blockchain,
+        failed_blk,
+        b2_idx,
+        3,
+        4,
+        have_data | geocoin::chain::BlockStatus::FAILED_VALID
+    );
+    expect(!blockchain.restore_block_witness(failed_blk),
+           "F-NODE-01 restore_block_witness rejects FAILED_VALID block with HAVE_DATA");
+    expect(storage->replace_existing_block_body(failed_blk),
+           "F-NODE-01 storage replace would succeed for failed_blk without is_failed guard");
+
+    auto alt1 = make_coinbase_block(1, genesis->get_block_hash(), geocoin::Address("GEOfnode01-alt1"), foundation);
+    alt1.header.nonce = 901;
+    auto* alt1_idx = Access::add_index(blockchain, alt1, genesis, 1, 2, geocoin::chain::BlockStatus::VALID_HEADER);
+    auto off_anchor = make_coinbase_block(2, alt1.get_hash(), geocoin::Address("GEOfnode01-off"), foundation);
+    off_anchor.header.nonce = 902;
+    auto* off_anchor_idx = Access::add_index(blockchain, off_anchor, alt1_idx, 2, 3, geocoin::chain::BlockStatus::VALID_HEADER);
+
+    uint64_t pruned = 0;
+    expect(state->prune_block_bodies_below_height(2), "archive/prune active bodies below height 2");
+    expect(blockchain.prune_block_index_below_height(2, &pruned), "set pruned anchor at height 1");
+
+    // Re-seed genesis body + HAVE_DATA so restore_block_witness reaches idx->height < anchor.height.
+    const auto genesis_blk = geocoin::consensus::Params().get_genesis_block();
+    expect(storage->save_block_with_pos(genesis_blk, 0, file, pos, false), "re-seed genesis body for anchor check");
+    genesis->status |= have_data;
+    expect(!blockchain.restore_block_witness(genesis_blk),
+           "F-NODE-01 restore_block_witness rejects below-anchor block despite disk body + HAVE_DATA");
+    expect(storage->replace_existing_block_body(genesis_blk),
+           "F-NODE-01 storage replace would succeed for below-anchor block without anchor guard");
+
+    // Re-seed off-anchor height-2 block body + HAVE_DATA so restore_block_witness reaches ancestor != anchor.hash.
+    expect(storage->save_block_with_pos(off_anchor, 2, file, pos, false), "seed off-anchor body for anchor check");
+    off_anchor_idx->status |= have_data;
+    expect(!blockchain.restore_block_witness(off_anchor),
+           "F-NODE-01 restore_block_witness rejects off-anchor fork block despite disk body + HAVE_DATA");
+    expect(storage->replace_existing_block_body(off_anchor),
+           "F-NODE-01 storage replace would succeed for off-anchor block without anchor guard");
+
+    // 6. Rejects when BlockStorage is closed.
+    storage->close();
+    expect(!blockchain.restore_block_witness(b2),
+           "F-NODE-01 restore_block_witness rejects when storage is closed");
+}
+
 } // namespace
 
 int main()
@@ -2271,6 +2632,10 @@ int main()
         test_storage_backed_forced_reorg_success();
         test_storage_backed_activate_best_chain_reorg_success();
         test_interrupted_active_chain_transition_recovery();
+        test_f_cons_02_build_skip_and_pruned_ancestor_lookup();
+        test_f_cons_08_atomic_block_status_and_raise_validity();
+        test_f_cons_04_is_chain_valid_and_prune_invalidates_ancestry();
+        test_f_node_01_restore_block_witness();
         std::cout << "Blockchain unit tests passed\n";
         return 0;
     } catch (const std::exception& ex) {

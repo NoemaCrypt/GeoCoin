@@ -76,23 +76,33 @@ std::vector<WalletTransaction> Wallet::get_transactions(
 ) const {
     std::lock_guard<std::mutex> lock(mutex_);
 
+    const auto touches_address = [&](const WalletTransaction& wtx) {
+        for (const auto& output : wtx.tx.outputs) {
+            if (output.address == address) {
+                return true;
+            }
+        }
+        if (!wtx.tx.is_coinbase() && wtx.tx.type != core::TransactionType::ANGLE_COMMITMENT) {
+            for (const auto& input : wtx.tx.inputs) {
+                const auto prev = tx_index_.find(input.prev_tx_hash);
+                if (prev == tx_index_.end()) {
+                    continue;
+                }
+                const auto& prev_outputs = transactions_[prev->second].tx.outputs;
+                if (input.vout < prev_outputs.size() && prev_outputs[input.vout].address == address) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
     std::vector<WalletTransaction> result;
     size_t matched = 0;
 
     for (const auto& tx : transactions_) {
-        if (!address.empty()) {
-            bool found = false;
-
-            for (const auto& output : tx.tx.outputs) {
-                if (output.address == address) {
-                    found = true;
-                    break;
-                }
-            }
-
-            if (!found) {
-                continue;
-            }
+        if (!address.empty() && !touches_address(tx)) {
+            continue;
         }
 
         if (matched < offset) {
@@ -184,17 +194,34 @@ int64_t Wallet::get_debit_locked(WalletTransaction& wtx, std::shared_ptr<state::
         return wtx.debit_cache;
     }
 
-    // Коинбейс не имеет дебита
-    if (wtx.is_coinbase) {
+    // Коинбейс и ANGLE_COMMITMENT не имеют UTXO дебита
+    if (wtx.is_coinbase || wtx.tx.type == core::TransactionType::ANGLE_COMMITMENT) {
         wtx.debit_cache = 0;
         wtx.debit_cached = true;
         return 0;
     }
 
     int64_t debit = 0;
+    bool all_inputs_resolved = true;
+
+    const auto accumulate_if_owned = [&](const Address& in_addr, Amount value) -> bool {
+        if (keys_.find(in_addr) != keys_.end() ||
+            multisig_addresses_.find(in_addr.str()) != multisig_addresses_.end()) {
+            if (!checked_accumulate_nonnegative(debit, value)) {
+                wtx.debit_cache = 0;
+                wtx.debit_cached = false;
+                return false;
+            }
+        }
+        return true;
+    };
 
     // Считаем дебит по каждому входу
     for (const auto& input : wtx.tx.inputs) {
+        if (input.prev_tx_hash == Hash256{} || input.vout >= 0xFFFFFFFCu) {
+            continue;
+        }
+
         // Сначала ищем предыдущую транзакцию в кошельке (быстрый путь)
         bool found = false;
         auto it = tx_index_.find(input.prev_tx_hash);
@@ -204,41 +231,49 @@ int64_t Wallet::get_debit_locked(WalletTransaction& wtx, std::shared_ptr<state::
                 const auto& prev_output = prev_wtx.tx.outputs[input.vout];
                 try {
                     Address in_addr(prev_output.address);
-                    if (keys_.find(in_addr) != keys_.end() ||
-                        multisig_addresses_.find(in_addr.str()) != multisig_addresses_.end()) {
-                        if (!checked_accumulate_nonnegative(debit, prev_output.value)) {
-                            wtx.debit_cache = 0;
-                            wtx.debit_cached = true;
-                            return 0;
-                        }
+                    if (!accumulate_if_owned(in_addr, prev_output.value)) {
+                        return 0;
                     }
                 } catch (...) {}
                 found = true;
             }
         }
 
-        // Если не найдено в кошельке — пробуем chain_state (медленный путь, только для новых транзакций)
+        // Если не найдено в кошельке — пробуем UTXO set, затем историческую транзакцию в chain_state
         if (!found && chain_state) {
             state::UTXO prev_utxo;
             if (chain_state->get_utxo(input.prev_tx_hash, input.vout, prev_utxo)) {
                 try {
                     Address in_addr(prev_utxo.address);
-                    if (keys_.find(in_addr) != keys_.end() ||
-                        multisig_addresses_.find(in_addr.str()) != multisig_addresses_.end()) {
-                        if (!checked_accumulate_nonnegative(debit, prev_utxo.value)) {
-                            wtx.debit_cache = 0;
-                            wtx.debit_cached = true;
-                            return 0;
-                        }
+                    if (!accumulate_if_owned(in_addr, prev_utxo.value)) {
+                        return 0;
                     }
                 } catch (...) {}
+                found = true;
+            } else if (const auto prev_tx = chain_state->get_transaction(input.prev_tx_hash)) {
+                if (input.vout < prev_tx->outputs.size()) {
+                    const auto& prev_output = prev_tx->outputs[input.vout];
+                    try {
+                        Address in_addr(prev_output.address);
+                        if (!accumulate_if_owned(in_addr, prev_output.value)) {
+                            return 0;
+                        }
+                    } catch (...) {}
+                    found = true;
+                }
             }
+        }
+
+        if (!found) {
+            all_inputs_resolved = false;
         }
     }  // Конец внешнего цикла
 
-    // Кэшируем результат (как в Bitcoin)
-    wtx.debit_cache = debit;
-    wtx.debit_cached = true;
+    // Кэшируем результат только если все входы успешно разрешены
+    if (all_inputs_resolved) {
+        wtx.debit_cache = debit;
+        wtx.debit_cached = true;
+    }
 
     return debit;
 }

@@ -11,6 +11,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -228,6 +229,80 @@ class ReleaseBundles(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "links"):
             bundle.entries(archive)
 
+    def test_release_bundle_zip_subcommand_uses_sorted_posix_paths(self):
+        output = self.staged("user", "windows")
+        archive = self.base / "windows-user.zip"
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "scripts/release_bundle.py"), "zip",
+             "--source", str(output), "--output", str(archive)],
+            text=True, capture_output=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        with zipfile.ZipFile(archive) as zf:
+            infos = zf.infolist()
+            names = [info.orig_filename for info in infos]
+            self.assertGreater(len(names), 0)
+            self.assertEqual(names, sorted(names))
+            for info in infos:
+                self.assertNotIn("\\", info.orig_filename)
+                self.assertEqual(info.compress_type, zipfile.ZIP_DEFLATED)
+        self.assertEqual(bundle.check(archive, "user", "windows"), bundle.check(output, "user", "windows"))
+
+        if os.name != "nt":
+            symlink_dir = self.base / "zip-symlink-src"
+            symlink_dir.mkdir()
+            (symlink_dir / "real.txt").write_text("ok")
+            (symlink_dir / "link.txt").symlink_to(symlink_dir / "real.txt")
+            with self.assertRaisesRegex(ValueError, "symbolic link"):
+                bundle.create_zip(symlink_dir, self.base / "bad-link.zip")
+
+    def test_macos_notarize_supports_optional_staple(self):
+        scripts_dir = str(ROOT / "scripts")
+        added = False
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+            added = True
+        try:
+            macos_spec = importlib.util.spec_from_file_location(
+                "package_portable_macos", ROOT / "scripts/package_portable_macos.py"
+            )
+            macos_mod = importlib.util.module_from_spec(macos_spec)
+            sys.modules[macos_spec.name] = macos_mod
+            macos_spec.loader.exec_module(macos_mod)
+        finally:
+            sys.modules.pop("package_portable_macos", None)
+            if added:
+                sys.path.remove(scripts_dir)
+
+        signer = macos_mod.Signing(
+            identity="Developer ID Application: GeoCoin Test",
+            keychain=self.base / "test.keychain-db",
+            notary_profile="GeoCoin-CI",
+        )
+        upload = self.base / "bundle-notary.zip"
+        upload.write_bytes(b"zip")
+        app = self.base / "GeoCoin Core.app"
+
+        calls = []
+
+        def fake_command(*args, **kwargs):
+            calls.append(args)
+            if args[:3] == ("xcrun", "notarytool", "submit"):
+                return '{"status": "Accepted", "id": "sub-1"}'
+            return ""
+
+        with mock.patch.object(macos_mod, "command", side_effect=fake_command):
+            signer.notarize(upload, staple=None)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][:4], ("xcrun", "notarytool", "submit", upload))
+
+            calls.clear()
+            signer.notarize(upload, staple=app)
+            self.assertEqual(len(calls), 3)
+            self.assertEqual(calls[0][:3], ("xcrun", "notarytool", "submit"))
+            self.assertEqual(calls[1], ("xcrun", "stapler", "staple", app))
+            self.assertEqual(calls[2], ("xcrun", "stapler", "validate", app))
+
     @unittest.skipUnless(os.name != "nt" and shutil.which("patchelf"), "Linux packager needs patchelf")
     def test_linux_packager_profiles(self):
         plugins = self.base / "qt/platforms"
@@ -244,6 +319,10 @@ class ReleaseBundles(unittest.TestCase):
                                     env=env, text=True, capture_output=True, timeout=30)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             bundle.check(archive, profile, "linux")
+            for binary in ["geocoin-core", "geocoin-node", "geocoin-rpc-miner", "geocoin-gpu-miner", "geocoin-db"]:
+                wrapper = output / binary
+                if wrapper.is_file():
+                    self.assertNotIn("LD_LIBRARY_PATH", wrapper.read_text(encoding="utf-8"))
 
     @unittest.skipUnless(shutil.which("pwsh") or shutil.which("powershell"), "PowerShell not installed")
     def test_windows_packager_profiles(self):
@@ -257,10 +336,43 @@ class ReleaseBundles(unittest.TestCase):
                                      "-File", str(ROOT / "scripts/package_portable_windows.ps1"),
                                      "-RootPath", str(ROOT), "-GeoBuildDir", str(self.build),
                                      "-LibGeoBuildDir", str(self.sdk), "-OutputDir", str(output),
-                                     "-BundleProfile", profile] + (["-Dynamic"] if dynamic else []),
+                                     "-BundleProfile", profile, "-SkipImportCheck"]
+                                    + (["-Dynamic"] if dynamic else []),
                                     text=True, capture_output=True, timeout=30)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             bundle.check(output, profile, "windows")
+
+    @unittest.skipUnless(shutil.which("pwsh") or shutil.which("powershell"), "PowerShell not installed")
+    def test_windows_static_imports_checker_fails_closed(self):
+        powershell = shutil.which("pwsh") or shutil.which("powershell")
+        checker = str(ROOT / "scripts/check_windows_static_imports.ps1")
+
+        empty_dir = self.base / "empty-bundle"
+        empty_dir.mkdir()
+        res_empty = subprocess.run(
+            [powershell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", checker,
+             "-BundleDir", str(empty_dir)],
+            text=True, capture_output=True, timeout=30,
+        )
+        self.assertNotEqual(res_empty.returncode, 0, "checker must fail on 0 binaries")
+
+        fake_dir = self.base / "fake-exe-bundle"
+        (fake_dir / "bin").mkdir(parents=True)
+        (fake_dir / "bin/geocoin-node.exe").write_text("not a real PE binary")
+        res_fake = subprocess.run(
+            [powershell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", checker,
+             "-BundleDir", str(fake_dir)],
+            text=True, capture_output=True, timeout=30,
+        )
+        self.assertNotEqual(res_fake.returncode, 0, "checker must fail on non-PE binary or missing inspector")
+
+        no_tools_env = {**os.environ, "PATH": str(self.base / "no-such-bin"), "ProgramFiles(x86)": ""}
+        res_no_inspector = subprocess.run(
+            [powershell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", checker,
+             "-BundleDir", str(fake_dir)],
+            env=no_tools_env, text=True, capture_output=True, timeout=30,
+        )
+        self.assertNotEqual(res_no_inspector.returncode, 0, "checker must fail when no PE inspector exists")
 
 
 if __name__ == "__main__":

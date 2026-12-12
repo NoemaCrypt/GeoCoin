@@ -218,8 +218,9 @@ void TransactionPage::setWalletModel(WalletModel *model)
     this->walletModel = model;
 
     if (transactionTableModel) {
-        disconnect(transactionTableModel, nullptr, this, nullptr);
+        disconnect(transactionTableModel.data(), nullptr, this, nullptr);
     }
+    transactionTableModel = nullptr;
 
     if (model) {
         transactionTableModel = model->getTransactionTableModel();
@@ -227,7 +228,7 @@ void TransactionPage::setWalletModel(WalletModel *model)
             transactionFilterModel = new TxFilterProxyModel(this);
             transactionFilterModel->setDynamicSortFilter(true);
         }
-        transactionFilterModel->setSourceModel(transactionTableModel);
+        transactionFilterModel->setSourceModel(transactionTableModel.data());
         transactionView->setModel(transactionFilterModel);
 
         // Set column widths
@@ -238,11 +239,11 @@ void TransactionPage::setWalletModel(WalletModel *model)
         // Amount column stretches
 
         if (transactionTableModel) {
-            connect(transactionTableModel, &QAbstractItemModel::rowsInserted,
+            connect(transactionTableModel.data(), &QAbstractItemModel::rowsInserted,
                     this, &TransactionPage::updateTransactionVisibility);
-            connect(transactionTableModel, &QAbstractItemModel::rowsRemoved,
+            connect(transactionTableModel.data(), &QAbstractItemModel::rowsRemoved,
                     this, &TransactionPage::updateTransactionVisibility);
-            connect(transactionTableModel, &QAbstractItemModel::modelReset,
+            connect(transactionTableModel.data(), &QAbstractItemModel::modelReset,
                     this, &TransactionPage::updateTransactionVisibility);
         }
         updateFilter();

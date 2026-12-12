@@ -354,9 +354,10 @@ void RPCServer::register_wallet_exchange_methods() {
 
     register_method({.name = "encryptwallet", .method = [this](const json& params) -> json {
         auto& wallet = require_wallet();
-        if (wallet.has_password_protection()) throw RPCException(RPC_WALLET_WRONG_ENC_STATE, "Wallet is already encrypted");
         auto password = required_param(params, 0, "Passphrase is required").get<std::string>();
         utils::ScopedContainerCleanser guard(password);
+        std::lock_guard<std::mutex> wallet_lock(wallet_lifecycle_mutex_);
+        if (wallet.has_password_protection()) throw RPCException(RPC_WALLET_WRONG_ENC_STATE, "Wallet is already encrypted");
         if (password.empty()) throw RPCException(RPC_INVALID_PARAMETER, "Passphrase must not be empty");
         if (!wallet.enable_vault(password)) throw RPCException(RPC_WALLET_ENCRYPTION_FAILED, "Wallet encryption failed");
         return "Wallet encrypted and locked; make a new backup";
@@ -366,10 +367,11 @@ void RPCServer::register_wallet_exchange_methods() {
     register_method({.name = "walletpassphrase", .method = [this](const json& params) -> json {
         require_min_params(params, 2, "passphrase and timeout are required");
         auto& wallet = require_wallet();
-        if (!wallet.has_password_protection()) throw RPCException(RPC_WALLET_WRONG_ENC_STATE, "Wallet is not encrypted");
         auto password = required_param(params, 0, "Passphrase is required").get<std::string>();
         utils::ScopedContainerCleanser guard(password);
         const auto timeout = optional_bounded_size_param(params, 1, 0, 1, 86400, "timeout");
+        std::lock_guard<std::mutex> wallet_lock(wallet_lifecycle_mutex_);
+        if (!wallet.has_password_protection()) throw RPCException(RPC_WALLET_WRONG_ENC_STATE, "Wallet is not encrypted");
         if ((!wallet.is_vault() && !wallet.enable_vault(password)) || !wallet.unlock(password, timeout)) {
             if (wallet.verify_password(password))
                 throw RPCException(RPC_WALLET_ERROR, "The private-key vault could not be opened or persisted");
@@ -387,10 +389,11 @@ void RPCServer::register_wallet_exchange_methods() {
 
     register_method({.name = "walletpassphrasechange", .method = [this](const json& params) -> json {
         auto& wallet = require_wallet();
-        if (!wallet.has_password_protection()) throw RPCException(RPC_WALLET_WRONG_ENC_STATE, "Wallet is not encrypted");
         auto old_password = required_param(params, 0, "Old passphrase is required").get<std::string>();
         auto new_password = required_param(params, 1, "New passphrase is required").get<std::string>();
         utils::ScopedContainerCleanser old_guard(old_password), new_guard(new_password);
+        std::lock_guard<std::mutex> wallet_lock(wallet_lifecycle_mutex_);
+        if (!wallet.has_password_protection()) throw RPCException(RPC_WALLET_WRONG_ENC_STATE, "Wallet is not encrypted");
         if (new_password.empty()) throw RPCException(RPC_INVALID_PARAMETER, "New passphrase must not be empty");
         if (!wallet.verify_password(old_password)) throw RPCException(RPC_WALLET_PASSPHRASE_INCORRECT, "Incorrect wallet passphrase");
         if (!wallet.change_password(wallet.get_file_path(), old_password, new_password))
@@ -427,9 +430,10 @@ void RPCServer::register_wallet_exchange_methods() {
     }, .category = "wallet", .help = "getwalletinfo\nWallet balances, encryption/lock state and last processed block.", .requires_wallet = true});
 
     register_method({.name = "backupwallet", .method = [this](const json& params) -> json {
+        const auto path = required_param(params, 0, "Backup destination is required").get<std::string>();
+        std::lock_guard<std::mutex> wallet_lock(wallet_lifecycle_mutex_);
         synchronize_wallet();
         auto& wallet = require_wallet();
-        const auto path = required_param(params, 0, "Backup destination is required").get<std::string>();
         if (!is_safe_wallet_backup_path(wallet, path) || !wallet.backup(path))
             throw RPCException(RPC_WALLET_ERROR, "Backup failed; destination must be a new file inside the wallet directory and wallet must use the encrypted key vault");
         return nullptr;
@@ -438,9 +442,10 @@ void RPCServer::register_wallet_exchange_methods() {
 
     register_method({.name = "restorewallet", .method = [this](const json& params) -> json {
         auto& wallet = require_wallet();
+        const auto source = required_param(params, 0, "Backup file is required").get<std::string>();
+        std::lock_guard<std::mutex> wallet_lock(wallet_lifecycle_mutex_);
         if (wallet.get_key_count() != 0 || std::filesystem::exists(wallet.get_file_path()))
             throw RPCException(RPC_WALLET_ERROR, "Restore requires an empty wallet and an unused wallet path");
-        const auto source = required_param(params, 0, "Backup file is required").get<std::string>();
         if (!is_safe_wallet_backup_path(wallet, source))
             throw RPCException(RPC_WALLET_ERROR, "Backup file path must reside inside the wallet directory without symlinks or traversal");
         wallet::Wallet candidate;

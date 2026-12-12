@@ -183,22 +183,55 @@ bool ChainState::apply_revoke_delegation_(const core::Transaction& tx, Height he
     return true;
 }
 
+bool ChainState::preflight_multisig_spend_effects_(const core::Transaction& tx) const {
+    if (tx.type != core::TransactionType::MULTISIG_SPEND || !is_hierarchical_multisig_spend(tx)) {
+        return true;
+    }
+
+    Amount total_input = 0;
+    std::set<std::pair<Hash256, uint32_t>> seen_inputs;
+    for (const auto& input : tx.inputs) {
+        if (!seen_inputs.emplace(input.prev_tx_hash, input.vout).second) {
+            return false;
+        }
+        const auto* utxo = find_utxo_unlocked_(input.prev_tx_hash, input.vout);
+        if (!utxo || !checked_accumulate_nonnegative(utxo->value, total_input)) {
+            return false;
+        }
+    }
+
+    auto delegation_proof_tx = get_transaction(tx.delegation_proof_txid);
+    if (!delegation_proof_tx) {
+        return false;
+    }
+
+    Amount amount_spent = 0;
+    if (!calculate_delegated_debit(
+            tx, delegation_proof_tx->primary_multisig_address, total_input, amount_spent)) {
+        GEO_LOG_ERROR("chainstate", "Invalid hierarchical debit while preflighting");
+        return false;
+    }
+
+    const auto proof_id = hash256_to_hex(tx.delegation_proof_txid);
+    const auto entry = delegations_.find(proof_id);
+    if (entry == delegations_.end()) {
+        return false;
+    }
+    Amount updated_total = 0;
+    if (!checked_add_amount(entry->second.total_spent, amount_spent, updated_total)) {
+        GEO_LOG_ERROR("chainstate", "Hierarchical delegated total overflow while preflighting");
+        return false;
+    }
+    return true;
+}
+
 bool ChainState::apply_multisig_spend_effects_(const core::Transaction& tx, Amount total_input) {
     if (tx.type != core::TransactionType::MULTISIG_SPEND) {
         return true;
     }
 
     const bool is_hierarchical = is_hierarchical_multisig_spend(tx);
-    if (is_hierarchical) {
-        const std::string key = hash256_to_hex(tx.get_hierarchical_spend_hash());
-        hierarchical_spend_keys_.insert(key);
-        if (storage_) {
-            record_persistence_result_(
-                storage_->put_metadata(idx_meta_key("hs", key), bytes{1}),
-                "persist hierarchical spend index"
-            );
-        }
-    } else {
+    if (!is_hierarchical) {
         const std::string key = hash256_to_hex(tx.get_hash_without_commitments());
         multisig_spend_keys_.insert(key);
         if (storage_) {
@@ -207,12 +240,11 @@ bool ChainState::apply_multisig_spend_effects_(const core::Transaction& tx, Amou
                 "persist multisig spend index"
             );
         }
-    }
-
-    if (!is_hierarchical) {
         return true;
     }
 
+    // Validate and compute all fallible hierarchical spend state BEFORE
+    // mutating hierarchical_spend_keys_, metadata, or delegations_.
     auto delegation_proof_tx = get_transaction(tx.delegation_proof_txid);
     if (!delegation_proof_tx) return false;
 
@@ -232,6 +264,16 @@ bool ChainState::apply_multisig_spend_effects_(const core::Transaction& tx, Amou
         GEO_LOG_ERROR("chainstate", "Hierarchical delegated total overflow while applying");
         return false;
     }
+
+    const std::string key = hash256_to_hex(tx.get_hierarchical_spend_hash());
+    hierarchical_spend_keys_.insert(key);
+    if (storage_) {
+        record_persistence_result_(
+            storage_->put_metadata(idx_meta_key("hs", key), bytes{1}),
+            "persist hierarchical spend index"
+        );
+    }
+
     spent_total = updated_total;
     if (!persist_delegation_(proof_id)) return false;
 
@@ -252,12 +294,25 @@ bool ChainState::validate_angle_commitment_(
     return multisig_verifier_->verify_angle_commitment(tx, require_canonical);
 }
 
-bool ChainState::resolve_angle_commitments_(const std::vector<Hash256>& hashes) const {
+bool ChainState::resolve_angle_commitments_(
+    const std::vector<Hash256>& hashes,
+    multisig::AngleCommitmentStore& out_store
+) const {
     for (const auto& hash : hashes) {
-        if (angle_store_->has_commitment(hash)) continue;
+        if (out_store.has_commitment(hash)) {
+            continue;
+        }
+        if (angle_store_) {
+            if (const auto cached = angle_store_->get_by_hash(hash)) {
+                out_store.add_commitment(*cached);
+                continue;
+            }
+        }
         const auto tx = get_transaction(hash);
-        if (!tx || tx->type != core::TransactionType::ANGLE_COMMITMENT) return false;
-        angle_store_->add_commitment(*tx);
+        if (!tx || tx->type != core::TransactionType::ANGLE_COMMITMENT) {
+            return false;
+        }
+        out_store.add_commitment(*tx);
     }
     return true;
 }
@@ -267,6 +322,10 @@ bool ChainState::validate_delegation_proof_(
     std::optional<Height> evaluation_height,
     bool require_canonical
 ) const {
+    if (!evaluation_height.has_value() &&
+        current_height_ == (std::numeric_limits<Height>::max)()) {
+        return false;
+    }
     const Height check_height = evaluation_height.value_or(current_height_ + 1);
     std::string primary_addr = tx.primary_multisig_address.str();
     const auto used_nonces = used_delegation_nonces_.find(primary_addr);
@@ -278,9 +337,13 @@ bool ChainState::validate_delegation_proof_(
         return false;
     }
 
-    return verify_multisig_control_fee_(tx, tx.primary_multisig_address, check_height) &&
-           resolve_angle_commitments_(tx.angle_commitment_hashes) &&
-           multisig_verifier_->verify_delegation_proof(tx, require_canonical);
+    auto local_store = std::make_shared<multisig::AngleCommitmentStore>();
+    if (!verify_multisig_control_fee_(tx, tx.primary_multisig_address, check_height) ||
+        !resolve_angle_commitments_(tx.angle_commitment_hashes, *local_store)) {
+        return false;
+    }
+    multisig::MultisigVerifier verifier(local_store);
+    return verifier.verify_delegation_proof(tx, require_canonical);
 }
 
 bool ChainState::validate_revoke_delegation_(
@@ -288,6 +351,10 @@ bool ChainState::validate_revoke_delegation_(
     std::optional<Height> evaluation_height,
     bool require_canonical
 ) const {
+    if (!evaluation_height.has_value() &&
+        current_height_ == (std::numeric_limits<Height>::max)()) {
+        return false;
+    }
     const Height check_height = evaluation_height.value_or(current_height_ + 1);
     auto revoked_proof = get_transaction(tx.revoked_delegation_proof_txid);
     if (!revoked_proof) {
@@ -305,23 +372,33 @@ bool ChainState::validate_revoke_delegation_(
         return false;
     }
 
-    return verify_multisig_control_fee_(
-               tx,
-               revoked_proof->primary_multisig_address,
-               check_height
-           ) &&
-           resolve_angle_commitments_(tx.angle_commitment_hashes) &&
-           resolve_angle_commitments_(revoked_proof->angle_commitment_hashes) &&
-           multisig_verifier_->verify_revoke_delegation(tx, *revoked_proof, require_canonical);
+    auto local_store = std::make_shared<multisig::AngleCommitmentStore>();
+    if (!verify_multisig_control_fee_(
+            tx,
+            revoked_proof->primary_multisig_address,
+            check_height) ||
+        !resolve_angle_commitments_(tx.angle_commitment_hashes, *local_store) ||
+        !resolve_angle_commitments_(revoked_proof->angle_commitment_hashes, *local_store)) {
+        return false;
+    }
+    multisig::MultisigVerifier verifier(local_store);
+    return verifier.verify_revoke_delegation(tx, *revoked_proof, require_canonical);
 }
 
 bool ChainState::validate_multisig_spend_(
     const core::Transaction& tx,
     std::optional<Height> evaluation_height,
-    bool require_canonical
+    bool require_canonical,
+    consensus::ValidationState* validation
 ) const {
-    (void)evaluation_height;
-    if (!resolve_angle_commitments_(tx.angle_commitment_hashes)) return false;
+    if (!evaluation_height.has_value() &&
+        current_height_ == (std::numeric_limits<Height>::max)()) {
+        return false;
+    }
+    const Height check_height = evaluation_height.value_or(current_height_ + 1);
+
+    auto local_store = std::make_shared<multisig::AngleCommitmentStore>();
+    if (!resolve_angle_commitments_(tx.angle_commitment_hashes, *local_store)) return false;
     const bool is_hierarchical = is_hierarchical_multisig_spend(tx);
 
     if (is_hierarchical) {
@@ -367,6 +444,22 @@ bool ChainState::validate_multisig_spend_(
                     "chainstate",
                     "HIERARCHICAL_SPEND input does not belong to primary multisig address"
                 );
+                return false;
+            }
+            if (check_height < utxo->height) {
+                if (validation) {
+                    validation->invalid(consensus::RejectCode::INVALID, "bad-txns-inputs-from-future");
+                }
+                return false;
+            }
+            if (utxo->is_coinbase &&
+                !consensus::is_coinbase_spend_mature(check_height, utxo->height)) {
+                if (validation) {
+                    validation->invalid(
+                        consensus::RejectCode::INVALID,
+                        "bad-txns-premature-spend-of-coinbase"
+                    );
+                }
                 return false;
             }
             if (!checked_accumulate_nonnegative(utxo->value, total_input)) return false;
@@ -420,9 +513,13 @@ bool ChainState::validate_multisig_spend_(
             }
         }
 
-        return resolve_angle_commitments_(delegation_proof_tx->angle_commitment_hashes) &&
-               multisig_verifier_->verify_hierarchical_spend(
-                   tx, *delegation_proof_tx, require_canonical);
+        if (!resolve_angle_commitments_(
+                delegation_proof_tx->angle_commitment_hashes, *local_store)) {
+            return false;
+        }
+        multisig::MultisigVerifier verifier(local_store);
+        return verifier.verify_hierarchical_spend(
+            tx, *delegation_proof_tx, require_canonical);
     }
 
     if (tx.version != 2) {
@@ -437,7 +534,7 @@ bool ChainState::validate_multisig_spend_(
         return false;
     }
 
-    auto first_commitment = angle_store_->get_by_hash(tx.angle_commitment_hashes[0]);
+    auto first_commitment = local_store->get_by_hash(tx.angle_commitment_hashes[0]);
     if (!first_commitment) {
         GEO_LOG_ERROR("chainstate", "First angle commitment not found");
         return false;
@@ -463,6 +560,22 @@ bool ChainState::validate_multisig_spend_(
             );
             return false;
         }
+        if (check_height < utxo->height) {
+            if (validation) {
+                validation->invalid(consensus::RejectCode::INVALID, "bad-txns-inputs-from-future");
+            }
+            return false;
+        }
+        if (utxo->is_coinbase &&
+            !consensus::is_coinbase_spend_mature(check_height, utxo->height)) {
+            if (validation) {
+                validation->invalid(
+                    consensus::RejectCode::INVALID,
+                    "bad-txns-premature-spend-of-coinbase"
+                );
+            }
+            return false;
+        }
         if (!checked_accumulate_nonnegative(utxo->value, total_input)) {
             return false;
         }
@@ -473,7 +586,8 @@ bool ChainState::validate_multisig_spend_(
         return false;
     }
 
-    return multisig_verifier_->verify_multisig_spend(tx, require_canonical);
+    multisig::MultisigVerifier verifier(local_store);
+    return verifier.verify_multisig_spend(tx, require_canonical);
 }
 
 bool ChainState::revert_delegation_nonce_(const core::Transaction& tx) {

@@ -5,7 +5,7 @@
 namespace geocoin::chain {
 
 const BlockIndex* Chain::find_fork(const BlockIndex* index) const {
-    if (!index) {
+    if (!index || chain_.empty()) {
         return nullptr;
     }
 

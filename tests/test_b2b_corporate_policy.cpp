@@ -89,6 +89,32 @@ int main() {
                    policy, b2b::CorporateRole::MINT, payload, {signatures.front()}),
                "partial mint quorum accepted");
 
+        // F-STATE-08: verify_corporate_authorizations must fail closed on any
+        // invalid, non-member, duplicate, or excess signature entry.
+        const bytes key_outsider = key_from_seed(71);
+        const Signature sig_a = signatures[0];
+        const Signature sig_b = signatures[1];
+        const Signature sig_c = crypto::sign_recoverable_message(message, key_c);
+        const Signature sig_outsider = crypto::sign_recoverable_message(message, key_outsider);
+        Signature sig_corrupt = sig_c;
+        sig_corrupt.back() ^= 0xFF;
+
+        expect(!b2b::verify_corporate_authorizations(
+                   policy, b2b::CorporateRole::MINT, payload, {sig_a, sig_b, sig_a}),
+               "duplicate member signature alongside valid quorum must be rejected");
+        expect(!b2b::verify_corporate_authorizations(
+                   policy, b2b::CorporateRole::MINT, payload, {sig_a, sig_b, sig_outsider}),
+               "non-member signature alongside valid quorum must be rejected");
+        expect(!b2b::verify_corporate_authorizations(
+                   policy, b2b::CorporateRole::MINT, payload, {sig_a, sig_b, sig_corrupt}),
+               "invalid signature alongside valid quorum must be rejected");
+        expect(!b2b::verify_corporate_authorizations(
+                   policy, b2b::CorporateRole::MINT, payload, {sig_a, sig_b, sig_c, sig_a}),
+               "signatures exceeding role_policy->members.size() must be rejected");
+        expect(b2b::verify_corporate_authorizations(
+                   policy, b2b::CorporateRole::MINT, payload, {sig_a, sig_b, sig_c}),
+               "all distinct valid member signatures up to members.size() remain accepted");
+
         const Hash256 first_scope = b2b::derive_scope_id("degree", "tenant-a", "access", "staff");
         const Hash256 second_scope = b2b::derive_scope_id("degree", "tenant-b", "access", "staff");
         expect(first_scope != Hash256{} && first_scope != second_scope, "scope namespace is not isolated");

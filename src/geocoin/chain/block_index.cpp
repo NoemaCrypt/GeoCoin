@@ -34,7 +34,8 @@ BlockIndex* BlockIndex::get_ancestor(Height target_height) {
 
         if (index->skip != nullptr &&
             (height_skip == target_height ||
-             (height_skip > target_height && !(height_skip_prev < target_height)))) {
+             (height_skip > target_height &&
+              !(height_skip > 2 && height_skip_prev < height_skip - 2 && height_skip_prev >= target_height)))) {
             // Можем использовать skip
             index = index->skip;
             height_walk = height_skip;
@@ -57,23 +58,41 @@ const BlockIndex* BlockIndex::get_ancestor(Height target_height) const {
 }
 
 void BlockIndex::build_skip() {
-    if (prev) {
-        // КРИТИЧНО: Проверяем что get_ancestor вернула непустой результат
-        BlockIndex* ancestor = prev->get_ancestor(get_skip_height(height));
-        if (ancestor) {
-            skip = ancestor;
-        } else {
-            skip = prev;  // Fallback: если нет, используем prev
-        }
+    skip = prev ? prev->get_ancestor(get_skip_height(height)) : nullptr;
+}
+
+bool BlockIndex::try_get_median_time_past(Timestamp& out) const {
+    constexpr size_t kMedianTimeSpan = 11;
+    std::vector<Timestamp> times;
+    times.reserve(kMedianTimeSpan);
+
+    const BlockIndex* index = this;
+    const BlockIndex* last = nullptr;
+    while (index && times.size() < kMedianTimeSpan) {
+        times.push_back(index->get_block_time());
+        last = index;
+        index = index->prev;
     }
+
+    if (times.empty()) {
+        return false;
+    }
+    if (times.size() < kMedianTimeSpan && last->height > 0) {
+        return false;
+    }
+
+    std::sort(times.begin(), times.end());
+    out = times[times.size() / 2];
+    return true;
 }
 
 Timestamp BlockIndex::get_median_time_past() const {
+    constexpr size_t kMedianTimeSpan = 11;
     std::vector<Timestamp> times;
-    times.reserve(11);
+    times.reserve(kMedianTimeSpan);
 
     const BlockIndex* index = this;
-    for (int i = 0; i < 11 && index; i++) {
+    for (size_t i = 0; i < kMedianTimeSpan && index; i++) {
         times.push_back(index->get_block_time());
         index = index->prev;
     }
@@ -110,7 +129,7 @@ std::string BlockIndex::to_string() const {
     }
     ss << "...";
 
-    ss << std::dec << ", status=" << static_cast<uint32_t>(status)
+    ss << std::dec << ", status=" << static_cast<uint32_t>(status.load())
        << ", chainwork=";
 
     // Выводим только старшие 64 бита chainwork

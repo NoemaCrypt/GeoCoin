@@ -1192,6 +1192,39 @@ void GeoCoinGUI::gotoNftPage()
     if (walletFrame) walletFrame->gotoNftPage();
 }
 
+bool GeoCoinGUI::confirmBeforeShutdown()
+{
+    if (closing_) {
+        return true;
+    }
+    if (confirmingShutdown_) {
+        return false;
+    }
+    confirmingShutdown_ = true;
+    struct Guard {
+        bool& flag;
+        ~Guard() { flag = false; }
+    } guard{confirmingShutdown_};
+
+    const bool cpuMiningActive = clientModel && clientModel->getMiningEnabled();
+    const bool gpuMiningActive = walletFrame && walletFrame->isGpuMiningActive();
+    if (cpuMiningActive || gpuMiningActive) {
+        const int reply = showStyledQuestionBox(tr("Confirm Exit"),
+            tr("Mining is active. Are you sure you want to exit?"));
+        if (closing_) {
+            return true;
+        }
+        if (reply != QMessageBox::Yes) {
+            return false;
+        }
+    }
+
+    if (!ensureWalletSaved()) {
+        return closing_;
+    }
+    return true;
+}
+
 void GeoCoinGUI::closeEvent(QCloseEvent *event)
 {
     if (closing_) { event->accept(); return; }
@@ -1204,19 +1237,7 @@ void GeoCoinGUI::closeEvent(QCloseEvent *event)
     settings.setValue(QStringLiteral("ui/last_page"), lastVisitedPage_);
     settings.sync();
 
-    const bool cpuMiningActive = clientModel && clientModel->getMiningEnabled();
-    const bool gpuMiningActive = walletFrame && walletFrame->isGpuMiningActive();
-    if (cpuMiningActive || gpuMiningActive) {
-        int reply = showStyledQuestionBox(tr("Confirm Exit"),
-            tr("Mining is active. Are you sure you want to exit?"));
-
-        if (reply != QMessageBox::Yes) {
-            event->ignore();
-            return;
-        }
-    }
-
-    if (!ensureWalletSaved()) {
+    if (!confirmBeforeShutdown()) {
         event->ignore();
         return;
     }
@@ -1257,17 +1278,13 @@ int GeoCoinGUI::showStyledQuestionBox(const QString &title, const QString &text)
 
 QString GeoCoinGUI::showStyledInputDialog(const QString &title, const QString &label, int echoMode)
 {
-    if (closing_) return QString();
-    QInputDialog inputDialog(this);
-    inputDialog.setWindowTitle(title);
-    inputDialog.setLabelText(label);
-    inputDialog.setTextEchoMode(static_cast<QLineEdit::EchoMode>(echoMode));
-    inputDialog.setStyleSheet(GUIUtil::dialogStyleSheet(GUIUtil::currentTheme()));
-
-    if (inputDialog.exec() == QDialog::Accepted) {
-        return inputDialog.textValue();
+    if (closing_ || QCoreApplication::closingDown()) return QString();
+    QString result;
+    if (!GUIUtil::getStyledText(this, title, label, result, echoMode) || closing_) {
+        cleanseQString(result);
+        return QString();
     }
-    return QString();
+    return result;
 }
 
 void GeoCoinGUI::updateWalletActions()
@@ -1320,7 +1337,7 @@ void GeoCoinGUI::closeWallet()
     if (closing_ || walletTransition_ || !walletModel || !walletModel->isWalletLoaded()) {
         return;
     }
-    startWalletTransition(true);
+    startWalletTransition(WalletTransitionMode::CloseOnly);
 }
 
 void GeoCoinGUI::encryptWallet()
@@ -1551,7 +1568,7 @@ void GeoCoinGUI::createWallet()
     // Create wallet
     if (closing_) return;
     if (walletModel->stageWallet(filename, password, true)) {
-        startWalletTransition(false);
+        startWalletTransition(WalletTransitionMode::SwitchStaged);
     } else {
         showStyledMessageBox(3, tr("Create Wallet"),
             walletModel->walletOperationError());
@@ -1603,7 +1620,7 @@ void GeoCoinGUI::openWalletPath(const QString& filename, const QString& supplied
                 output = QFileDialog::getSaveFileName(this, tr("Migration Copy"),
                     filename + QStringLiteral(".v13"), tr("Wallet files (*)"));
                 if (!closing_ && !output.isEmpty() && walletModel->migrateStagedWallet(password, output)) {
-                    startWalletTransition(false);
+                    startWalletTransition(WalletTransitionMode::SwitchStaged);
                     return;
                 }
                 if (!closing_ && !output.isEmpty()) showWalletOperationError(tr("Migrate Legacy Wallet"));
@@ -1612,7 +1629,7 @@ void GeoCoinGUI::openWalletPath(const QString& filename, const QString& supplied
             return;
         }
     }
-    if (!closing_) startWalletTransition(false);
+    if (!closing_) startWalletTransition(WalletTransitionMode::SwitchStaged);
 }
 
 void GeoCoinGUI::showWalletOperationError(const QString& title)
@@ -1626,7 +1643,7 @@ void GeoCoinGUI::showWalletOperationError(const QString& title)
     message->show();
 }
 
-void GeoCoinGUI::startWalletTransition(bool closeOnly)
+void GeoCoinGUI::startWalletTransition(WalletTransitionMode mode)
 {
     if (closing_ || walletTransition_ || !walletModel) return;
     walletTransition_ = true;
@@ -1640,17 +1657,17 @@ void GeoCoinGUI::startWalletTransition(bool closeOnly)
     walletModel->beginQuiesce();
     auto* timer = new QTimer(this);
     timer->setInterval(25);
-    connect(timer, &QTimer::timeout, this, [this, timer, closeOnly]() {
+    connect(timer, &QTimer::timeout, this, [this, timer, mode]() {
         if (closing_ || !walletTransition_) { timer->stop(); timer->deleteLater(); return; }
-        finishWalletTransition(closeOnly);
+        finishWalletTransition(mode);
     });
-    if (walletFrame) connect(walletFrame, &WalletFrame::gpuMiningStopped, timer, [this, closeOnly]() {
-        finishWalletTransition(closeOnly);
+    if (walletFrame) connect(walletFrame, &WalletFrame::gpuMiningStopped, timer, [this, mode]() {
+        finishWalletTransition(mode);
     });
     timer->start();
 }
 
-void GeoCoinGUI::finishWalletTransition(bool closeOnly)
+void GeoCoinGUI::finishWalletTransition(WalletTransitionMode mode)
 {
     if (closing_ || walletTransitionFinalizing_ || !walletTransition_ || !walletModel || !minersStopped()) return;
     if (!walletModel->isQuiesced()) {
@@ -1674,13 +1691,18 @@ void GeoCoinGUI::finishWalletTransition(bool closeOnly)
     if (walletMiningStop_.failed() || (clientModel && clientModel->getMiningEnabled())) {
         walletModel->discardStagedWallet();
         walletModel->resumeWalletActivity();
-        showStyledMessageBox(3, tr("Wallet Switch Failed"),
+        showStyledMessageBox(3,
+            mode == WalletTransitionMode::ReplaceImport ? tr("Import Private Key") : tr("Wallet Switch Failed"),
             tr("CPU mining could not be stopped [cpu_stop_failed]. The active wallet was retained. Stop mining and retry."));
     } else if (!ensureWalletSaved() || closing_) {
         walletModel->discardStagedWallet();
         if (!closing_) walletModel->resumeWalletActivity();
-    } else if (closeOnly) {
+    } else if (mode == WalletTransitionMode::CloseOnly) {
         walletModel->closeWallet();
+    } else if (mode == WalletTransitionMode::ReplaceImport) {
+        if (!runReplacePrivateKeyImport() && !closing_) {
+            walletModel->resumeWalletActivity();
+        }
     } else if (!walletModel->activateStagedWallet()) {
         showWalletOperationError(tr("Open Wallet"));
         walletModel->discardStagedWallet();
@@ -1705,6 +1727,11 @@ void GeoCoinGUI::beginShutdown()
     }
     // Closing a nested dialog event loop must not reactivate the wallet.
     for (auto* dialog : findChildren<QDialog*>()) dialog->reject();
+    for (QWidget* widget : QApplication::topLevelWidgets()) {
+        if (auto* dialog = qobject_cast<QDialog*>(widget); dialog && dialog->isModal()) {
+            dialog->reject();
+        }
+    }
     hide();
 }
 
@@ -1750,16 +1777,123 @@ void GeoCoinGUI::exportPrivateKey()
     }
 
     // Show private key
-    showStyledMessageBox(1, tr("Export Private Key"),
-        tr("Your private key (keep it safe!):<br><br>"
-           "<b>%1</b><br><br>"
-           "Write this down and store it in a secure location.").arg(privateKey));
+    QString exportMessage = tr("Your private key (keep it safe!):<br><br>"
+                               "<b>%1</b><br><br>"
+                               "Write this down and store it in a secure location.").arg(privateKey);
+    ScopedQStringCleanser exportMessageCleanser(exportMessage);
     cleanseQString(privateKey);
+    showStyledMessageBox(1, tr("Export Private Key"), exportMessage);
+    cleanseQString(exportMessage);
+}
+
+bool GeoCoinGUI::runReplacePrivateKeyImport()
+{
+    if (closing_ || !walletModel) {
+        return false;
+    }
+
+    showStyledMessageBox(1, tr("Import Private Key"),
+        tr("<b>IMPORTANT:</b> You are about to import a private key.<br><br>"
+           "%1<br>"
+           "The blockchain will be rescanned for transactions.")
+            .arg(tr("This will create a new wallet with this key.")));
+    if (closing_) {
+        return false;
+    }
+
+    QString privateKey = showStyledInputDialog(tr("Import Private Key"),
+        tr("Enter private key (64 hex characters):"), QLineEdit::Password);
+    ScopedQStringCleanser privateKeyCleanser(privateKey);
+    if (privateKey.isEmpty() || closing_) {
+        return false;
+    }
+
+    QString normalizedKey;
+    ScopedQStringCleanser normalizedKeyCleanser(normalizedKey);
+    normalizedKey.reserve(privateKey.size());
+    for (const QChar ch : privateKey) {
+        if (!ch.isSpace()) normalizedKey.append(ch.toLower());
+    }
+    cleanseQString(privateKey);
+    privateKey = std::move(normalizedKey);
+    cleanseQString(normalizedKey);
+    bool keyValid = privateKey.length() == 64;
+    for (const QChar ch : privateKey) {
+        if (!ch.isDigit() && (ch < QLatin1Char('a') || ch > QLatin1Char('f'))) {
+            keyValid = false;
+            break;
+        }
+    }
+    if (!keyValid) {
+        showStyledMessageBox(3, tr("Import Private Key"),
+            tr("Invalid private key. Must be 64 hexadecimal characters."));
+        return false;
+    }
+
+    QString password = showStyledInputDialog(tr("Import Private Key"),
+        tr("Enter a password for the replacement wallet:"), QLineEdit::Password);
+    ScopedQStringCleanser passwordCleanser(password);
+    if (closing_) {
+        return false;
+    }
+    if (password.length() < 8) {
+        showStyledMessageBox(2, tr("Import Private Key"),
+            tr("Password must be at least 8 characters long."));
+        return false;
+    }
+
+    QString password2 = showStyledInputDialog(tr("Import Private Key"),
+        tr("Confirm password:"), QLineEdit::Password);
+    ScopedQStringCleanser password2Cleanser(password2);
+    if (password2.isEmpty() || closing_) {
+        return false;
+    }
+    if (password != password2) {
+        showStyledMessageBox(3, tr("Import Private Key"),
+            tr("Passwords do not match."));
+        return false;
+    }
+
+    QString preImportBackup;
+    const QString walletPath = walletModel->getWalletFilePath();
+    if (QFileInfo::exists(walletPath)) {
+        preImportBackup = walletPath + QStringLiteral(".pre-import-") +
+            QDateTime::currentDateTimeUtc().toString(QStringLiteral("yyyyMMdd-HHmmsszzz")) +
+            QStringLiteral(".bak");
+        if (!QFile::copy(walletPath, preImportBackup)) {
+            showStyledMessageBox(3, tr("Import Private Key"),
+                tr("Could not create the safety backup:\n%1").arg(preImportBackup));
+            return false;
+        }
+    }
+
+    const bool imported = walletModel->importPrivateKey(privateKey, password, false);
+    cleanseQString(privateKey);
+    cleanseQString(password);
+    cleanseQString(password2);
+
+    if (imported) {
+        showStyledMessageBox(1, tr("Import Private Key"),
+            tr("Private key imported successfully!<br><br>"
+               "Address: %1<br>"
+               "Wallet saved to: %2<br><br>"
+               "Background rescan started.")
+                .arg(walletModel->getAddress())
+                .arg(walletModel->getWalletFilePath()));
+        return true;
+    }
+
+    showStyledMessageBox(3, tr("Import Private Key"),
+        preImportBackup.isEmpty()
+            ? tr("Failed to import private key. Incorrect password?")
+            : tr("Failed to import the private key. The previous wallet backup is at:\n%1")
+                .arg(preImportBackup));
+    return false;
 }
 
 void GeoCoinGUI::importPrivateKey()
 {
-    if (!walletModel) {
+    if (closing_ || walletTransition_ || !walletModel) {
         return;
     }
 
@@ -1776,6 +1910,9 @@ void GeoCoinGUI::importPrivateKey()
         modeDialog.addButton(QMessageBox::Cancel);
         modeDialog.setStyleSheet(GUIUtil::dialogStyleSheet(GUIUtil::currentTheme()));
         modeDialog.exec();
+        if (closing_ || walletTransition_) {
+            return;
+        }
         if (modeDialog.clickedButton() == addButton) {
             mode = ImportMode::Add;
         } else if (modeDialog.clickedButton() == replaceButton) {
@@ -1789,23 +1926,30 @@ void GeoCoinGUI::importPrivateKey()
                    != QMessageBox::Yes) {
         return;
     }
+    if (closing_ || walletTransition_) {
+        return;
+    }
 
-    const bool addToExisting = mode == ImportMode::Add;
+    if (mode == ImportMode::Replace) {
+        startWalletTransition(WalletTransitionMode::ReplaceImport);
+        return;
+    }
 
     showStyledMessageBox(1, tr("Import Private Key"),
         tr("<b>IMPORTANT:</b> You are about to import a private key.<br><br>"
            "%1<br>"
            "The blockchain will be rescanned for transactions.")
-            .arg(addToExisting ?
-                tr("This key will be added to your existing wallet.") :
-                tr("This will create a new wallet with this key.")));
+            .arg(tr("This key will be added to your existing wallet.")));
+    if (closing_) {
+        return;
+    }
 
     // Request private key
     QString privateKey = showStyledInputDialog(tr("Import Private Key"),
         tr("Enter private key (64 hex characters):"), QLineEdit::Password);
     ScopedQStringCleanser privateKeyCleanser(privateKey);
 
-    if (privateKey.isEmpty()) {
+    if (privateKey.isEmpty() || closing_) {
         return;
     }
 
@@ -1816,7 +1960,7 @@ void GeoCoinGUI::importPrivateKey()
         if (!ch.isSpace()) normalizedKey.append(ch.toLower());
     }
     cleanseQString(privateKey);
-    privateKey = normalizedKey;
+    privateKey = std::move(normalizedKey);
     cleanseQString(normalizedKey);
     bool keyValid = privateKey.length() == 64;
     for (const QChar ch : privateKey) {
@@ -1828,101 +1972,30 @@ void GeoCoinGUI::importPrivateKey()
     if (!keyValid) {
         showStyledMessageBox(3, tr("Import Private Key"),
             tr("Invalid private key. Must be 64 hexadecimal characters."));
-        cleanseQString(privateKey);
         return;
     }
 
     QString password;
-    QString password2;
     ScopedQStringCleanser passwordCleanser(password);
-    ScopedQStringCleanser password2Cleanser(password2);
-    if (addToExisting && walletModel->isWalletEncrypted()) {
+    if (walletModel->isWalletEncrypted()) {
         password = showStyledInputDialog(tr("Import Private Key"),
             tr("Enter the current wallet password:"), QLineEdit::Password);
-        if (password.isEmpty()) {
-            cleanseQString(privateKey);
-            return;
-        }
-    } else if (!addToExisting) {
-        password = showStyledInputDialog(tr("Import Private Key"),
-            tr("Enter a password for the replacement wallet:"), QLineEdit::Password);
-        if (password.length() < 8) {
-            showStyledMessageBox(2, tr("Import Private Key"),
-                tr("Password must be at least 8 characters long."));
-            cleanseQString(privateKey);
-            cleanseQString(password);
-            return;
-        }
-
-        password2 = showStyledInputDialog(tr("Import Private Key"),
-            tr("Confirm password:"), QLineEdit::Password);
-
-        if (password2.isEmpty()) {
-            cleanseQString(privateKey);
-            cleanseQString(password);
-            return;
-        }
-
-        if (password != password2) {
-            showStyledMessageBox(3, tr("Import Private Key"),
-                tr("Passwords do not match."));
-            cleanseQString(privateKey);
-            cleanseQString(password);
-            cleanseQString(password2);
+        if (password.isEmpty() || closing_) {
             return;
         }
     }
 
-    QString preImportBackup;
-    if (!addToExisting) {
-        if (walletModel->isWalletLoaded() && !ensureWalletSaved()) {
-            cleanseQString(privateKey);
-            cleanseQString(password);
-            cleanseQString(password2);
-            return;
-        }
-        const QString walletPath = walletModel->getWalletFilePath();
-        if (QFileInfo::exists(walletPath)) {
-            preImportBackup = walletPath + QStringLiteral(".pre-import-") +
-                QDateTime::currentDateTimeUtc().toString(QStringLiteral("yyyyMMdd-HHmmsszzz")) +
-                QStringLiteral(".bak");
-            if (!QFile::copy(walletPath, preImportBackup)) {
-                showStyledMessageBox(3, tr("Import Private Key"),
-                    tr("Could not create the safety backup:\n%1").arg(preImportBackup));
-                cleanseQString(privateKey);
-                cleanseQString(password);
-                cleanseQString(password2);
-                return;
-            }
-        }
-        if (walletModel->isWalletLoaded()) {
-            walletModel->closeWallet();
-        }
-    }
-
-    // Import private key
-    if (walletModel->importPrivateKey(privateKey, password, addToExisting)) {
-        if (addToExisting) {
-            showStyledMessageBox(1, tr("Import Private Key"),
-                tr("Private key added to wallet successfully!<br><br>"
-                   "Background rescan started. Transactions will appear as scan progresses."));
-        } else {
-            showStyledMessageBox(1, tr("Import Private Key"),
-                tr("Private key imported successfully!<br><br>"
-                   "Address: %1<br>"
-                   "Wallet saved to: %2<br><br>"
-                   "Background rescan started.")
-                    .arg(walletModel->getAddress())
-                    .arg(walletModel->getWalletFilePath()));
-        }
-    } else {
-        showStyledMessageBox(3, tr("Import Private Key"),
-            preImportBackup.isEmpty()
-                ? tr("Failed to import private key. Incorrect password?")
-                : tr("Failed to import the private key. The previous wallet backup is at:\n%1")
-                    .arg(preImportBackup));
-    }
+    // Import private key into existing wallet
+    const bool imported = walletModel->importPrivateKey(privateKey, password, true);
     cleanseQString(privateKey);
     cleanseQString(password);
-    cleanseQString(password2);
+
+    if (imported) {
+        showStyledMessageBox(1, tr("Import Private Key"),
+            tr("Private key added to wallet successfully!<br><br>"
+               "Background rescan started. Transactions will appear as scan progresses."));
+    } else {
+        showStyledMessageBox(3, tr("Import Private Key"),
+            tr("Failed to import private key. Incorrect password?"));
+    }
 }

@@ -200,20 +200,23 @@ Amount compute_dynamic_wallet_fee(
     std::span<const core::Transaction> pending = {}
 );
 
-inline void require_wallet_password(
+[[nodiscard]] inline wallet::Wallet::ScopedVaultAccess require_wallet_password(
     wallet::Wallet& wallet,
     const std::string& password,
     const char* missing_message
 ) {
     if (wallet.is_vault()) {
-        if (!password.empty() && !wallet.unlock(password, 60))
-            throw RPCException(RPC_WALLET_PASSPHRASE_INCORRECT, "Incorrect wallet passphrase");
-        if (wallet.is_locked())
+        auto access = wallet.acquire_vault_access(password);
+        if (!access) {
+            if (!password.empty()) {
+                throw RPCException(RPC_WALLET_PASSPHRASE_INCORRECT, "Incorrect wallet passphrase");
+            }
             throw RPCException(RPC_WALLET_UNLOCK_NEEDED, "Wallet is locked; use walletpassphrase first");
-        return;
+        }
+        return access;
     }
     if (!wallet.has_password_protection()) {
-        return;
+        return wallet.acquire_vault_access(password);
     }
     if (password.empty()) {
         throw RPCException(RPC_WALLET_ERROR, missing_message);
@@ -221,6 +224,7 @@ inline void require_wallet_password(
     if (!wallet.verify_password(password)) {
         throw RPCException(RPC_WALLET_ERROR, "Неверный пароль кошелька");
     }
+    return wallet.acquire_vault_access(password);
 }
 
 inline std::string optional_object_password(const json& object) {

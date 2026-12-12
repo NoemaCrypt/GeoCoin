@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <limits>
 #if defined(_MSC_VER) && defined(_M_X64) && !defined(__clang__)
 #include <intrin.h>
 #pragma intrinsic(_umul128)
@@ -192,6 +193,9 @@ inline uint64_t mul_div_u64_floor(uint64_t a, uint64_t b, uint64_t divisor) {
         return 0;
     }
     const U128Parts prod = mul_u64_wide(a, b);
+    if (prod.hi >= divisor) {
+        return (std::numeric_limits<uint64_t>::max)();
+    }
     return div_u128_by_u64_fast(prod.hi, prod.lo, divisor, nullptr);
 }
 
@@ -200,9 +204,12 @@ inline uint64_t mul_div_u64_ceil(uint64_t a, uint64_t b, uint64_t divisor) {
         return 0;
     }
     const U128Parts prod = mul_u64_wide(a, b);
+    if (prod.hi >= divisor) {
+        return (std::numeric_limits<uint64_t>::max)();
+    }
     uint64_t rem = 0;
     uint64_t q = div_u128_by_u64_fast(prod.hi, prod.lo, divisor, &rem);
-    if (rem != 0 && q != UINT64_MAX) {
+    if (rem != 0 && q != (std::numeric_limits<uint64_t>::max)()) {
         ++q;
     }
     return q;

@@ -1,7 +1,9 @@
 #include "geocoin/consensus/consensus.hpp"
 #include "geocoin/consensus/proof_of_work.hpp"
+#include "geocoin/consensus/sidechain_checkpoint.hpp"
 #include "geocoin/consensus/sidechain_fee.hpp"
 #include "geocoin/core/block.hpp"
+#include "geocoin/crypto/signatures.hpp"
 #include "geocoin/network/mempool.hpp"
 #include "geocoin/network/mempool_policy.hpp"
 #include "geocoin/state/state.hpp"
@@ -183,6 +185,47 @@ struct MempoolTestAccess {
         const auto it = mempool.delegation_nonces_.find(proof.primary_multisig_address.str());
         return it != mempool.delegation_nonces_.end() && it->second.count(proof.nonce) > 0;
     }
+
+    static void seed_angle_commitment_key(Mempool& mempool, const Hash256& key)
+    {
+        std::lock_guard<std::mutex> lock(mempool.mutex_);
+        mempool.angle_commitment_keys_.insert(key);
+    }
+
+    static void seed_multisig_spend_key(Mempool& mempool, const Hash256& key)
+    {
+        std::lock_guard<std::mutex> lock(mempool.mutex_);
+        mempool.multisig_spend_keys_.insert(key);
+    }
+
+    static void seed_hierarchical_spend_key(Mempool& mempool, const Hash256& key)
+    {
+        std::lock_guard<std::mutex> lock(mempool.mutex_);
+        mempool.hierarchical_spend_keys_.insert(key);
+    }
+
+    static void seed_delegation_proof_key(Mempool& mempool, const Hash256& key)
+    {
+        std::lock_guard<std::mutex> lock(mempool.mutex_);
+        mempool.delegation_proof_keys_.insert(key);
+    }
+
+    static void seed_revoke_delegation_key(Mempool& mempool, const Hash256& key)
+    {
+        std::lock_guard<std::mutex> lock(mempool.mutex_);
+        mempool.revoke_delegation_keys_.insert(key);
+    }
+
+    static bool has_pending_batch_checkpoint_key(
+        Mempool& mempool,
+        const Hash256& sidechain_id,
+        Height checkpoint_height
+    )
+    {
+        std::lock_guard<std::mutex> lock(mempool.mutex_);
+        return mempool.pending_batch_checkpoint_keys_.count(
+                   BatchCheckpointKey{sidechain_id, checkpoint_height}) > 0;
+    }
 };
 }
 
@@ -195,6 +238,15 @@ struct ChainStateTestAccess {
     )
     {
         state.sidechain_registry_[ChainState::hash256_to_hex(sidechain_id)] = entry;
+    }
+
+    static void put_sidechain_deposit(
+        ChainState& state,
+        const Hash256& sidechain_id,
+        const SidechainDeposit& deposit
+    )
+    {
+        state.sidechain_deposits_[ChainState::hash256_to_hex(sidechain_id)] = deposit;
     }
 
     static void put_utxo(ChainState& state, const UTXO& utxo)
@@ -1486,6 +1538,7 @@ void test_mempool_policy_reasons()
     expect(reason == "witness-pubkey-hash-mismatch", "witness hash mismatch reason");
 
     auto duplicate_witness_key = valid_tx;
+    duplicate_witness_key.inputs.push_back(duplicate_witness_key.inputs[0]);
     duplicate_witness_key.witnesses.push_back(duplicate_witness_key.witnesses[0]);
     config.max_new_witness_pubkeys_per_tx = 1;
     reason.clear();
@@ -1564,6 +1617,276 @@ void test_mempool_policy_reasons()
            "policy exempts zero-fee sidechain decommission transactions");
 }
 
+void test_has_conflicts_covers_anti_replay_and_non_canonical_safety()
+{
+    using Access = geocoin::network::MempoolTestAccess;
+    geocoin::network::Mempool mempool(nullptr);
+
+    // 1. ANGLE_COMMITMENT anti-replay key
+    geocoin::core::Transaction angle_tx;
+    angle_tx.type = geocoin::core::TransactionType::ANGLE_COMMITMENT;
+    angle_tx.inputs.push_back({hash_from_seed(0x51), 0xFFFFFFFEu, {}, 0xffffffff, {}, {}});
+    expect(!Access::has_conflicts(mempool, angle_tx), "unseeded angle commitment does not conflict");
+    Access::seed_angle_commitment_key(mempool, angle_tx.inputs[0].prev_tx_hash);
+    expect(Access::has_conflicts(mempool, angle_tx), "has_conflicts detects angle_commitment_keys_");
+
+    // 2. REVOKE_DELEGATION anti-replay key
+    geocoin::core::Transaction revoke_tx;
+    revoke_tx.type = geocoin::core::TransactionType::REVOKE_DELEGATION;
+    revoke_tx.revoked_delegation_proof_txid = hash_from_seed(0x52);
+    expect(!Access::has_conflicts(mempool, revoke_tx), "unseeded revoke delegation does not conflict");
+    Access::seed_revoke_delegation_key(mempool, revoke_tx.revoked_delegation_proof_txid);
+    expect(Access::has_conflicts(mempool, revoke_tx), "has_conflicts detects revoke_delegation_keys_");
+
+    // 3. MULTISIG_SPEND anti-replay key (non-hierarchical)
+    geocoin::core::Transaction multisig_tx;
+    multisig_tx.type = geocoin::core::TransactionType::MULTISIG_SPEND;
+    multisig_tx.inputs.push_back({hash_from_seed(0x53), 0, {}, 0xffffffff, {}, {}});
+    multisig_tx.outputs.push_back({1 * geocoin::COIN, address_from_key(81), {}});
+    multisig_tx.m = 2;
+    multisig_tx.n = 3;
+    multisig_tx.spend_participants = {address_from_key(81), address_from_key(82), address_from_key(83)};
+    expect(multisig_tx.unused_payload_field() == nullptr, "canonical multisig spend fixture");
+    expect(!Access::has_conflicts(mempool, multisig_tx), "unseeded multisig spend does not conflict");
+    Access::seed_multisig_spend_key(mempool, multisig_tx.get_hash_without_commitments());
+    expect(Access::has_conflicts(mempool, multisig_tx), "has_conflicts detects multisig_spend_keys_");
+
+    // 4. Hierarchical MULTISIG_SPEND anti-replay key
+    geocoin::core::Transaction hier_tx;
+    hier_tx.type = geocoin::core::TransactionType::MULTISIG_SPEND;
+    hier_tx.inputs.push_back({hash_from_seed(0x54), 0, {}, 0xffffffff, {}, {}});
+    hier_tx.outputs.push_back({1 * geocoin::COIN, address_from_key(84), {}});
+    hier_tx.delegation_proof_txid = hash_from_seed(0x55);
+    hier_tx.m = 1;
+    hier_tx.n = 2;
+    expect(hier_tx.unused_payload_field() == nullptr, "canonical hierarchical spend fixture");
+    expect(!Access::has_conflicts(mempool, hier_tx), "unseeded hierarchical spend does not conflict");
+    Access::seed_hierarchical_spend_key(mempool, hier_tx.get_hierarchical_spend_hash());
+    expect(Access::has_conflicts(mempool, hier_tx), "has_conflicts detects hierarchical_spend_keys_");
+
+    // 5. DELEGATION_PROOF anti-replay key
+    geocoin::core::Transaction proof_tx;
+    proof_tx.type = geocoin::core::TransactionType::DELEGATION_PROOF;
+    proof_tx.primary_multisig_address = address_from_key(85);
+    proof_tx.delegated_multisig_address = address_from_key(86);
+    proof_tx.primary_m = 2;
+    proof_tx.primary_n = 3;
+    proof_tx.delegated_m = 1;
+    proof_tx.delegated_n = 2;
+    proof_tx.nonce = 42;
+    expect(proof_tx.unused_payload_field() == nullptr, "canonical delegation proof fixture");
+    expect(!Access::has_conflicts(mempool, proof_tx), "unseeded delegation proof does not conflict");
+    Access::seed_delegation_proof_key(mempool, proof_tx.get_delegation_proof_hash());
+    expect(Access::has_conflicts(mempool, proof_tx), "has_conflicts detects delegation_proof_keys_");
+
+    // Non-canonical MULTISIG_SPEND / DELEGATION_PROOF must never throw from has_conflicts().
+    geocoin::core::Transaction bad_multisig = multisig_tx;
+    bad_multisig.sidechain_token_symbol = "POLLUTED";
+    expect(bad_multisig.unused_payload_field() != nullptr, "polluted multisig is non-canonical");
+    expect(!Access::has_conflicts(mempool, bad_multisig), "non-canonical multisig does not throw in has_conflicts");
+
+    geocoin::core::Transaction bad_proof = proof_tx;
+    bad_proof.sidechain_token_symbol = "POLLUTED";
+    expect(bad_proof.unused_payload_field() != nullptr, "polluted proof is non-canonical");
+    expect(!Access::has_conflicts(mempool, bad_proof), "non-canonical proof does not throw in has_conflicts");
+}
+
+void test_batch_sidechain_checkpoint_pending_conflict_tracking()
+{
+    using Access = geocoin::network::MempoolTestAccess;
+
+    auto state = make_chain_state();
+    state->set_height(200);
+    state->set_activation_manifest(geocoin::utils::ActivationManifest::fully_enabled_for_tests("degree"));
+
+    const auto committee_key = make_key(161);
+    const auto committee_addr = address_from_key(161);
+    const auto owner_addr = address_from_key(162);
+    const auto committee_id = geocoin::consensus::compute_sidechain_committee_id(1, 1, {committee_addr});
+
+    auto seed_sidechain = [&](const geocoin::Hash256& sid) {
+        geocoin::state::SidechainRegistryEntry reg;
+        reg.owner = owner_addr;
+        reg.token_symbol = "TST";
+        reg.kind = geocoin::core::SidechainKind::FINANCIAL;
+        reg.status = geocoin::state::SidechainStatus::ACTIVE;
+        reg.committee_m = 1;
+        reg.committee_n = 1;
+        reg.committee_members = {committee_addr};
+        reg.committee_id = committee_id;
+        reg.checkpoint_policy_id = geocoin::consensus::params::FINANCIAL_CHECKPOINT_POLICY_ID;
+        reg.checkpoint_version = geocoin::consensus::params::FINANCIAL_CHECKPOINT_VERSION;
+        reg.issuance_limit = 1000 * geocoin::COIN;
+        geocoin::state::ChainStateTestAccess::put_sidechain_registry(*state, sid, reg);
+
+        geocoin::state::SidechainDeposit dep;
+        dep.owner = owner_addr;
+        dep.amount = 10 * geocoin::COIN;
+        dep.unlock_height = 10000;
+        geocoin::state::ChainStateTestAccess::put_sidechain_deposit(*state, sid, dep);
+    };
+
+    const auto sid_a = hash_from_seed(0x91);
+    const auto sid_b = hash_from_seed(0x92);
+    const auto sid_c = hash_from_seed(0x93);
+    seed_sidechain(sid_a);
+    seed_sidechain(sid_b);
+    seed_sidechain(sid_c);
+
+    auto make_batch = [&](const std::vector<std::pair<geocoin::Hash256, geocoin::Height>>& items) {
+        geocoin::core::Transaction tx;
+        tx.type = geocoin::core::TransactionType::BATCH_SIDECHAIN_CHECKPOINT;
+        for (const auto& [sid, cp_h] : items) {
+            geocoin::core::BatchCheckpointItem item;
+            item.sidechain_id = sid;
+            item.checkpoint_height = cp_h;
+            item.version = geocoin::consensus::params::FINANCIAL_CHECKPOINT_VERSION;
+            item.committee_id = committee_id;
+            item.fee = geocoin::consensus::params::MIN_TX_FEE;
+            const auto root = geocoin::consensus::sidechain_checkpoint::build_financial_supply_leaf_v2(
+                sid, cp_h, 0);
+            item.checkpoint = geocoin::consensus::sidechain_checkpoint::build_financial_commitment_v2(
+                sid, root, cp_h, 0);
+            item.proof = geocoin::consensus::sidechain_checkpoint::build_financial_proof_v2(
+                root, cp_h, 0, 0, {});
+            item.committee_signatures = {geocoin::crypto::sign_recoverable_message(
+                geocoin::crypto::sha256(geocoin::core::build_sidechain_batch_checkpoint_payload_for_signing(item)),
+                committee_key)};
+            tx.sidechain_batch_checkpoints.push_back(std::move(item));
+        }
+        return tx;
+    };
+
+    geocoin::network::Mempool mempool(state);
+    const auto batch_ab = make_batch({{sid_a, 10}, {sid_b, 10}});
+    auto malleated_ab = batch_ab;
+    malleated_ab.timestamp = batch_ab.timestamp + 42;
+    expect(malleated_ab.get_hash() != batch_ab.get_hash(),
+           "mutating batch checkpoint timestamp produces a distinct txid");
+
+    const auto batch_b_same_height_c = make_batch({{sid_b, 10}, {sid_c, 10}});
+    const auto batch_dup_item = make_batch({{sid_c, 10}, {sid_c, 10}});
+    const auto batch_bc_next_height = make_batch({{sid_b, 11}, {sid_c, 10}});
+
+    expect(mempool.add_transaction(batch_ab), "first batch checkpoint enters mempool");
+    expect(Access::has_pending_batch_checkpoint_key(mempool, sid_a, 10) &&
+               Access::has_pending_batch_checkpoint_key(mempool, sid_b, 10),
+           "pending batch checkpoint (sidechain_id, checkpoint_height) keys are tracked on admission");
+
+    // 1. Txid-malleated clone (same (sidechain_id, checkpoint_height), mutated tx.timestamp) is rejected.
+    std::string reject_reason;
+    expect(Access::has_conflicts(mempool, malleated_ab),
+           "txid-malleated batch checkpoint clone conflicts on (sidechain_id, checkpoint_height)");
+    expect(!mempool.test_accept_transaction(malleated_ab, &reject_reason) &&
+               reject_reason == "txn-mempool-conflict",
+           "test_accept_transaction rejects txid-malleated batch clone with txn-mempool-conflict");
+    expect(!mempool.add_transaction(malleated_ab),
+           "mempool rejects txid-malleated batch checkpoint clone");
+
+    reject_reason.clear();
+    expect(Access::has_conflicts(mempool, batch_b_same_height_c),
+           "overlapping batch checkpoint conflicts on shared (sidechain_id, checkpoint_height)");
+    expect(!mempool.test_accept_transaction(batch_b_same_height_c, &reject_reason) &&
+               reject_reason == "txn-mempool-conflict",
+           "test_accept_transaction rejects overlapping batch at same checkpoint_height");
+    expect(!mempool.add_transaction(batch_b_same_height_c),
+           "mempool rejects overlapping batch checkpoint at already-pending height");
+
+    // Duplicate (sidechain_id, checkpoint_height) within a single transaction is rejected safely.
+    reject_reason.clear();
+    expect(Access::has_conflicts(mempool, batch_dup_item),
+           "single batch tx with duplicate (sidechain_id, checkpoint_height) conflicts");
+    expect(!mempool.test_accept_transaction(batch_dup_item, &reject_reason) &&
+               reject_reason == "txn-mempool-conflict",
+           "test_accept_transaction rejects intra-tx duplicate batch checkpoint key");
+    expect(!mempool.add_transaction(batch_dup_item),
+           "mempool rejects single batch tx with duplicate (sidechain_id, checkpoint_height)");
+
+    // 2. Competing batch checkpoint for the same sidechain_id at a different checkpoint_height IS admitted.
+    reject_reason.clear();
+    expect(!Access::has_conflicts(mempool, batch_bc_next_height),
+           "competing batch checkpoint at a different checkpoint_height has no conflict");
+    expect(mempool.test_accept_transaction(batch_bc_next_height, &reject_reason),
+           "test_accept_transaction admits competing batch checkpoint at different height");
+    expect(mempool.add_transaction(batch_bc_next_height),
+           "competing batch checkpoint for same sidechain_id at different height is admitted");
+    expect(Access::has_pending_batch_checkpoint_key(mempool, sid_b, 10) &&
+               Access::has_pending_batch_checkpoint_key(mempool, sid_b, 11) &&
+               Access::has_pending_batch_checkpoint_key(mempool, sid_c, 10),
+           "both checkpoint heights for sid_b and sid_c are tracked independently");
+
+    // Removing one competing height must not erase the other height's reservation.
+    expect(mempool.remove_transaction(batch_ab.get_hash()), "remove first batch checkpoint");
+    expect(!Access::has_pending_batch_checkpoint_key(mempool, sid_a, 10) &&
+               !Access::has_pending_batch_checkpoint_key(mempool, sid_b, 10),
+           "removing first batch releases only its (sidechain_id, checkpoint_height) keys");
+    expect(Access::has_pending_batch_checkpoint_key(mempool, sid_b, 11) &&
+               Access::has_pending_batch_checkpoint_key(mempool, sid_c, 10),
+           "removing first batch preserves competing height reservation for sid_b and sid_c");
+
+    auto malleated_bc = batch_bc_next_height;
+    malleated_bc.timestamp = batch_bc_next_height.timestamp + 99;
+    reject_reason.clear();
+    expect(!mempool.test_accept_transaction(malleated_bc, &reject_reason) &&
+               reject_reason == "txn-mempool-conflict",
+           "remaining competing batch still blocks its own txid-malleated clone");
+
+    mempool.clear();
+    expect(!Access::has_pending_batch_checkpoint_key(mempool, sid_b, 11) &&
+               !Access::has_pending_batch_checkpoint_key(mempool, sid_c, 10),
+           "clear() empties pending_batch_checkpoint_keys_");
+    expect(mempool.add_transaction(batch_b_same_height_c),
+           "previously conflicting batch can be admitted after clear()");
+}
+
+void test_remove_block_transactions_updates_fee_estimator()
+{
+    auto state = make_chain_state();
+    geocoin::wallet::Wallet recipient;
+    expect(recipient.initialize(make_key(171)), "fee estimator recipient initializes");
+
+    constexpr size_t kTxCount = 10;
+    std::vector<geocoin::wallet::Wallet> senders(kTxCount);
+    for (size_t i = 0; i < kTxCount; ++i) {
+        expect(senders[i].initialize(make_key(static_cast<uint8_t>(180 + i))), "sender initializes");
+        fund_wallet(state, senders[i], static_cast<geocoin::Height>(i + 1), 20 * geocoin::COIN);
+    }
+    mature_chain(state, static_cast<geocoin::Height>(kTxCount));
+
+    geocoin::network::Mempool mempool(state);
+    std::vector<geocoin::core::Transaction> txs;
+    txs.reserve(kTxCount);
+    for (size_t i = 0; i < kTxCount; ++i) {
+        const auto fee = relay_fee_for_payment(senders[i], 1 * geocoin::COIN, state) * 2;
+        auto tx = create_payment(senders[i], recipient.get_address(), state, 1 * geocoin::COIN, fee);
+        expect(mempool.add_transaction(tx), "fee estimator test tx enters mempool");
+        txs.push_back(std::move(tx));
+    }
+
+    const geocoin::Height base_height = state->get_height();
+    geocoin::core::Block block1;
+    block1.header.nonce = 1;
+    for (size_t i = 0; i < 5; ++i) {
+        block1.transactions.push_back(txs[i]);
+    }
+    state->set_height(base_height + 1);
+    mempool.remove_block_transactions(block1);
+
+    geocoin::core::Block block2;
+    block2.header.nonce = 2;
+    for (size_t i = 5; i < kTxCount; ++i) {
+        block2.transactions.push_back(txs[i]);
+    }
+    state->set_height(base_height + 2);
+    mempool.remove_block_transactions(block2);
+
+    const auto estimate = mempool.fee_estimator().estimate(2, false);
+    expect(estimate.observations == kTxCount,
+           "remove_block_transactions feeds confirmed transactions into FeeEstimator");
+    expect(estimate.rate_per_kb.has_value() && *estimate.rate_per_kb > 0,
+           "FeeEstimator produces a valid estimate from remove_block_transactions confirmations");
+}
+
 } // namespace
 
 int main()
@@ -1582,6 +1905,9 @@ int main()
         test_angle_commitment_package_survives_isolated_flood();
         test_delegation_proof_nonce_is_unique_in_mempool_and_template();
         test_mempool_policy_reasons();
+        test_has_conflicts_covers_anti_replay_and_non_canonical_safety();
+        test_batch_sidechain_checkpoint_pending_conflict_tracking();
+        test_remove_block_transactions_updates_fee_estimator();
         std::cout << "test_mempool_units: ok\n";
         return 0;
     } catch (const std::exception& e) {

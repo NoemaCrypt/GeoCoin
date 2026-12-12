@@ -82,60 +82,25 @@ bool load_spendable_multisig_utxos(
     return true;
 }
 
-bool select_control_fee_inputs(
-    const Address& owner,
-    Amount requested_fee,
-    const std::shared_ptr<state::ChainState>& chain_state,
-    std::span<const core::Transaction> pending,
-    std::vector<core::TxInput>& inputs,
-    std::vector<core::TxOutput>& outputs,
-    Amount& total_input,
-    Amount& fee_used,
-    std::string& error
-) {
-    if (!chain_state) {
-        error = "Chain state is not available";
+bool within_max_tx_size(const core::Transaction& tx, size_t extra_bytes = 0) {
+    try {
+        const size_t size = tx.serialize().size();
+        return extra_bytes <= consensus::params::MAX_TX_SIZE &&
+               size <= consensus::params::MAX_TX_SIZE - extra_bytes;
+    } catch (...) {
         return false;
     }
-    const Amount fee = std::max(requested_fee, kDefaultDraftFee);
-    std::vector<state::UTXO> utxos;
-    if (!load_spendable_multisig_utxos(owner, *chain_state, pending, utxos, error)) {
-        return false;
-    }
-    Amount selected = 0;
-    for (const auto& utxo : utxos) {
-        Amount next = 0;
-        if (!checked_add_amount(selected, utxo.value, next)) {
-            error = "Selected UTXO total is out of range";
-            return false;
-        }
-        selected = next;
-        core::TxInput input;
-        input.prev_tx_hash = utxo.tx_hash;
-        input.vout = utxo.vout;
-        inputs.push_back(std::move(input));
-        if (selected >= fee) {
-            break;
-        }
-    }
-    if (selected < fee) {
-        error = "Insufficient primary multisig funds for protocol fee";
-        return false;
-    }
+}
 
-    Amount change = 0;
-    if (!checked_sub_amount(selected, fee, change)) {
-        error = "Protocol fee change is out of range";
+bool valid_delegation_policy_fields(const core::Transaction& proof) {
+    if (proof.max_total_delegated <= 0 || proof.max_per_transaction < 0 ||
+        (proof.max_per_transaction > 0 &&
+         proof.max_per_transaction > proof.max_total_delegated) ||
+        proof.max_percent_of_balance > 100) {
         return false;
     }
-    if (change >= static_cast<Amount>(consensus::params::DUST_LIMIT)) {
-        outputs.push_back(core::TxOutput{change, owner, {}});
-    } else {
-        change = 0;
-    }
-    total_input = selected;
-    if (!checked_sub_amount(selected, change, fee_used) || fee_used < kDefaultDraftFee) {
-        error = "Protocol fee is out of range";
+    if (proof.valid_from > 0 && proof.valid_until > 0 &&
+        proof.valid_until <= proof.valid_from) {
         return false;
     }
     return true;
@@ -147,16 +112,32 @@ Amount estimate_commitment_package_fee_impl(
     Amount requested_fee,
     std::string& error
 ) {
-    size_t estimated_size = root.serialize().size();
-    if (estimated_size > (std::numeric_limits<size_t>::max)() -
-            kEstimatedControlInputAndChangeBytes ||
+    if (requested_fee < 0) {
+        error = "Fee must not be negative";
+        return -1;
+    }
+    size_t estimated_size = 0;
+    try {
+        estimated_size = root.serialize().size();
+    } catch (const std::exception& ex) {
+        error = std::string("Protocol package cannot be serialized: ") + ex.what();
+        return -1;
+    }
+    const size_t extra_root_bytes = std::max(
+        kEstimatedControlInputAndChangeBytes,
+        maximum_commitments <= ((std::numeric_limits<size_t>::max)() - 16u) / 32u
+            ? maximum_commitments * 32u + 16u
+            : (std::numeric_limits<size_t>::max)()
+    );
+    if (extra_root_bytes == (std::numeric_limits<size_t>::max)() ||
+        estimated_size > (std::numeric_limits<size_t>::max)() - extra_root_bytes ||
         maximum_commitments >
             ((std::numeric_limits<size_t>::max)() - estimated_size -
-             kEstimatedControlInputAndChangeBytes) / kEstimatedAngleCommitmentBytes) {
+             extra_root_bytes) / kEstimatedAngleCommitmentBytes) {
         error = "Protocol package size estimate is out of range";
         return -1;
     }
-    estimated_size += kEstimatedControlInputAndChangeBytes +
+    estimated_size += extra_root_bytes +
         maximum_commitments * kEstimatedAngleCommitmentBytes;
 
     const uint64_t rate = static_cast<uint64_t>(consensus::params::FEE_RATE_PER_KB);
@@ -213,6 +194,10 @@ bool validate_unsigned_root_envelope(
         error = "Unsupported transaction or witness version";
         return false;
     }
+    if (draft.unused_payload_field() != nullptr) {
+        error = "Draft contains unexpected payload fields";
+        return false;
+    }
     if (!draft.angle_commitment_hashes.empty()) {
         error = "Signing requires the original draft without commitment references";
         return false;
@@ -249,9 +234,15 @@ bool validate_unsigned_root_envelope(
     Amount total_output = 0;
     for (const auto& output : draft.outputs) {
         Amount next = 0;
-        if (output.value < 0 ||
-            (output.value > 0 && output.value <
-                static_cast<Amount>(consensus::params::DUST_LIMIT)) ||
+        if (!output.script_pubkey.empty()) {
+            error = "Draft output must not contain a script";
+            return false;
+        }
+        if (!crypto::verify_address(output.address)) {
+            error = "Draft has an invalid output address";
+            return false;
+        }
+        if (output.value < static_cast<Amount>(consensus::params::DUST_LIMIT) ||
             !checked_add_amount(total_output, output.value, next)) {
             error = "Draft has an invalid output amount";
             return false;
@@ -325,12 +316,22 @@ bool derive_commitment_signing_intent(
             derived.kind = CommitmentIntentKind::DIRECT_SPEND;
             derived.signing_hash = draft.get_hash_without_commitments();
         } else {
-            if (!delegation_proof ||
+            MultisigConfig primary_config;
+            if (draft.outputs.empty() ||
+                !delegation_proof ||
                 delegation_proof->type != core::TransactionType::DELEGATION_PROOF ||
                 delegation_proof->get_hash() != draft.delegation_proof_txid ||
                 !draft.spend_participants.empty() ||
                 draft.m != delegation_proof->delegated_m ||
                 draft.n != delegation_proof->delegated_n ||
+                !valid_delegation_policy_fields(*delegation_proof) ||
+                !make_signer_config(
+                    delegation_proof->primary_m,
+                    delegation_proof->primary_n,
+                    delegation_proof->primary_multisig_address,
+                    delegation_proof->primary_participants,
+                    primary_config,
+                    error) ||
                 !make_signer_config(
                     delegation_proof->delegated_m,
                     delegation_proof->delegated_n,
@@ -347,17 +348,31 @@ bool derive_commitment_signing_intent(
             derived.signing_hash = draft.get_hierarchical_spend_hash();
         }
     } else if (draft.type == core::TransactionType::DELEGATION_PROOF) {
+        MultisigConfig delegated_config;
         if (draft.outputs.size() > 1 || draft.lock_time != 0 ||
+            !valid_delegation_policy_fields(draft) ||
             !make_signer_config(
                 draft.primary_m,
                 draft.primary_n,
                 draft.primary_multisig_address,
                 draft.primary_participants,
                 derived.signer_config,
+                error) ||
+            !make_signer_config(
+                draft.delegated_m,
+                draft.delegated_n,
+                draft.delegated_multisig_address,
+                draft.delegated_participants,
+                delegated_config,
                 error)) {
             if (error.empty()) {
-                error = "Delegation draft has an invalid primary policy";
+                error = "Delegation draft has an invalid primary or delegated policy";
             }
+            return false;
+        }
+        if (draft.outputs.size() == 1 &&
+            draft.outputs[0].address != draft.primary_multisig_address) {
+            error = "Delegation change output must return to the primary multisig address";
             return false;
         }
         derived.kind = CommitmentIntentKind::DELEGATION_PROOF;
@@ -377,6 +392,11 @@ bool derive_commitment_signing_intent(
             if (error.empty()) {
                 error = "Revocation draft does not match its delegation proof";
             }
+            return false;
+        }
+        if (draft.outputs.size() == 1 &&
+            draft.outputs[0].address != delegation_proof->primary_multisig_address) {
+            error = "Revocation change output must return to the primary multisig address";
             return false;
         }
         derived.kind = CommitmentIntentKind::REVOKE_DELEGATION;
@@ -404,32 +424,44 @@ bool create_multisig_draft(
         error = "Chain state is not available";
         return false;
     }
-    if (!config.is_valid()) {
+    if (!validate_multisig_config(config.address, config)) {
         error = "Invalid multisig config";
         return false;
     }
-    if (config.address.str().empty()) {
-        error = "Multisig config missing address";
+    if (!crypto::verify_address(to_address)) {
+        error = "Invalid recipient address";
         return false;
     }
-    if (amount <= 0) {
-        error = "Amount must be positive";
+    if (amount < static_cast<Amount>(consensus::params::DUST_LIMIT)) {
+        error = "Amount must be at least the dust limit";
         return false;
     }
+    if (fee < 0) {
+        error = "Fee must not be negative";
+        return false;
+    }
+    Amount initial_total = 0;
+    if (!checked_add_amount(amount, fee, initial_total)) {
+        error = "Amount plus fee is out of range";
+        return false;
+    }
+
+    const Amount requested_fee = fee;
     const auto participants = config_participants(config);
     core::Transaction fee_template = core::Transaction::create_multisig_spend(
         {}, {core::TxOutput{amount, to_address, {}}}, {}, config.m, config.n);
     fee_template.spend_participants = participants;
+    Amount current_fee = 0;
     if (!estimate_commitment_package_fee(
-            fee_template, config.n, fee, fee, error)) {
+            fee_template, config.n, requested_fee, current_fee, error)) {
         return false;
     }
-
     Amount total_required = 0;
-    if (!checked_add_amount(amount, fee, total_required)) {
+    if (!checked_add_amount(amount, current_fee, total_required)) {
         error = "Amount plus fee is out of range";
         return false;
     }
+
     std::vector<state::UTXO> utxos;
     if (!load_spendable_multisig_utxos(config.address, *chain_state, pending, utxos, error)) return false;
     if (utxos.empty()) {
@@ -437,77 +469,105 @@ bool create_multisig_draft(
         return false;
     }
 
-    Amount selected = 0;
-    std::vector<core::TxInput> inputs;
-    for (const auto& utxo : utxos) {
-        core::TxInput input;
-        input.prev_tx_hash = utxo.tx_hash;
-        input.vout = utxo.vout;
-        inputs.push_back(input);
-        Amount next_selected = 0;
-        if (utxo.value < 0 || !checked_add_amount(selected, utxo.value, next_selected)) {
-            error = "Selected UTXO total is out of range";
+    const size_t commitment_hash_headroom = static_cast<size_t>(config.n) * 32u;
+    for (int iteration = 0; iteration < 8; ++iteration) {
+        if (!checked_add_amount(amount, current_fee, total_required)) {
+            error = "Amount plus fee is out of range";
             return false;
         }
-        selected = next_selected;
-        if (selected >= total_required) {
-            break;
+
+        Amount selected = 0;
+        std::vector<core::TxInput> inputs;
+        for (const auto& utxo : utxos) {
+            if (inputs.size() >= consensus::params::MAX_TX_INPUTS) {
+                error = "Draft exceeds the maximum input count";
+                return false;
+            }
+            core::TxInput input;
+            input.prev_tx_hash = utxo.tx_hash;
+            input.vout = utxo.vout;
+            inputs.push_back(input);
+            Amount next_selected = 0;
+            if (utxo.value < 0 || !checked_add_amount(selected, utxo.value, next_selected)) {
+                error = "Selected UTXO total is out of range";
+                return false;
+            }
+            selected = next_selected;
+            if (selected >= total_required) {
+                break;
+            }
         }
+
+        if (selected < total_required) {
+            error = "Insufficient funds for draft";
+            return false;
+        }
+
+        std::vector<core::TxOutput> outputs;
+        core::TxOutput pay_out;
+        pay_out.value = amount;
+        pay_out.address = to_address;
+        outputs.push_back(pay_out);
+
+        Amount change = 0;
+        if (!checked_sub_amount(selected, total_required, change)) {
+            error = "Draft change is out of range";
+            return false;
+        }
+        if (change >= static_cast<Amount>(consensus::params::DUST_LIMIT)) {
+            core::TxOutput change_out;
+            change_out.value = change;
+            change_out.address = config.address;
+            outputs.push_back(change_out);
+        } else {
+            // Omitted dust becomes part of the actual transaction fee.
+            change = 0;
+        }
+
+        core::Transaction draft_tx = core::Transaction::create_multisig_spend(
+            inputs,
+            outputs,
+            {},
+            config.m,
+            config.n
+        );
+        // Ordinary MULTISIG_SPEND commits to the on-chain participant preimage.
+        draft_tx.spend_participants = participants;
+
+        if (!within_max_tx_size(draft_tx, commitment_hash_headroom)) {
+            error = "Draft exceeds the maximum transaction size";
+            return false;
+        }
+
+        Amount required_fee = 0;
+        if (!estimate_commitment_package_fee(
+                draft_tx, config.n, requested_fee, required_fee, error)) {
+            return false;
+        }
+
+        Amount total_output = 0;
+        Amount fee_used = 0;
+        if (!checked_add_amount(amount, change, total_output) ||
+            !checked_sub_amount(selected, total_output, fee_used) ||
+            fee_used < 0) {
+            error = "Draft totals are out of range";
+            return false;
+        }
+
+        if (fee_used >= required_fee) {
+            out_result.transaction = std::move(draft_tx);
+            out_result.spending_tx_hash = out_result.transaction.get_hash_without_commitments();
+            out_result.total_input = selected;
+            out_result.total_output = total_output;
+            out_result.fee_used = fee_used;
+            return true;
+        }
+
+        current_fee = required_fee;
     }
 
-    if (selected < total_required) {
-        error = "Insufficient funds for draft";
-        return false;
-    }
-
-    std::vector<core::TxOutput> outputs;
-
-    core::TxOutput pay_out;
-    pay_out.value = amount;
-    pay_out.address = to_address;
-    outputs.push_back(pay_out);
-
-    Amount change = 0;
-    if (!checked_sub_amount(selected, total_required, change)) {
-        error = "Draft change is out of range";
-        return false;
-    }
-    if (change >= static_cast<Amount>(consensus::params::DUST_LIMIT)) {
-        core::TxOutput change_out;
-        change_out.value = change;
-        change_out.address = config.address;
-        outputs.push_back(change_out);
-    } else {
-        // Omitted dust becomes part of the actual transaction fee.
-        change = 0;
-    }
-
-	core::Transaction draft_tx = core::Transaction::create_multisig_spend(
-	    inputs,
-	    outputs,
-	    {},
-	    config.m,
-	    config.n
-	);
-
-	// Ordinary MULTISIG_SPEND commits to the on-chain participant preimage.
-	draft_tx.spend_participants = participants;
-
-    Amount total_output = 0;
-    Amount fee_used = 0;
-    if (!checked_add_amount(amount, change, total_output) ||
-        !checked_sub_amount(selected, total_output, fee_used) ||
-        fee_used < 0) {
-        error = "Draft totals are out of range";
-        return false;
-    }
-
-	out_result.transaction = draft_tx;
-	out_result.spending_tx_hash = draft_tx.get_hash_without_commitments();
-    out_result.total_input = selected;
-    out_result.total_output = total_output;
-    out_result.fee_used = fee_used;
-    return true;
+    error = "Failed to converge multisig draft fee";
+    return false;
 }
 
 bool sign_angle_commitment(
@@ -586,6 +646,14 @@ bool create_delegation_proof(
     std::string& error,
     std::span<const core::Transaction> pending
 ) {
+    if (!chain_state) {
+        error = "Chain state is not available";
+        return false;
+    }
+    if (request.fee < 0) {
+        error = "Fee must not be negative";
+        return false;
+    }
     if (!validate_multisig_config(request.primary_config.address, request.primary_config) ||
         !validate_multisig_config(request.delegated_config.address, request.delegated_config)) {
         error = "Invalid primary or delegated multisig config";
@@ -615,46 +683,103 @@ bool create_delegation_proof(
         return false;
     }
 
-    core::Transaction transaction;
-    transaction.version = 2;
-    transaction.type = core::TransactionType::DELEGATION_PROOF;
-    transaction.timestamp = now;
-    transaction.primary_multisig_address = request.primary_config.address;
-    transaction.delegated_multisig_address = request.delegated_config.address;
-    transaction.primary_m = request.primary_config.m;
-    transaction.primary_n = request.primary_config.n;
-    transaction.delegated_m = request.delegated_config.m;
-    transaction.delegated_n = request.delegated_config.n;
-    transaction.primary_participants = primary_participants;
-    transaction.delegated_participants = delegated_participants;
-    transaction.valid_from = request.valid_from;
-    transaction.valid_until = request.valid_until;
-    transaction.nonce = request.nonce;
-    transaction.max_total_delegated = request.max_total;
-    transaction.max_per_transaction = request.max_per_transaction;
-    transaction.max_percent_of_balance = request.max_percent_of_balance;
+    core::Transaction base_tx;
+    base_tx.version = 2;
+    base_tx.type = core::TransactionType::DELEGATION_PROOF;
+    base_tx.timestamp = now;
+    base_tx.primary_multisig_address = request.primary_config.address;
+    base_tx.delegated_multisig_address = request.delegated_config.address;
+    base_tx.primary_m = request.primary_config.m;
+    base_tx.primary_n = request.primary_config.n;
+    base_tx.delegated_m = request.delegated_config.m;
+    base_tx.delegated_n = request.delegated_config.n;
+    base_tx.primary_participants = primary_participants;
+    base_tx.delegated_participants = delegated_participants;
+    base_tx.valid_from = request.valid_from;
+    base_tx.valid_until = request.valid_until;
+    base_tx.nonce = request.nonce;
+    base_tx.max_total_delegated = request.max_total;
+    base_tx.max_per_transaction = request.max_per_transaction;
+    base_tx.max_percent_of_balance = request.max_percent_of_balance;
 
-    Amount package_fee = 0;
+    Amount current_fee = 0;
     if (!estimate_commitment_package_fee(
-            transaction, request.primary_config.n, request.fee, package_fee, error)) {
-        return false;
-    }
-    if (!select_control_fee_inputs(
-            request.primary_config.address,
-            package_fee,
-            chain_state,
-            pending,
-            transaction.inputs,
-            transaction.outputs,
-            out_result.total_input,
-            out_result.fee_used,
-            error)) {
+            base_tx, request.primary_config.n, request.fee, current_fee, error)) {
         return false;
     }
 
-    out_result.transaction = std::move(transaction);
-    out_result.delegation_hash = out_result.transaction.get_delegation_proof_hash();
-    return true;
+    std::vector<state::UTXO> utxos;
+    if (!load_spendable_multisig_utxos(
+            request.primary_config.address, *chain_state, pending, utxos, error)) {
+        return false;
+    }
+
+    const size_t commitment_hash_headroom = static_cast<size_t>(request.primary_config.n) * 32u;
+    for (int iteration = 0; iteration < 8; ++iteration) {
+        core::Transaction transaction = base_tx;
+        Amount selected = 0;
+        for (const auto& utxo : utxos) {
+            if (transaction.inputs.size() >= consensus::params::MAX_TX_INPUTS) {
+                error = "Delegation draft exceeds the maximum input count";
+                return false;
+            }
+            Amount next = 0;
+            if (utxo.value < 0 || !checked_add_amount(selected, utxo.value, next)) {
+                error = "Selected UTXO total is out of range";
+                return false;
+            }
+            selected = next;
+            transaction.inputs.push_back(core::TxInput{utxo.tx_hash, utxo.vout});
+            if (selected >= current_fee) {
+                break;
+            }
+        }
+        if (selected < current_fee) {
+            error = "Insufficient primary multisig funds for protocol fee";
+            return false;
+        }
+
+        Amount change = 0;
+        if (!checked_sub_amount(selected, current_fee, change)) {
+            error = "Protocol fee change is out of range";
+            return false;
+        }
+        if (change >= static_cast<Amount>(consensus::params::DUST_LIMIT)) {
+            transaction.outputs.push_back(core::TxOutput{change, request.primary_config.address, {}});
+        } else {
+            change = 0;
+        }
+
+        if (!within_max_tx_size(transaction, commitment_hash_headroom)) {
+            error = "Delegation draft exceeds the maximum transaction size";
+            return false;
+        }
+
+        Amount required_fee = 0;
+        if (!estimate_commitment_package_fee(
+                transaction, request.primary_config.n, request.fee, required_fee, error)) {
+            return false;
+        }
+
+        Amount fee_used = 0;
+        if (!checked_sub_amount(selected, change, fee_used) || fee_used < kDefaultDraftFee) {
+            error = "Protocol fee is out of range";
+            return false;
+        }
+
+        if (fee_used >= required_fee) {
+            out_result.transaction = std::move(transaction);
+            out_result.delegation_hash = out_result.transaction.get_delegation_proof_hash();
+            out_result.total_input = selected;
+            out_result.fee_used = fee_used;
+            return true;
+        }
+
+        current_fee = required_fee;
+    }
+
+    error = "Failed to converge delegation proof fee";
+    return false;
 }
 
 bool finalize_delegation_proof(
@@ -678,8 +803,13 @@ bool finalize_delegation_proof(
         return false;
     }
 
-    final_transaction = draft;
-    final_transaction.angle_commitment_hashes = commitment_hashes;
+    core::Transaction candidate = draft;
+    candidate.angle_commitment_hashes = commitment_hashes;
+    if (!within_max_tx_size(candidate)) {
+        error = "Finalized delegation proof exceeds the maximum transaction size";
+        return false;
+    }
+    final_transaction = std::move(candidate);
     return true;
 }
 
@@ -694,7 +824,11 @@ bool create_hierarchical_spend_draft(
         error = "Chain state is not available";
         return false;
     }
-    if (request.amount <= 0 || request.fee < 0) {
+    if (!crypto::verify_address(request.recipient)) {
+        error = "Invalid recipient address";
+        return false;
+    }
+    if (request.amount < static_cast<Amount>(consensus::params::DUST_LIMIT) || request.fee < 0) {
         error = "Invalid amount or fee";
         return false;
     }
@@ -730,14 +864,9 @@ bool create_hierarchical_spend_draft(
         request.delegated_config.m, request.delegated_config.n);
     fee_template.timestamp = now;
     fee_template.delegation_proof_txid = request.delegation_proof_txid;
-    Amount fee = 0;
+    Amount current_fee = 0;
     if (!estimate_commitment_package_fee(
-            fee_template, request.delegated_config.n, request.fee, fee, error)) {
-        return false;
-    }
-    Amount total_needed = 0;
-    if (!checked_add_amount(request.amount, fee, total_needed)) {
-        error = "Amount plus fee is out of range";
+            fee_template, request.delegated_config.n, request.fee, current_fee, error)) {
         return false;
     }
 
@@ -745,58 +874,93 @@ bool create_hierarchical_spend_draft(
     if (!load_spendable_multisig_utxos(
             proof->primary_multisig_address, *chain_state, pending, utxos, error)) return false;
 
-    Amount selected = 0;
-    std::vector<core::TxInput> inputs;
-    for (const auto& utxo : utxos) {
-        Amount next_selected = 0;
-        if (utxo.value < 0 || !checked_add_amount(selected, utxo.value, next_selected)) {
-            error = "Selected UTXO total is out of range";
+    const size_t commitment_hash_headroom = static_cast<size_t>(request.delegated_config.n) * 32u;
+    for (int iteration = 0; iteration < 8; ++iteration) {
+        Amount total_needed = 0;
+        if (!checked_add_amount(request.amount, current_fee, total_needed)) {
+            error = "Amount plus fee is out of range";
             return false;
         }
-        inputs.push_back(core::TxInput{utxo.tx_hash, utxo.vout});
-        selected = next_selected;
-        if (selected >= total_needed) {
-            break;
-        }
-    }
-    if (selected < total_needed) {
-        error = "Insufficient funds on primary multisig address";
-        return false;
-    }
 
-    std::vector<core::TxOutput> outputs;
-    outputs.push_back(core::TxOutput{request.amount, request.recipient, {}});
-    Amount change = selected - total_needed;
-    Amount fee_used = fee;
-    if (change > 0 && change < static_cast<Amount>(consensus::params::DUST_LIMIT)) {
-        if (!checked_add_amount(fee_used, change, fee_used)) {
-            error = "Fee overflow while absorbing dust change";
+        Amount selected = 0;
+        std::vector<core::TxInput> inputs;
+        for (const auto& utxo : utxos) {
+            if (inputs.size() >= consensus::params::MAX_TX_INPUTS) {
+                error = "Hierarchical draft exceeds the maximum input count";
+                return false;
+            }
+            Amount next_selected = 0;
+            if (utxo.value < 0 || !checked_add_amount(selected, utxo.value, next_selected)) {
+                error = "Selected UTXO total is out of range";
+                return false;
+            }
+            inputs.push_back(core::TxInput{utxo.tx_hash, utxo.vout});
+            selected = next_selected;
+            if (selected >= total_needed) {
+                break;
+            }
+        }
+        if (selected < total_needed) {
+            error = "Insufficient funds on primary multisig address";
             return false;
         }
-        change = 0;
-    }
-    if (change > 0) {
-        outputs.push_back(core::TxOutput{change, proof->primary_multisig_address, {}});
+
+        std::vector<core::TxOutput> outputs;
+        outputs.push_back(core::TxOutput{request.amount, request.recipient, {}});
+        Amount change = 0;
+        if (!checked_sub_amount(selected, total_needed, change)) {
+            error = "Draft change is out of range";
+            return false;
+        }
+        Amount fee_used = current_fee;
+        if (change > 0 && change < static_cast<Amount>(consensus::params::DUST_LIMIT)) {
+            if (!checked_add_amount(fee_used, change, fee_used)) {
+                error = "Fee overflow while absorbing dust change";
+                return false;
+            }
+            change = 0;
+        }
+        if (change > 0) {
+            outputs.push_back(core::TxOutput{change, proof->primary_multisig_address, {}});
+        }
+
+        core::Transaction transaction = core::Transaction::create_multisig_spend(
+            inputs,
+            outputs,
+            {},
+            request.delegated_config.m,
+            request.delegated_config.n
+        );
+        transaction.timestamp = now;
+        transaction.delegation_proof_txid = request.delegation_proof_txid;
+        transaction.spend_participants.clear();
+
+        if (!within_max_tx_size(transaction, commitment_hash_headroom)) {
+            error = "Hierarchical draft exceeds the maximum transaction size";
+            return false;
+        }
+
+        Amount required_fee = 0;
+        if (!estimate_commitment_package_fee(
+                transaction, request.delegated_config.n, request.fee, required_fee, error)) {
+            return false;
+        }
+
+        if (fee_used >= required_fee) {
+            out_result.transaction = std::move(transaction);
+            out_result.spending_hash = out_result.transaction.get_hierarchical_spend_hash();
+            out_result.primary_address = proof->primary_multisig_address;
+            out_result.total_input = selected;
+            out_result.fee_used = fee_used;
+            out_result.change = change;
+            return true;
+        }
+
+        current_fee = required_fee;
     }
 
-    core::Transaction transaction = core::Transaction::create_multisig_spend(
-        inputs,
-        outputs,
-        {},
-        request.delegated_config.m,
-        request.delegated_config.n
-    );
-    transaction.timestamp = now;
-    transaction.delegation_proof_txid = request.delegation_proof_txid;
-    transaction.spend_participants.clear();
-
-    out_result.transaction = std::move(transaction);
-    out_result.spending_hash = out_result.transaction.get_hierarchical_spend_hash();
-    out_result.primary_address = proof->primary_multisig_address;
-    out_result.total_input = selected;
-    out_result.fee_used = fee_used;
-    out_result.change = change;
-    return true;
+    error = "Failed to converge hierarchical spend fee";
+    return false;
 }
 
 bool finalize_hierarchical_spend(
@@ -834,8 +998,13 @@ bool finalize_hierarchical_spend(
         return false;
     }
 
-    final_transaction = draft;
-    final_transaction.angle_commitment_hashes = commitment_hashes;
+    core::Transaction candidate = draft;
+    candidate.angle_commitment_hashes = commitment_hashes;
+    if (!within_max_tx_size(candidate)) {
+        error = "Finalized hierarchical spend exceeds the maximum transaction size";
+        return false;
+    }
+    final_transaction = std::move(candidate);
     return true;
 }
 
@@ -857,8 +1026,13 @@ bool finalize_multisig_spend(
         return false;
     }
 
-    final_tx = draft_tx;
-    final_tx.angle_commitment_hashes = commitment_hashes;
+    core::Transaction candidate = draft_tx;
+    candidate.angle_commitment_hashes = commitment_hashes;
+    if (!within_max_tx_size(candidate)) {
+        error = "Finalized multisig spend exceeds the maximum transaction size";
+        return false;
+    }
+    final_tx = std::move(candidate);
     return true;
 }
 

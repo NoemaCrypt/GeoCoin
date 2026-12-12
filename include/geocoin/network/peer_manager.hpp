@@ -604,7 +604,10 @@ private:
     /**
      * @brief Обработать PING сообщение
      */
-    void handle_ping(PeerContext& ctx);
+    void handle_ping(
+        PeerContext& ctx,
+        std::vector<std::function<void()>>& deferred_tasks
+    );
 
     /**
      * @brief Обработать REJECT сообщение
@@ -622,7 +625,7 @@ private:
     void count_peers(size_t& inbound, size_t& outbound) const;
 
     bool is_peer_banned_unlocked(const std::string& address);
-    void add_temp_ban_unlocked(const std::string& ip);
+    bool add_temp_ban_unlocked(const std::string& ip);
     bool should_try_outbound_unlocked(const std::string& address, bool manual_target) const;
     void record_outbound_attempt_unlocked(const std::string& address, bool manual_target);
     void record_outbound_result_unlocked(

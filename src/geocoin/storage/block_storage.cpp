@@ -336,9 +336,13 @@ bool BlockStorage::open(
     StorageBackend backend,
     StorageOptions options
 ) {
-    if (chain_db_ || index_db_) {
-        last_open_error_ = "Block storage is already open";
-        return false;
+    std::lock_guard<std::recursive_mutex> lock(db_write_mutex_);
+    {
+        std::lock_guard<std::mutex> handle_lock(db_handles_mutex_);
+        if (chain_db_ || index_db_) {
+            last_open_error_ = "Block storage is already open";
+            return false;
+        }
     }
 
     path_ = path;
@@ -376,22 +380,23 @@ bool BlockStorage::open(
         return false;
     }
 
-    chain_db_ = std::make_unique<RocksDBStore>(BlockStoreRole::CHAIN_DATA);
-    index_db_ = std::make_unique<RocksDBStore>(BlockStoreRole::INDEX);
+    auto new_chain = std::make_shared<RocksDBStore>(BlockStoreRole::CHAIN_DATA);
+    auto new_index = std::make_shared<RocksDBStore>(BlockStoreRole::INDEX);
 
-    if (!chain_db_->open(chaindata_path_, options_) ||
-        !index_db_->open(index_path_, options_)) {
-        last_open_error_ = !chain_db_->last_open_error().empty() ? chain_db_->last_open_error() : index_db_->last_open_error();
-        close();
+    if (!new_chain->open(chaindata_path_, options_) ||
+        !new_index->open(index_path_, options_)) {
+        last_open_error_ = !new_chain->last_open_error().empty() ? new_chain->last_open_error() : new_index->last_open_error();
         return false;
     }
 
-    try {
-        std::string pending;
-        split_write_failed_ = index_db_->get(kSplitWritePendingKey, pending);
-    } catch (...) {
-        close();
-        throw;
+    std::string pending;
+    const bool pending_split = new_index->get(kSplitWritePendingKey, pending);
+    split_write_failed_ = pending_split;
+
+    {
+        std::lock_guard<std::mutex> handle_lock(db_handles_mutex_);
+        chain_db_ = std::move(new_chain);
+        index_db_ = std::move(new_index);
     }
 
     GEO_LOG_INFO(
@@ -404,16 +409,20 @@ bool BlockStorage::open(
 }
 
 void BlockStorage::close() {
-    if (chain_db_) {
-        chain_db_.reset();
-    }
-    if (index_db_) {
-        index_db_.reset();
+    std::lock_guard<std::recursive_mutex> write_lock(db_write_mutex_);
+    std::shared_ptr<RocksDBStore> old_chain;
+    std::shared_ptr<RocksDBStore> old_index;
+    {
+        std::unique_lock<std::mutex> handle_lock(db_handles_mutex_);
+        old_chain = std::move(chain_db_);
+        old_index = std::move(index_db_);
+        db_close_cv_.wait(handle_lock, [this]() { return active_db_ops_ == 0; });
     }
     split_write_failed_ = false;
 }
 
 bool BlockStorage::is_open() const {
+    std::lock_guard<std::mutex> handle_lock(db_handles_mutex_);
     return chain_db_ != nullptr && index_db_ != nullptr;
 }
 
@@ -451,25 +460,64 @@ bool BlockStorage::is_chaindata_key(const std::string& key) const {
            key.rfind(kWitnessPayloadHashPrefix, 0) == 0;
 }
 
-RocksDBStore* BlockStorage::db_for_key(const std::string& key) const {
-    if (is_chaindata_key(key)) {
-        return chain_db_.get();
+BlockStorage::BorrowedStore BlockStorage::try_acquire_chain_db() const noexcept {
+    std::lock_guard<std::mutex> handle_lock(db_handles_mutex_);
+    if (!chain_db_ || !index_db_) {
+        return {};
     }
-    return index_db_.get();
+    ++active_db_ops_;
+    return BorrowedStore(this, chain_db_);
+}
+
+BlockStorage::BorrowedStore BlockStorage::try_acquire_index_db() const noexcept {
+    std::lock_guard<std::mutex> handle_lock(db_handles_mutex_);
+    if (!chain_db_ || !index_db_) {
+        return {};
+    }
+    ++active_db_ops_;
+    return BorrowedStore(this, index_db_);
+}
+
+BlockStorage::BorrowedStore BlockStorage::try_acquire_store_for_key(const std::string& key) const noexcept {
+    return is_chaindata_key(key) ? try_acquire_chain_db() : try_acquire_index_db();
+}
+
+BlockStorage::BorrowedStore BlockStorage::acquire_chain_db() const {
+    auto store = try_acquire_chain_db();
+    if (!store) {
+        throw ReadError(ReadStatus::IO_ERROR, "Block storage is closed");
+    }
+    return store;
+}
+
+BlockStorage::BorrowedStore BlockStorage::acquire_index_db() const {
+    auto store = try_acquire_index_db();
+    if (!store) {
+        throw ReadError(ReadStatus::IO_ERROR, "Block storage is closed");
+    }
+    return store;
+}
+
+BlockStorage::BorrowedStore BlockStorage::acquire_store_for_key(const std::string& key) const {
+    auto store = try_acquire_store_for_key(key);
+    if (!store) {
+        throw ReadError(ReadStatus::IO_ERROR, "Block storage is closed");
+    }
+    return store;
 }
 
 bool BlockStorage::db_get(const std::string& key, std::string& value) const {
-    RocksDBStore* store = db_for_key(key);
-    if (!store) throw ReadError(ReadStatus::IO_ERROR, "Block storage is closed");
+    auto store = acquire_store_for_key(key);
     return store->get(key, value);
 }
 
 bool BlockStorage::db_put(const std::string& key, const std::string& value, bool sync) {
     std::lock_guard<std::recursive_mutex> lock(db_write_mutex_);
     if (split_write_failed_) return false;
+    auto store = try_acquire_store_for_key(key);
+    if (!store) return false;
     const bool disable_wal = disable_wal_for_write();
-    RocksDBStore* store = db_for_key(key);
-    const bool ok = store && store->put(key, value, sync, disable_wal);
+    const bool ok = store->put(key, value, sync, disable_wal);
     if (ok && key == kSplitWritePendingKey) split_write_failed_ = true;
     return ok;
 }
@@ -477,14 +525,20 @@ bool BlockStorage::db_put(const std::string& key, const std::string& value, bool
 bool BlockStorage::db_delete(const std::string& key, bool sync) {
     std::lock_guard<std::recursive_mutex> lock(db_write_mutex_);
     if (split_write_failed_) return false;
+    auto store = try_acquire_store_for_key(key);
+    if (!store) return false;
     const bool disable_wal = disable_wal_for_write();
-    RocksDBStore* store = db_for_key(key);
-    return store && store->delete_key(key, sync, disable_wal);
+    return store->delete_key(key, sync, disable_wal);
 }
 
 bool BlockStorage::db_write_batch(std::vector<KVWrite> writes, bool sync) {
     std::lock_guard<std::recursive_mutex> lock(db_write_mutex_);
-    if (!chain_db_ || !index_db_ || split_write_failed_) {
+    if (split_write_failed_) {
+        return false;
+    }
+    auto chain = try_acquire_chain_db();
+    auto index = try_acquire_index_db();
+    if (!chain || !index) {
         return false;
     }
     const bool disable_wal = disable_wal_for_write();
@@ -501,10 +555,10 @@ bool BlockStorage::db_write_batch(std::vector<KVWrite> writes, bool sync) {
 
     if (chain_writes.empty()) {
         return index_writes.empty() ||
-               index_db_->write_batch(index_writes, sync, disable_wal);
+               index->write_batch(index_writes, sync, disable_wal);
     }
     if (index_writes.empty()) {
-        return chain_db_->write_batch(chain_writes, sync, disable_wal);
+        return chain->write_batch(chain_writes, sync, disable_wal);
     }
 
     // Publish durable intent before either payload changes. Keep all writers
@@ -513,15 +567,15 @@ bool BlockStorage::db_write_batch(std::vector<KVWrite> writes, bool sync) {
     // attempted marker write itself returned an error.
     index_writes.push_back({KVWrite::Type::DELETE_KEY, kSplitWritePendingKey, {}});
     split_write_failed_ = true;
-    if (!index_db_->put(kSplitWritePendingKey, "1", true, false)) {
+    if (!index->put(kSplitWritePendingKey, "1", true, false)) {
         return false;
     }
     // A durable marker deletion cannot acknowledge unlogged payloads: each
     // physical store must finish durably, including during initial sync.
-    if (!chain_db_->write_batch(chain_writes, true, false)) {
+    if (!chain->write_batch(chain_writes, true, false)) {
         return false;
     }
-    if (!index_db_->write_batch(index_writes, true, false)) {
+    if (!index->write_batch(index_writes, true, false)) {
         return false;
     }
     split_write_failed_ = false;
@@ -615,7 +669,7 @@ bool BlockStorage::save_block_with_pos(
     // Keep the best-height comparison and its write in the same critical
     // section; a concurrent lower block must not overwrite a newer best.
     std::lock_guard<std::recursive_mutex> lock(db_write_mutex_);
-    if (split_write_failed_) return false;
+    if (!is_open() || split_write_failed_) return false;
     Height current_best = get_best_height();
     if (height > current_best) {
         std::string best_k = best_block_key();
@@ -628,6 +682,43 @@ bool BlockStorage::save_block_with_pos(
     }
 
     return db_write_batch(std::move(batch), next_ibd_sync_write());
+}
+
+bool BlockStorage::replace_existing_block_body(const core::Block& block) {
+    std::lock_guard<std::recursive_mutex> lock(db_write_mutex_);
+    if (!is_open() || split_write_failed_) {
+        return false;
+    }
+
+    const Hash256 block_hash = block.get_hash();
+    std::string existing_index;
+    std::string existing_body;
+    if (!db_get(block_index_key(block_hash), existing_index) ||
+        !db_get(block_key(block_hash), existing_body)) {
+        return false;
+    }
+
+    BlockIndexRecord existing_record;
+    if (!deserialize_block_index_record(block_hash, existing_index, existing_record) ||
+        existing_record.header.serialize() != block.header.serialize() ||
+        !block_commitments_match(block)) {
+        return false;
+    }
+
+    const bytes data = block.serialize();
+    if (data.empty()) {
+        return false;
+    }
+
+    std::vector<KVWrite> batch;
+    batch.push_back({
+        KVWrite::Type::PUT,
+        block_key(block_hash),
+        std::string(reinterpret_cast<const char*>(data.data()), data.size())
+    });
+    batch.push_back({KVWrite::Type::DELETE_KEY, witness_payload_key(block_hash), {}});
+    batch.push_back({KVWrite::Type::DELETE_KEY, witness_payload_hash_key(block_hash), {}});
+    return db_write_batch(std::move(batch), true);
 }
 
 bool BlockStorage::get_block(const Hash256& block_hash, core::Block& block, bool verify_integrity) const {
@@ -656,11 +747,11 @@ bool BlockStorage::get_block(const Hash256& block_hash, core::Block& block, bool
 
 std::vector<Hash256> BlockStorage::get_children(const Hash256& parent_hash) const {
     std::vector<Hash256> result;
-    if (!is_open()) throw ReadError(ReadStatus::IO_ERROR, "Block storage is closed");
+    auto index = acquire_index_db();
 
     const std::string p = "pc:" + utils::hash256_to_hex(parent_hash) + ":";
 
-    auto it = index_db_->new_iterator();
+    auto it = index->new_iterator();
     if (!it) throw ReadError(ReadStatus::IO_ERROR, "Cannot create block storage iterator");
     for (it->seek(p); it->valid(); it->next()) {
         const std::string key = it->key();
@@ -697,12 +788,12 @@ bool BlockStorage::get_block_by_height(Height height, core::Block& block, bool v
 
 std::vector<Hash256> BlockStorage::get_block_hashes_by_height(Height height) const {
     std::vector<Hash256> result;
-    if (!is_open()) throw ReadError(ReadStatus::IO_ERROR, "Block storage is closed");
+    auto index = acquire_index_db();
 
     // Итерируем ключи вида hh:<height>:<hashhex>
     const std::string p = "hh:" + height_digits(height) + ":";
 
-    auto it = index_db_->new_iterator();
+    auto it = index->new_iterator();
     if (!it) throw ReadError(ReadStatus::IO_ERROR, "Cannot create block storage iterator");
     for (it->seek(p); it->valid(); it->next()) {
         const std::string key = it->key();
@@ -847,19 +938,24 @@ ActiveChainTransitionReadResult BlockStorage::get_active_chain_transition(
 }
 
 bool BlockStorage::clear_active_chain_transition() {
-    if (!is_open() || !chain_db_->sync() || !index_db_->sync()) {
+    std::lock_guard<std::recursive_mutex> lock(db_write_mutex_);
+    auto chain = try_acquire_chain_db();
+    auto index = try_acquire_index_db();
+    if (!chain || !index || !chain->sync() || !index->sync()) {
         return false;
     }
     return db_delete(active_transition_key(), true);
 }
 
 bool BlockStorage::clear_active_chain() {
-    if (!is_open() || !index_db_) {
+    std::lock_guard<std::recursive_mutex> lock(db_write_mutex_);
+    auto index = try_acquire_index_db();
+    if (!index) {
         return false;
     }
 
     std::vector<KVWrite> batch;
-    auto it = index_db_->new_iterator();
+    auto it = index->new_iterator();
     if (!it) {
         return false;
     }
@@ -880,12 +976,14 @@ bool BlockStorage::truncate_active_chain_and_set_tip(
     const Hash256& tip_hash,
     Height tip_height
 ) {
-    if (!is_open()) {
+    std::lock_guard<std::recursive_mutex> lock(db_write_mutex_);
+    auto index = try_acquire_index_db();
+    if (!index) {
         return false;
     }
 
     std::vector<KVWrite> batch;
-    collect_active_deletions(*index_db_, first_removed_height, batch);
+    collect_active_deletions(*index, first_removed_height, batch);
     batch.push_back({
         KVWrite::Type::PUT,
         active_tip_key(),
@@ -900,7 +998,9 @@ bool BlockStorage::replace_active_chain(
     const Hash256& tip_hash,
     Height tip_height
 ) {
-    if (!is_open()) {
+    std::lock_guard<std::recursive_mutex> lock(db_write_mutex_);
+    auto index = try_acquire_index_db();
+    if (!index) {
         return false;
     }
 
@@ -910,7 +1010,7 @@ bool BlockStorage::replace_active_chain(
         keep.insert(height);
     }
 
-    auto it = index_db_->new_iterator();
+    auto it = index->new_iterator();
     if (!it) {
         return false;
     }
@@ -975,12 +1075,14 @@ bool BlockStorage::get_policy_checkpoint(Hash256& block_hash, Height& height) co
 }
 
 bool BlockStorage::clear_active_from_height(Height start_height) {
-    if (!is_open()) {
+    std::lock_guard<std::recursive_mutex> lock(db_write_mutex_);
+    auto index = try_acquire_index_db();
+    if (!index) {
         return false;
     }
 
     std::vector<KVWrite> batch;
-    collect_active_deletions(*index_db_, start_height, batch);
+    collect_active_deletions(*index, start_height, batch);
     if (batch.empty()) return true;
     return db_write_batch(std::move(batch), true);
 }
@@ -1095,6 +1197,7 @@ bool BlockStorage::set_best_block(const Hash256& block_hash, Height height) {
 }
 
 bool BlockStorage::delete_block(const Hash256& block_hash) {
+    std::lock_guard<std::recursive_mutex> lock(db_write_mutex_);
     if (!is_open()) {
         return false;
     }
@@ -1109,6 +1212,7 @@ bool BlockStorage::delete_block(const Hash256& block_hash) {
 }
 
 bool BlockStorage::prune_block_body_at_height(Height height, Hash256* pruned_hash) {
+    std::lock_guard<std::recursive_mutex> lock(db_write_mutex_);
     if (!is_open()) {
         return false;
     }
@@ -1186,21 +1290,46 @@ bool BlockStorage::prune_block_bodies_below_height(
     if (pruned_count) {
         *pruned_count = 0;
     }
+    std::lock_guard<std::recursive_mutex> lock(db_write_mutex_);
     if (!is_open() || keep_from_height == 0) {
         return is_open();
     }
 
     const Height next_height = block_body_prune_next_height();
+    PrunedIndexAnchor anchor;
+    const bool has_anchor = get_pruned_index_anchor(anchor);
+
+    uint64_t pruned = 0;
+    if (has_anchor && anchor.height < keep_from_height && anchor.height < next_height &&
+        has_block(anchor.hash)) {
+        if (!prune_block_body_at_height(anchor.height, nullptr)) {
+            return false;
+        }
+        ++pruned;
+        if (max_blocks > 0 && pruned >= max_blocks) {
+            if (pruned_count) {
+                *pruned_count = pruned;
+            }
+            return true;
+        }
+    }
 
     if (next_height >= keep_from_height) {
+        if (pruned_count) {
+            *pruned_count = pruned;
+        }
         return true;
     }
 
-    uint64_t pruned = 0;
     Height h = next_height;
     for (; h < keep_from_height; ++h) {
         Hash256 active_hash;
-        if (get_active_block_hash(h, active_hash) && has_block(active_hash)) {
+        bool found = get_active_block_hash(h, active_hash);
+        if (!found && has_anchor && anchor.height == h) {
+            active_hash = anchor.hash;
+            found = true;
+        }
+        if (found && has_block(active_hash)) {
             if (!prune_block_body_at_height(h, nullptr)) {
                 return false;
             }
@@ -1239,7 +1368,9 @@ bool BlockStorage::prune_block_indexes_below_height(
         *pruned_count = 0;
     }
     if (discarded_body_count) *discarded_body_count = 0;
-    if (!is_open()) {
+    std::lock_guard<std::recursive_mutex> lock(db_write_mutex_);
+    auto index = try_acquire_index_db();
+    if (!index) {
         return false;
     }
     if (keep_from_height == 0) {
@@ -1275,7 +1406,7 @@ bool BlockStorage::prune_block_indexes_below_height(
 
     std::map<Hash256, BlockIndexRecord> indexed;
 
-    for_each_index_key(*index_db_, kBlockIndexPrefix, [&](const std::string& key) {
+    for_each_index_key(*index, kBlockIndexPrefix, [&](const std::string& key) {
         Hash256 hash;
         if (!hash_from_hex_local(key.substr(std::strlen(kBlockIndexPrefix)), hash)) {
             throw ReadError(ReadStatus::CORRUPT, "Invalid block index key before pruning");
@@ -1365,9 +1496,10 @@ bool BlockStorage::prune_block_indexes_below_height(
         removed_hashes.insert(hash);
         batch.push_back({KVWrite::Type::DELETE_KEY, block_index_key(hash), {}});
         batch.push_back({KVWrite::Type::DELETE_KEY, chainwork_key(hash), {}});
+        batch.push_back({KVWrite::Type::DELETE_KEY, failed_block_key(hash), {}});
     }
 
-    for_each_index_key(*index_db_, "hh:", [&](const std::string& key) {
+    for_each_index_key(*index, "hh:", [&](const std::string& key) {
         Height height = 0;
         Hash256 hash;
         if (!parse_height_hash_index_key(key, height, &hash)) {
@@ -1378,7 +1510,7 @@ bool BlockStorage::prune_block_indexes_below_height(
         }
     });
 
-    for_each_index_key(*index_db_, "a:", [&](const std::string& key) {
+    for_each_index_key(*index, "a:", [&](const std::string& key) {
         Height height = 0;
         if (!parse_height_key_with_prefix(key, "a:", height)) {
             throw ReadError(ReadStatus::CORRUPT, "Invalid height index key before pruning");
@@ -1398,7 +1530,7 @@ bool BlockStorage::prune_block_indexes_below_height(
         }
     });
 
-    for_each_index_key(*index_db_, "pc:", [&](const std::string& key) {
+    for_each_index_key(*index, "pc:", [&](const std::string& key) {
         Hash256 parent_hash{};
         Hash256 child_hash{};
         if (!parse_parent_child_index_key(key, parent_hash, child_hash)) {
@@ -1514,6 +1646,7 @@ bool BlockStorage::prune_witness_at_height(Height height) {
 }
 
 bool BlockStorage::prune_witness_up_to(Height target_height, size_t max_blocks) {
+    std::lock_guard<std::recursive_mutex> lock(db_write_mutex_);
     if (!is_open()) return false;
     Height completed = 0;
     get_witness_pruned_height(completed);
@@ -1540,6 +1673,7 @@ bool BlockStorage::prune_witness_up_to(Height target_height, size_t max_blocks) 
 }
 
 bool BlockStorage::prune_witness_at_height_impl(Height height, bool advance_progress) {
+    std::lock_guard<std::recursive_mutex> lock(db_write_mutex_);
     if (!is_open()) {
         return false;
     }
@@ -1736,6 +1870,7 @@ bool BlockStorage::build_witness_payload_from_block(const Hash256& block_hash, b
 }
 
 bool BlockStorage::restore_witness_from_payload(const Hash256& block_hash, const bytes& payload) {
+    std::lock_guard<std::recursive_mutex> lock(db_write_mutex_);
     if (!is_open()) {
         return false;
     }
@@ -1798,6 +1933,7 @@ bool BlockStorage::restore_witness_from_payload(const Hash256& block_hash, const
 }
 
 bool BlockStorage::mark_block_failed(const Hash256& block_hash) {
+    std::lock_guard<std::recursive_mutex> lock(db_write_mutex_);
     if (!is_open()) {
         return false;
     }
@@ -1933,16 +2069,18 @@ size_t scan_block_hashes(const RocksDBStore* store, std::vector<Hash256>* hashes
 
 std::vector<Hash256> BlockStorage::get_all_block_hashes() const {
     std::vector<Hash256> hashes;
-    scan_block_hashes(is_open() ? chain_db_.get() : nullptr, &hashes);
+    auto chain = acquire_chain_db();
+    scan_block_hashes(chain.get(), &hashes);
     return hashes;
 }
 
 std::vector<BlockStorage::BlockIndexRecord> BlockStorage::get_all_block_index_records() const {
     std::vector<BlockIndexRecord> records;
-    if (!is_open()) throw ReadError(ReadStatus::IO_ERROR, "Block storage is closed");
+    auto index = acquire_index_db();
+    auto chain = acquire_chain_db();
 
     std::map<Hash256, BlockIndexRecord> by_hash;
-    auto it = index_db_->new_iterator();
+    auto it = index->new_iterator();
     if (!it) throw ReadError(ReadStatus::IO_ERROR, "Cannot create block storage iterator");
 
     for (it->seek(kBlockIndexPrefix); it->valid(); it->next()) {
@@ -1976,7 +2114,7 @@ std::vector<BlockStorage::BlockIndexRecord> BlockStorage::get_all_block_index_re
     }
 
     const std::string block_prefix = "b:";
-    auto block_it = chain_db_->new_iterator();
+    auto block_it = chain->new_iterator();
     if (!block_it) throw ReadError(ReadStatus::IO_ERROR, "Cannot create block storage iterator");
     for (block_it->seek(block_prefix); block_it->valid(); block_it->next()) {
         const std::string key = block_it->key();
@@ -2028,7 +2166,8 @@ std::vector<BlockStorage::BlockIndexRecord> BlockStorage::get_all_block_index_re
 }
 
 size_t BlockStorage::get_block_count() const {
-    return scan_block_hashes(is_open() ? chain_db_.get() : nullptr, nullptr);
+    auto chain = acquire_chain_db();
+    return scan_block_hashes(chain.get(), nullptr);
 }
 
 std::string BlockStorage::block_key(const Hash256& hash) const {

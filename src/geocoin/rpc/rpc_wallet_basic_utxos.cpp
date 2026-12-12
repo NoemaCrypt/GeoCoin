@@ -57,10 +57,13 @@ void RPCServer::register_wallet_basic_utxo_methods() {
                     }
 
                     for (const auto& utxo : utxos) {
-                    // Вычисляем реальное количество подтверждений
+                    // Вычисляем реальное количество подтверждений (включая genesis height 0)
                     Height confirmations = 0;
-                    if (utxo.height != 0 && current_height >= utxo.height) {
-                        confirmations = current_height - utxo.height + 1;
+                    if (current_height >= utxo.height) {
+                        const Height delta = current_height - utxo.height;
+                        confirmations = delta == (std::numeric_limits<Height>::max)()
+                            ? delta
+                            : delta + 1;
                     }
 
                     // Проверяем фильтры minconf/maxconf
@@ -79,13 +82,9 @@ void RPCServer::register_wallet_basic_utxo_methods() {
 
                     // Watch-only addresses (e.g. multisig) have no private key
                     // in this wallet and cannot sign the output on their own.
-                    bool spendable = has_private_key &&
+                    const bool spendable = has_private_key &&
+                        wallet::utxo_is_spendable(utxo, current_height) &&
                         !pending_spends.contains(utxo.tx_hash, utxo.vout);
-                    // Проверяем созревание coinbase
-                    if (utxo.is_coinbase) {
-                        spendable = spendable &&
-                            (confirmations >= consensus::params::COINBASE_MATURITY);
-                    }
 
                     double amount_gc = static_cast<double>(utxo.value) / COIN;
 

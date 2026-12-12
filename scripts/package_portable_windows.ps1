@@ -6,7 +6,8 @@ param(
     [ValidateSet("user", "admin", "sdk")]
     [string]$BundleProfile = "user",
     [switch]$Dynamic,
-    [switch]$StageOnly
+    [switch]$StageOnly,
+    [switch]$SkipImportCheck
 )
 
 $ErrorActionPreference = "Stop"
@@ -515,12 +516,17 @@ if ($staticRelease) {
         throw "Static Windows release must not contain project/Qt/OpenSSL/Curl/RocksDB DLL files. Found:$([Environment]::NewLine)$list"
     }
 
-    $checker = Join-Path $root "scripts\check_windows_static_imports.ps1"
-    if (Test-Path $checker) {
+    if (!$SkipImportCheck) {
+        $checker = Join-Path $root "scripts\check_windows_static_imports.ps1"
+        if (!(Test-Path $checker)) {
+            throw "Static import check script not found: $checker"
+        }
         & $checker -BundleDir $OutputDir
         if ($LASTEXITCODE -ne 0) {
             throw "Static import check failed"
         }
+    } else {
+        Write-Warning "[portable-windows] skipping static PE import check (-SkipImportCheck)"
     }
 }
 
@@ -537,7 +543,8 @@ Ensure-Directory $PortableRoot
 if (Test-Path $ArchivePath) {
     Remove-Item -Path $ArchivePath -Force
 }
-Compress-Archive -Path (Join-Path $OutputDir "*") -DestinationPath $ArchivePath -CompressionLevel Optimal
+& $python (Join-Path $root "scripts/release_bundle.py") zip --source $OutputDir --output $ArchivePath
+if ($LASTEXITCODE -ne 0) { throw "Release archive creation failed" }
 
 & $python (Join-Path $root "scripts/release_bundle.py") check --root $root `
     --profile $BundleProfile --platform windows --output $ArchivePath

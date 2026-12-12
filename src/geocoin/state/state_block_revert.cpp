@@ -9,7 +9,7 @@ namespace geocoin::state {
 bool ChainState::revert_block(const core::Block& block) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
 
-    if (!derived_state_storage_valid_) {
+    if (!derived_state_storage_valid_ || !active_tx_index_valid_) {
         GEO_LOG_ERROR(
             "chainstate",
             "Cannot revert block: derived state is invalid and requires a rebuild"

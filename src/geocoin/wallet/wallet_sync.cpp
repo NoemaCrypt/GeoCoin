@@ -19,6 +19,13 @@ inline bool SyncDebugEnabled() {
     static const bool enabled = (std::getenv("GEOCOIN_SYNC_DEBUG") != nullptr);
     return enabled;
 }
+
+inline bool is_utxo_spend_input(const core::Transaction& tx, const core::TxInput& input) {
+    return !tx.is_coinbase() &&
+           tx.type != core::TransactionType::ANGLE_COMMITMENT &&
+           input.prev_tx_hash != Hash256{} &&
+           input.vout < 0xFFFFFFFCu;
+}
 }
 
 WalletScanResult Wallet::scan_blockchain(std::shared_ptr<state::ChainState> chain_state, Height from_height) {
@@ -132,8 +139,11 @@ WalletScanResult Wallet::scan_blockchain(std::shared_ptr<state::ChainState> chai
         // genesis/pending records. Only confirmed earlier spends can remove them.
         // Full transactions belonging to other wallets never enter the scan cache.
         for (const auto& wtx : transactions_) {
-            for (const auto& input : wtx.tx.inputs)
-                watched_inputs[{input.prev_tx_hash, input.vout}].push_back(wtx.tx_hash);
+            for (const auto& input : wtx.tx.inputs) {
+                if (is_utxo_spend_input(wtx.tx, input)) {
+                    watched_inputs[{input.prev_tx_hash, input.vout}].push_back(wtx.tx_hash);
+                }
+            }
             if (wtx.block_height >= from_height) continue;
             for (uint32_t i = 0; i < wtx.tx.outputs.size(); ++i) {
                 const auto& output = wtx.tx.outputs[i];
@@ -145,7 +155,11 @@ WalletScanResult Wallet::scan_blockchain(std::shared_ptr<state::ChainState> chai
         }
         for (const auto& wtx : transactions_) {
             if (wtx.block_height == 0 || wtx.block_height >= from_height) continue;
-            for (const auto& input : wtx.tx.inputs) owned_outputs.erase({input.prev_tx_hash, input.vout});
+            for (const auto& input : wtx.tx.inputs) {
+                if (is_utxo_spend_input(wtx.tx, input)) {
+                    owned_outputs.erase({input.prev_tx_hash, input.vout});
+                }
+            }
         }
         // A new scan can only certify the prefix it actually reads, including
         // after an earlier full scan.
@@ -196,6 +210,14 @@ WalletScanResult Wallet::scan_blockchain(std::shared_ptr<state::ChainState> chai
                 auto it = tx_index_.find(update.tx_hash);
                 if (it != tx_index_.end()) {
                     auto& existing = transactions_[it->second];
+                    if (existing.block_hash != Hash256{} && existing.block_hash != update.block_hash) {
+                        existing.disconnect();
+                    }
+                    if (update.block_hash != Hash256{}) {
+                        std::erase_if(existing.removed_blocks, [&](const WalletBlockLocation& location) {
+                            return location.hash == update.block_hash;
+                        });
+                    }
                     existing.tx = std::move(update.tx);
                     existing.block_height = update.block_height;
                     existing.block_hash = update.block_hash;
@@ -278,6 +300,7 @@ WalletScanResult Wallet::scan_blockchain(std::shared_ptr<state::ChainState> chai
             const auto block_index = transaction_index++;
             const auto tx_hash = tx.get_hash();
             for (const auto& input : tx.inputs) {
+                if (!is_utxo_spend_input(tx, input)) continue;
                 const auto watched = watched_inputs.find({input.prev_tx_hash, input.vout});
                 if (watched == watched_inputs.end()) continue;
                 for (const auto& txid : watched->second) if (txid != tx_hash)
@@ -286,13 +309,12 @@ WalletScanResult Wallet::scan_blockchain(std::shared_ptr<state::ChainState> chai
             int64_t debit = 0;
             int64_t credit = 0;
             bool valid = true;
-            if (!tx.is_coinbase()) {
-                for (const auto& input : tx.inputs) {
-                    auto it = owned_outputs.find({input.prev_tx_hash, input.vout});
-                    if (it != owned_outputs.end()) {
-                        valid = checked_accumulate_nonnegative(debit, it->second) && valid;
-                        owned_outputs.erase(it);
-                    }
+            for (const auto& input : tx.inputs) {
+                if (!is_utxo_spend_input(tx, input)) continue;
+                auto it = owned_outputs.find({input.prev_tx_hash, input.vout});
+                if (it != owned_outputs.end()) {
+                    valid = checked_accumulate_nonnegative(debit, it->second) && valid;
+                    owned_outputs.erase(it);
                 }
             }
             for (uint32_t i = 0; i < tx.outputs.size(); ++i) {
@@ -349,35 +371,96 @@ WalletScanResult Wallet::reconcile_blockchain(
     std::lock_guard<std::recursive_mutex> scan_lock(scan_mutex_);
     if (!chain_state) return scan_blockchain(nullptr, from_height);
 
-    const Height current_height = chain_state->get_height();
-    const Height start_height = std::min(from_height, current_height);
+    Height current_height = 0;
+    Hash256 tip_hash{};
+    Height base_height = 0;
+    try {
+#ifdef GEOCOIN_MACOS_ARM64
+        const bool have_tip = chain_state->get_committed_active_tip(tip_hash, current_height);
+#else
+        current_height = chain_state->get_height();
+        const bool have_tip = chain_state->get_active_block_hash(current_height, tip_hash);
+#endif
+        if (!have_tip) {
+            return scan_blockchain(std::move(chain_state), from_height);
+        }
+        Hash256 genesis_hash{};
+        if (!chain_state->get_active_block_hash(0, genesis_hash) && current_height >= 1) {
+            Hash256 height1_hash{};
+            if (chain_state->get_active_block_hash(1, height1_hash)) {
+                base_height = 1;
+            }
+        }
+    } catch (const storage::ReadError&) {
+        return scan_blockchain(std::move(chain_state), from_height);
+    }
+
+    Height saved_height = 0;
+    Hash256 saved_hash{};
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        saved_height = last_scanned_height_;
+        saved_hash = last_scanned_block_hash_;
+    }
+
+    Height start_height = std::min(from_height, current_height);
+    if (start_height < base_height) {
+        start_height = base_height;
+    }
+
     Hash256 prefix_hash{};
-    if (start_height > 0) {
+    if (start_height > base_height) {
+        bool prefix_valid = false;
         try {
-            (void)chain_state->get_active_block_hash(start_height - 1, prefix_hash);
+            Hash256 active_at_saved{};
+            if (saved_hash != Hash256{} &&
+                chain_state->get_active_block_hash(saved_height, active_at_saved) &&
+                active_at_saved == saved_hash) {
+                const Height max_resume =
+                    saved_height == (std::numeric_limits<Height>::max)()
+                        ? saved_height
+                        : saved_height + 1;
+                if (start_height > max_resume) {
+                    start_height = max_resume;
+                }
+                if (start_height > base_height) {
+                    if (!chain_state->get_active_block_hash(start_height - 1, prefix_hash)) {
+                        return scan_blockchain(std::move(chain_state), start_height);
+                    }
+                    prefix_valid = true;
+                }
+            }
         } catch (const storage::ReadError&) {
             return scan_blockchain(std::move(chain_state), start_height);
         }
+        if (!prefix_valid) {
+            start_height = base_height;
+            prefix_hash = {};
+        }
     }
+
     std::vector<Hash256> changed;
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        bool mutated = false;
         for (auto& wallet_tx : transactions_) {
             if (wallet_tx.block_height == 0 || wallet_tx.block_height < start_height) {
                 continue;
             }
             wallet_tx.disconnect();
             changed.push_back(wallet_tx.tx_hash);
+            mutated = true;
         }
-        if (start_height == 0) {
-            last_scanned_height_ = 0;
-            last_scanned_block_hash_ = {};
-        } else {
-            // Reconciliation explicitly establishes the active predecessor as
-            // the new scan anchor. This also repairs a cursor gap caused by a
-            // missed notification before rescanning the affected suffix.
-            last_scanned_height_ = start_height - 1;
-            last_scanned_block_hash_ = prefix_hash;
+        const Height new_cursor_height = (start_height == base_height) ? 0 : (start_height - 1);
+        const Hash256 new_cursor_hash = (start_height == base_height) ? Hash256{} : prefix_hash;
+        if (last_scanned_height_ != new_cursor_height ||
+            last_scanned_block_hash_ != new_cursor_hash) {
+            last_scanned_height_ = new_cursor_height;
+            last_scanned_block_hash_ = new_cursor_hash;
+            mutated = true;
+        }
+        if (mutated) {
+            ++wallet_revision_;
         }
     }
 
@@ -424,17 +507,24 @@ void Wallet::sync_transaction(const core::Transaction& tx, Height block_height, 
     {
         std::lock_guard<std::mutex> lock(mutex_);
 
-        if (block_hash != Hash256{} && !tx.is_coinbase()) {
+        if (block_hash != Hash256{} && !tx.is_coinbase() && tx.type != core::TransactionType::ANGLE_COMMITMENT) {
             std::set<std::pair<Hash256, uint32_t>> inputs;
-            for (const auto& input : tx.inputs) inputs.emplace(input.prev_tx_hash, input.vout);
-            for (auto& other : transactions_) {
-                if (other.tx_hash == tx_hash || other.block_height != 0) continue;
-                if (std::any_of(other.tx.inputs.begin(), other.tx.inputs.end(), [&](const auto& input) {
-                    return inputs.contains({input.prev_tx_hash, input.vout});
-                })) {
-                    const auto previous = other.conflicts.size();
-                    other.note_conflict(tx_hash, {block_hash, block_height, block_index, timestamp});
-                    if (other.conflicts.size() != previous) ++wallet_revision_;
+            for (const auto& input : tx.inputs) {
+                if (is_utxo_spend_input(tx, input)) {
+                    inputs.emplace(input.prev_tx_hash, input.vout);
+                }
+            }
+            if (!inputs.empty()) {
+                for (auto& other : transactions_) {
+                    if (other.tx_hash == tx_hash || other.block_height != 0) continue;
+                    if (std::any_of(other.tx.inputs.begin(), other.tx.inputs.end(), [&](const auto& input) {
+                        return is_utxo_spend_input(other.tx, input) &&
+                               inputs.contains({input.prev_tx_hash, input.vout});
+                    })) {
+                        const auto previous = other.conflicts.size();
+                        other.note_conflict(tx_hash, {block_hash, block_height, block_index, timestamp});
+                        if (other.conflicts.size() != previous) ++wallet_revision_;
+                    }
                 }
             }
         }
@@ -456,10 +546,14 @@ void Wallet::sync_transaction(const core::Transaction& tx, Height block_height, 
             bool updated = false;
             if (block_hash != Hash256{} && wtx.block_hash != block_hash) {
                 if (wtx.block_hash != Hash256{}) wtx.disconnect();
+                std::erase_if(wtx.removed_blocks, [&](const WalletBlockLocation& location) {
+                    return location.hash == block_hash;
+                });
                 wtx.block_hash = block_hash;
                 wtx.block_index = block_index;
                 wtx.block_time = timestamp;
                 wtx.block_height = block_height;
+                wtx.mark_dirty();
                 updated = true;
             }
 

@@ -20,11 +20,6 @@ static NSString* GeoString(const QString& value)
     return value.toNSString() ?: @"";
 }
 
-static double GeoCoins(qint64 amount)
-{
-    return static_cast<double>(amount) / geocoin::COIN;
-}
-
 static void Disconnect(std::vector<QMetaObject::Connection>& connections)
 {
     for (const auto& connection : connections) QObject::disconnect(connection);
@@ -212,20 +207,36 @@ static void Disconnect(std::vector<QMetaObject::Connection>& connections)
 - (void)refreshBalances
 {
     const bool loaded = self.isWalletLoaded;
-    const double available = loaded ? GeoCoins(_walletModel->getBalance()) : 0;
-    const double pending = loaded ? GeoCoins(_walletModel->getUnconfirmedBalance()) : 0;
-    const double immature = loaded ? GeoCoins(_walletModel->getImmatureBalance()) : 0;
-    const double watch = loaded ? GeoCoins(_walletModel->getWatchOnlyBalance()) : 0;
+    const int64_t available = loaded ? static_cast<int64_t>(_walletModel->getBalance()) : 0;
+    const int64_t pending = loaded ? static_cast<int64_t>(_walletModel->getUnconfirmedBalance()) : 0;
+    const int64_t immature = loaded ? static_cast<int64_t>(_walletModel->getImmatureBalance()) : 0;
+    const int64_t watch = loaded ? static_cast<int64_t>(_walletModel->getWatchOnlyBalance()) : 0;
     if (self.onBalances) self.onBalances(available, pending, immature, watch);
     for (GeoBalanceBlock observer in [_balanceObservers copy]) observer(available, pending, immature, watch);
 }
 
 - (NSArray<NSNumber*>*)watchOnlyBalances
 {
-    if (!self.isWalletLoaded) return @[@0, @0, @0];
-    return @[@(GeoCoins(_walletModel->getWatchOnlyBalance())),
-             @(GeoCoins(_walletModel->getWatchOnlyUnconfirmedBalance())),
-             @(GeoCoins(_walletModel->getWatchOnlyImmatureBalance()))];
+    if (!self.isWalletLoaded) return @[@0LL, @0LL, @0LL];
+    return @[@(static_cast<long long>(_walletModel->getWatchOnlyBalance())),
+             @(static_cast<long long>(_walletModel->getWatchOnlyUnconfirmedBalance())),
+             @(static_cast<long long>(_walletModel->getWatchOnlyImmatureBalance()))];
+}
+
+- (NSString*)formatAmountWithUnit:(int64_t)angles
+{
+    return GeoString(GUIUtil::formatAmountWithUnit(static_cast<qint64>(angles)));
+}
+
+- (NSString*)formatBalanceTotalWithUnit:(int64_t)available pending:(int64_t)pending immature:(int64_t)immature
+{
+    qint64 subtotal = 0;
+    qint64 total = 0;
+    if (!GUIUtil::addAmounts(static_cast<qint64>(available), static_cast<qint64>(pending), subtotal) ||
+        !GUIUtil::addAmounts(subtotal, static_cast<qint64>(immature), total)) {
+        return @"Overflow";
+    }
+    return GeoString(GUIUtil::formatAmountWithUnit(total));
 }
 
 - (void)startMiningThreads:(NSInteger)threads
@@ -444,22 +455,25 @@ static NSArray<NSDictionary<NSString*, NSString*>*>* GeoTableSnapshot(QAbstractI
             }
         }
         const auto status = model->sendCoins(address, amount, fee, password);
+        GUIUtil::cleanseQString(password);
         if (status == WalletModel::OK) {
             if (completion) completion();
             report(translate(@"Transaction sent."));
+        } else if (status == WalletModel::WalletSaveFailed) {
+            if (completion) completion();
+            if (self.onMessage) {
+                self.onMessage(
+                    translate(@"Transaction Sent — Wallet Save Failed"),
+                    translate(@"The transaction was already broadcast, but the wallet file was not saved. "
+                              @"Do not send it again. Keep the application open and save the wallet before exiting."),
+                    2);
+            }
         } else {
             report([NSString stringWithFormat:@"Unable to send the transaction (%d).", static_cast<int>(status)]);
         }
     };
     if (window) [confirm beginSheetModalForWindow:window completionHandler:send];
     else send([confirm runModal]);
-}
-
-- (NSInteger)sendCoinsTo:(NSString*)address amount:(double)amountGEO fee:(double)feeGEO
-{
-    [self confirmSendCoinsTo:address amount:[NSString stringWithFormat:@"%.8f", amountGEO]
-                         fee:[NSString stringWithFormat:@"%.8f", feeGEO] window:NSApp.keyWindow completion:^{}];
-    return WalletModel::OK;
 }
 
 @end

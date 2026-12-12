@@ -1,9 +1,9 @@
 #include "geocoin/crypto/falcon512.hpp"
+#include "geocoin/crypto/oqs_init.hpp"
 #include "geocoin/utils/secure_memory.hpp"
 
 #include <cstdint>
 #include <cstring>
-#include <mutex>
 #include <openssl/crypto.h>
 
 extern "C" {
@@ -26,19 +26,12 @@ namespace {
 
 constexpr unsigned kLogN = 9; // Falcon-512
 
-void ensure_oqs_initialized() {
-    static std::once_flag init_flag;
-    std::call_once(init_flag, []() {
-        OQS_init();
-    });
-}
-
 bool falcon_use_avx2() {
+    detail::ensure_oqs_runtime_initialized();
 #if defined(GEOCOIN_FALCON512_AVX2) && defined(OQS_ENABLE_SIG_falcon_512_avx2)
     // Explicitly initialize liboqs CPU feature detection before querying AVX2.
     // liboqs checks CPU support and OS XMM/YMM state on every supported
     // toolchain, including ClangCL without a GNU __cpu_model runtime.
-    ensure_oqs_initialized();
     static const bool enabled = OQS_CPU_has_extension(OQS_CPU_EXT_AVX2) != 0;
     return enabled;
 #else
@@ -53,6 +46,7 @@ int falcon_sign_signature(
     size_t message_len,
     const uint8_t* secret_key
 ) {
+    detail::ensure_oqs_runtime_initialized();
 #if defined(GEOCOIN_FALCON512_AVX2) && defined(OQS_ENABLE_SIG_falcon_512_avx2)
     if (falcon_use_avx2()) {
         return PQCLEAN_FALCON512_AVX2_crypto_sign_signature(
@@ -70,6 +64,7 @@ int falcon_verify_signature(
     size_t message_len,
     const uint8_t* public_key
 ) {
+    detail::ensure_oqs_runtime_initialized();
 #if defined(GEOCOIN_FALCON512_AVX2) && defined(OQS_ENABLE_SIG_falcon_512_avx2)
     if (falcon_use_avx2()) {
         return PQCLEAN_FALCON512_AVX2_crypto_sign_verify(
@@ -98,6 +93,7 @@ private:
 // Всегда использует CLEAN-реализацию keygen (software-emulated integer fpr)
 // для побитовой идентичности ключей и адресов на всех архитектурах (x86_64/arm64).
 bool keypair_from_seed32(const bytes& seed32, bytes& out_pk, secure_bytes& out_sk) {
+    detail::ensure_oqs_runtime_initialized();
     if (seed32.size() != 32) {
         return false;
     }
@@ -206,7 +202,7 @@ void ExpandedKeyPair::clear() noexcept {
 }
 
 bool available() {
-    ensure_oqs_initialized();
+    detail::ensure_oqs_runtime_initialized();
     return true;
 }
 
@@ -260,6 +256,7 @@ bool sign_digest32_clean(
     const ExpandedKeyPair& keypair,
     bytes& out_signature
 ) {
+    detail::ensure_oqs_runtime_initialized();
     out_signature.clear();
     if (!keypair.valid()) {
         return false;
@@ -348,6 +345,7 @@ bool verify_digest32_clean(
     const bytes& signature,
     bool require_canonical
 ) {
+    detail::ensure_oqs_runtime_initialized();
     if (public_key.size() != PQCLEAN_FALCON512_CLEAN_CRYPTO_PUBLICKEYBYTES) {
         return false;
     }

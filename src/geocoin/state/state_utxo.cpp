@@ -31,22 +31,22 @@ bool parse_utxo_storage_key(const std::string& key, UtxoKey& out) {
     if (!utils::hex_to_hash256_checked(key.substr(kPrefix, kHex), out.tx_hash)) {
         return false;
     }
+    const size_t vout_begin = kPrefix + kHex + 1;
+    const size_t vout_len = key.size() - vout_begin;
+    if (vout_len == 0 || (vout_len > 1 && key[vout_begin] == '0')) {
+        return false;
+    }
     uint32_t value = 0;
-    bool saw_digit = false;
-    for (size_t i = kPrefix + kHex + 1; i < key.size(); ++i) {
+    for (size_t i = vout_begin; i < key.size(); ++i) {
         const unsigned char digit = static_cast<unsigned char>(key[i]);
         if (digit < '0' || digit > '9') {
             return false;
         }
-        saw_digit = true;
-        const uint32_t next = value * 10u + static_cast<uint32_t>(digit - '0');
-        if (next < value) {
+        const uint32_t d = static_cast<uint32_t>(digit - '0');
+        if (value > ((std::numeric_limits<uint32_t>::max)() - d) / 10u) {
             return false;
         }
-        value = next;
-    }
-    if (!saw_digit) {
-        return false;
+        value = value * 10u + d;
     }
     out.vout = value;
     return true;
@@ -411,12 +411,17 @@ bool ChainState::verify_owned_utxo_inputs_(
     const core::Transaction& tx,
     Amount* actual_fee,
     std::optional<Height> evaluation_height,
-    bool require_canonical
+    bool require_canonical,
+    consensus::ValidationState* validation
 ) const {
-    (void)evaluation_height;
     if (tx.inputs.empty() || tx.witnesses.size() != tx.inputs.size()) {
         return false;
     }
+    if (!evaluation_height.has_value() &&
+        current_height_ == (std::numeric_limits<Height>::max)()) {
+        return false;
+    }
+    const Height check_height = evaluation_height.value_or(current_height_ + 1);
 
     core::Transaction tx_for_verify = tx;
     Amount total_input = 0;
@@ -427,7 +432,26 @@ bool ChainState::verify_owned_utxo_inputs_(
             return false;
         }
         const auto* utxo = find_utxo_unlocked_(input.prev_tx_hash, input.vout);
-        if (!utxo || !checked_accumulate_nonnegative(utxo->value, total_input)) {
+        if (!utxo) {
+            return false;
+        }
+        if (check_height < utxo->height) {
+            if (validation) {
+                validation->invalid(consensus::RejectCode::INVALID, "bad-txns-inputs-from-future");
+            }
+            return false;
+        }
+        if (utxo->is_coinbase &&
+            !consensus::is_coinbase_spend_mature(check_height, utxo->height)) {
+            if (validation) {
+                validation->invalid(
+                    consensus::RejectCode::INVALID,
+                    "bad-txns-premature-spend-of-coinbase"
+                );
+            }
+            return false;
+        }
+        if (!checked_accumulate_nonnegative(utxo->value, total_input)) {
             return false;
         }
 
@@ -494,7 +518,7 @@ bool ChainState::record_persistence_result_(bool success, const char* operation)
 
 bool ChainState::has_derived_state_snapshot() const {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
-    if (!derived_state_storage_valid_) {
+    if (!derived_state_storage_valid_ || !active_tx_index_valid_) {
         return false;
     }
     if (current_height_ == 0) {
@@ -566,10 +590,7 @@ std::vector<UTXO> ChainState::get_utxos_for_address_page(
 ) const {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     std::vector<UTXO> result;
-    if (limit == 0) {
-        if (total) {
-            *total = 0;
-        }
+    if (limit == 0 && total == nullptr) {
         return result;
     }
 
@@ -591,6 +612,17 @@ std::vector<UTXO> ChainState::get_utxos_for_address_page(
             }
             result.push_back(it->second);
         }
+        return result;
+    }
+
+    if (limit == 0) {
+        size_t count = 0;
+        for (const auto& [key, utxo] : utxo_set_) {
+            if (utxo.address == address) {
+                ++count;
+            }
+        }
+        *total = count;
         return result;
     }
 

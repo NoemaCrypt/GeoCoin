@@ -4,6 +4,7 @@
 #ifdef _WIN32
 #include <winsock2.h>
 #else
+#include <signal.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <unistd.h>
@@ -33,6 +34,7 @@
 #include <QThread>
 #include <QTimer>
 #include <QElapsedTimer>
+#include <QDialog>
 #include <QMessageBox>
 #include <iostream>
 #include <stdexcept>
@@ -67,6 +69,15 @@ public:
     bool start_mining(size_t, const geocoin::Address&) override { return false; }
     void stop_mining() override { throw std::runtime_error("synthetic stop failure"); }
     bool is_mining() const override { return true; }
+};
+
+class ToggleableMining final : public geocoin::node::MiningControlService {
+public:
+    std::atomic<bool> active{false};
+    bool start_mining() override { active = true; return true; }
+    bool start_mining(size_t, const geocoin::Address&) override { active = true; return true; }
+    void stop_mining() override { active = false; }
+    bool is_mining() const override { return active.load(); }
 };
 
 class DelayedChainQuery final : public geocoin::node::ChainQueryService {
@@ -235,7 +246,8 @@ int main(int argc, char** argv)
         const bool child = mode == QStringLiteral("--lock-probe") ||
             mode == QStringLiteral("--node-shutdown") || mode == QStringLiteral("--sync-shutdown") ||
             mode == QStringLiteral("--node-relaunch") || mode == QStringLiteral("--failed-stop-shutdown") ||
-            mode == QStringLiteral("--destructor-stop-shutdown");
+            mode == QStringLiteral("--destructor-stop-shutdown") ||
+            mode == QStringLiteral("--modal-shutdown");
         const QString workRoot = qEnvironmentVariable("GEOCOIN_TEST_WORK_ROOT");
         const QString base = child && argc > 1 ? QString::fromLocal8Bit(argv[1]) :
             (!workRoot.isEmpty() ? QDir(workRoot).filePath(QStringLiteral("gui-wallet-lifecycle")) :
@@ -260,7 +272,9 @@ int main(int argc, char** argv)
         qputenv("TMPDIR", temporary.toLocal8Bit());
         qputenv("TMP", temporary.toLocal8Bit());
         qputenv("TEMP", temporary.toLocal8Bit());
-        qputenv("QT_QPA_PLATFORM", "offscreen");
+        if (qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM")) {
+            qputenv("QT_QPA_PLATFORM", "offscreen");
+        }
         qunsetenv("GEOCOIN_QT_WALLET_PASSWORD");
         QStandardPaths::setTestModeEnabled(true);
         QSettings::setDefaultFormat(QSettings::IniFormat);
@@ -365,6 +379,53 @@ int main(int argc, char** argv)
             require(reopened->start_with_result(key).ok(), "node DB remained locked after async shutdown");
             if (duringSync) checkDelayedWalletSnapshot(*reopened);
             reopened->stop();
+            return 0;
+        }
+        if (mode == QStringLiteral("--modal-shutdown")) {
+            // F-GUI-01: Top-level modal dialogs (including nullptr-parented ones and ones
+            // active when shutdownPollTimer_ fires) must be rejected and unwound before
+            // GeoCoinApplication deletes window/models.
+            app.setDataDirectory(root + QStringLiteral("/modal-shutdown-node"));
+            QDir().mkpath(root + QStringLiteral("/modal-shutdown-node"));
+            NetworkStyle style("GeoCoin", 0, 0, "");
+            app.createWindow(&style);
+
+            QPointer<GeoCoinGUI> guiWindow;
+            for (QWidget* widget : QApplication::topLevelWidgets()) {
+                if (auto* gui = qobject_cast<GeoCoinGUI*>(widget)) {
+                    guiWindow = gui;
+                    break;
+                }
+            }
+            require(guiWindow != nullptr, "modal-shutdown probe failed to locate GeoCoinGUI");
+
+            bool phase1Rejected = false;
+            bool windowAliveAfterPhase1 = false;
+            bool phase2Rejected = false;
+            bool windowAliveAfterPhase2 = false;
+            QTimer::singleShot(20, &app, [&]() {
+                // Phase 1: nullptr-parented modal QDialog active when requestShutdown() starts.
+                QDialog dialog1(nullptr);
+                dialog1.setModal(true);
+                QTimer::singleShot(30, &app, [&app]() { app.requestShutdown(); });
+                phase1Rejected = (dialog1.exec() == QDialog::Rejected);
+                windowAliveAfterPhase1 = (guiWindow != nullptr);
+
+                // Phase 2: another modal QDialog opened while shutdownPollTimer_ is running;
+                // activeModalWidget() guard must reject it and defer window deletion until exec() unwinds.
+                QDialog dialog2(nullptr);
+                dialog2.setModal(true);
+                phase2Rejected = (dialog2.exec() == QDialog::Rejected);
+                windowAliveAfterPhase2 = (guiWindow != nullptr);
+            });
+            QTimer::singleShot(10000, &app, [&app]() { app.exit(9); });
+            const int result = app.exec();
+            require(result == 0 && app.isShutdownComplete(), "modal-shutdown did not finish cleanly");
+            require(phase1Rejected && windowAliveAfterPhase1,
+                    "F-GUI-01: nullptr-parented modal dialog was not rejected cleanly or window deleted early");
+            require(phase2Rejected && windowAliveAfterPhase2,
+                    "F-GUI-01: activeModalWidget guard did not unwind nested modal dialog before window deletion");
+            require(guiWindow == nullptr, "F-GUI-01: GeoCoinGUI was not deleted after modal loops unwound");
             return 0;
         }
         if (argc >= 4 && mode == QStringLiteral("--lock-probe")) {
@@ -647,6 +708,61 @@ int main(int argc, char** argv)
             require(!model.isWalletLoaded(), "closing reactivated a staged wallet");
         }
 
+        // F-GUI-06: GeoCoinGUI::confirmBeforeShutdown() checks active mining and ensureWalletSaved().
+        {
+            const QByteArray previousAutoclose = qgetenv("GEOCOIN_GUI_TEST_AUTOCLOSE");
+            const QString confirmLogPath = root + QStringLiteral("/confirm-shutdown.log");
+            QFile::remove(confirmLogPath);
+            qputenv("GEOCOIN_GUI_TEST_AUTOCLOSE", confirmLogPath.toUtf8());
+
+            WalletModel confirmWallet;
+            confirmWallet.setDataDirectory(nodeA);
+            const QString confirmWalletPath = root + QStringLiteral("/confirm-shutdown.wallet");
+            QFile::remove(confirmWalletPath);
+            require(confirmWallet.createWallet(confirmWalletPath, QString()),
+                    "F-GUI-06: create unencrypted wallet for confirmBeforeShutdown test");
+
+            auto toggleMining = std::make_shared<ToggleableMining>();
+            geocoin::node::NodeComponentHandle confirmComponents;
+            confirmComponents.services.mining = toggleMining;
+            ClientModel confirmClient;
+            confirmClient.setNodeComponents(confirmComponents);
+            GeoCoinGUI confirmGui(&testStyle);
+            confirmGui.setDataDirectory(nodeA);
+            confirmGui.setClientModel(&confirmClient);
+            confirmGui.setWalletModel(&confirmWallet);
+
+            require(confirmGui.confirmBeforeShutdown(),
+                    "F-GUI-06: idle clean window confirms shutdown without blocking");
+
+            toggleMining->active = true;
+            require(!confirmGui.confirmBeforeShutdown(),
+                    "F-GUI-06: active mining prompts and cancels shutdown when declined");
+            QFile confirmLog(confirmLogPath);
+            require(confirmLog.open(QIODevice::ReadOnly) &&
+                    QString::fromUtf8(confirmLog.readAll()).contains(QStringLiteral("Mining is active")),
+                    "F-GUI-06: active mining confirmation dialog was not displayed");
+            confirmLog.close();
+
+            toggleMining->active = false;
+            confirmWallet.markWalletDirty();
+            require(confirmWallet.hasUnsavedChanges(), "F-GUI-06: wallet marked dirty");
+            require(confirmGui.confirmBeforeShutdown(),
+                    "F-GUI-06: confirmBeforeShutdown saves dirty unencrypted wallet and allows shutdown");
+            require(!confirmWallet.hasUnsavedChanges(),
+                    "F-GUI-06: confirmBeforeShutdown persisted dirty wallet via ensureWalletSaved()");
+
+            confirmGui.beginShutdown();
+            toggleMining->active = true;
+            require(confirmGui.confirmBeforeShutdown(),
+                    "F-GUI-06: already-closing window returns true immediately");
+
+            quiesce(confirmWallet);
+            confirmWallet.closeWallet();
+            if (previousAutoclose.isEmpty()) qunsetenv("GEOCOIN_GUI_TEST_AUTOCLOSE");
+            else qputenv("GEOCOIN_GUI_TEST_AUTOCLOSE", previousAutoclose);
+        }
+
         app.setDataDirectory(nodeA);
         NetworkStyle style("GeoCoin", 0, 0, "");
         app.createWindow(&style);
@@ -684,6 +800,74 @@ int main(int argc, char** argv)
             require(finished && shutdownProbe.exitStatus() == QProcess::NormalExit && shutdownProbe.exitCode() == 0,
                 "failed core stop retry or application destructor ownership regression");
         }
+        {
+            QProcess modalProbe;
+            modalProbe.start(QCoreApplication::applicationFilePath(), {root, QStringLiteral("--modal-shutdown")});
+            const bool modalFinished = modalProbe.waitForFinished(45000);
+            if (!modalFinished || modalProbe.exitCode() != 0) {
+                std::cerr << "--modal-shutdown: " << modalProbe.readAllStandardOutput().constData()
+                          << modalProbe.readAllStandardError().constData();
+            }
+            require(modalFinished && modalProbe.exitStatus() == QProcess::NormalExit && modalProbe.exitCode() == 0,
+                    "F-GUI-01: modal dialog shutdown probe failed");
+        }
+#ifndef _WIN32
+        {
+            const QString guiBinary = QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("geocoin-core"));
+            const QString sourceManifest = qEnvironmentVariable("GEOCOIN_TEST_LOADNET_MANIFEST");
+            if (QFileInfo(guiBinary).isExecutable() && !sourceManifest.isEmpty() && QFileInfo::exists(sourceManifest)) {
+                const QString sigtermDir = root + QStringLiteral("/sigterm-node");
+                const QString sigtermNetDir = sigtermDir + QStringLiteral("/degree-load");
+                require(QDir().mkpath(sigtermNetDir), "F-GUI-02: create sigterm node directory");
+                QFile conf(sigtermNetDir + QStringLiteral("/geocoin.conf"));
+                require(conf.open(QIODevice::WriteOnly | QIODevice::Truncate), "F-GUI-02: write sigterm geocoin.conf");
+                conf.write("no-auto-connect=1\n");
+                conf.close();
+                const QString sigtermManifest = root + QStringLiteral("/sigterm-activation-manifest.json");
+                QFile::remove(sigtermManifest);
+                require(QFile::copy(sourceManifest, sigtermManifest), "F-GUI-02: copy loadnet manifest");
+
+                QProcess guiProc;
+                guiProc.start(guiBinary, {
+                    QStringLiteral("-platform"), QGuiApplication::platformName(),
+                    QStringLiteral("--data-dir"), sigtermDir,
+                    QStringLiteral("--network"), QStringLiteral("degree-load"),
+                    QStringLiteral("--p2p-port"), QString::number(unusedLocalPort()),
+                    QStringLiteral("--activation-manifest"), sigtermManifest,
+                    QStringLiteral("-no-auto-connect")
+                });
+                require(guiProc.waitForStarted(10000), "F-GUI-02: geocoin-core failed to start for SIGTERM test");
+
+                const QString lockPath = sigtermDir + QStringLiteral("/geocoin-core.lock");
+                QElapsedTimer startWait;
+                startWait.start();
+                while (!QFileInfo::exists(lockPath) && guiProc.state() == QProcess::Running && startWait.elapsed() < 15000) {
+                    QThread::msleep(20);
+                }
+                require(guiProc.state() == QProcess::Running && QFileInfo::exists(lockPath),
+                        "F-GUI-02: geocoin-core did not acquire its instance lock before SIGTERM");
+                // Allow the Qt event loop and QSocketNotifier to enter steady state.
+                QThread::msleep(300);
+                require(::kill(static_cast<pid_t>(guiProc.processId()), SIGTERM) == 0,
+                        "F-GUI-02: failed to send SIGTERM to geocoin-core");
+                const bool exited = guiProc.waitForFinished(45000);
+                if (!exited || guiProc.exitStatus() != QProcess::NormalExit || guiProc.exitCode() != 0) {
+                    std::cerr << "SIGTERM geocoin-core exited=" << exited
+                              << " status=" << guiProc.exitStatus()
+                              << " code=" << guiProc.exitCode()
+                              << " stdout=" << guiProc.readAllStandardOutput().constData()
+                              << " stderr=" << guiProc.readAllStandardError().constData() << std::endl;
+                }
+                require(exited && guiProc.exitStatus() == QProcess::NormalExit && guiProc.exitCode() == 0,
+                        "F-GUI-02: geocoin-core did not shut down cleanly on POSIX SIGTERM");
+
+                QLockFile checkLock(lockPath);
+                checkLock.setStaleLockTime(0);
+                require(checkLock.tryLock(0), "F-GUI-02: geocoin-core did not release instance lock after SIGTERM");
+                checkLock.unlock();
+            }
+        }
+#endif
         std::cout << "Qt wallet lifecycle: PASS (staging, locks, delayed status, language, failed stop, init-close-relaunch, sync shutdown)\n";
         return 0;
     } catch (const std::exception& exception) {

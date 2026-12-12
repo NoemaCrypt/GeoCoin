@@ -45,12 +45,35 @@ void test_div_u128_by_u64_basic() {
 }
 
 void test_mul_div_helpers_basic() {
+    const uint64_t u64_max = (std::numeric_limits<uint64_t>::max)();
     check(utils::mul_div_u64_floor(100ULL, 333ULL, 100ULL) == 333ULL, "mul_div floor");
     check(utils::mul_div_u64_ceil(100ULL, 333ULL, 100ULL) == 333ULL, "mul_div ceil exact");
     check(utils::mul_div_u64_floor(10ULL, 1ULL, 3ULL) == 3ULL, "mul_div floor non-exact");
     check(utils::mul_div_u64_ceil(10ULL, 1ULL, 3ULL) == 4ULL, "mul_div ceil non-exact");
     check(utils::mul_div_u64_floor(10ULL, 1ULL, 0ULL) == 0ULL, "mul_div floor rejects zero divisor");
     check(utils::mul_div_u64_ceil(10ULL, 1ULL, 0ULL) == 0ULL, "mul_div ceil rejects zero divisor");
+
+    // F-NODE-12: saturating overflow guards (never silently wrap modulo 2^64).
+    check(utils::mul_div_u64_floor(1ULL << 63, 2ULL, 1ULL) == u64_max,
+          "mul_div floor saturates on exact 2^64 overflow");
+    check(utils::mul_div_u64_ceil(1ULL << 63, 2ULL, 1ULL) == u64_max,
+          "mul_div ceil saturates on exact 2^64 overflow");
+    check(utils::mul_div_u64_floor(u64_max, u64_max, 1ULL) == u64_max,
+          "mul_div floor saturates on max*max/1");
+    check(utils::mul_div_u64_ceil(u64_max, u64_max, 1ULL) == u64_max,
+          "mul_div ceil saturates on max*max/1");
+    check(utils::mul_div_u64_floor(u64_max, 3ULL, 2ULL) == u64_max,
+          "mul_div floor saturates on max*3/2");
+    check(utils::mul_div_u64_ceil(u64_max, 3ULL, 2ULL) == u64_max,
+          "mul_div ceil saturates on max*3/2");
+    check(utils::mul_div_u64_floor(u64_max, 2ULL, 2ULL) == u64_max,
+          "mul_div floor returns exact UINT64_MAX without overflow");
+    check(utils::mul_div_u64_ceil(u64_max, 2ULL, 2ULL) == u64_max,
+          "mul_div ceil returns exact UINT64_MAX without overflow");
+    check(utils::mul_div_u64_floor(1ULL << 63, 2ULL, 2ULL) == (1ULL << 63),
+          "mul_div floor handles prod.hi < divisor without saturating");
+    check(utils::mul_div_u64_ceil(1ULL << 63, 2ULL, 2ULL) == (1ULL << 63),
+          "mul_div ceil handles prod.hi < divisor without saturating");
 }
 
 void test_foundation_cut_does_not_overflow() {
@@ -193,12 +216,16 @@ void test_against_u128_reference() {
 
         const uint64_t our_floor = utils::mul_div_u64_floor(a, b, d);
         const uint64_t our_ceil = utils::mul_div_u64_ceil(a, b, d);
-        const uint64_t ref_floor = static_cast<uint64_t>(ref_mul / static_cast<unsigned __int128>(d));
-        const uint64_t ref_rem2 = static_cast<uint64_t>(ref_mul % static_cast<unsigned __int128>(d));
-        uint64_t ref_ceil = ref_floor;
-        if (ref_rem2 != 0 && ref_ceil != std::numeric_limits<uint64_t>::max()) {
-            ++ref_ceil;
-        }
+        const unsigned __int128 ref_floor128 = ref_mul / static_cast<unsigned __int128>(d);
+        const unsigned __int128 ref_rem2 = ref_mul % static_cast<unsigned __int128>(d);
+        const uint64_t u64_max = (std::numeric_limits<uint64_t>::max)();
+        const uint64_t ref_floor = (ref_floor128 > u64_max)
+            ? u64_max
+            : static_cast<uint64_t>(ref_floor128);
+        const unsigned __int128 ref_ceil128 = ref_floor128 + (ref_rem2 != 0 ? 1u : 0u);
+        const uint64_t ref_ceil = (ref_ceil128 > u64_max)
+            ? u64_max
+            : static_cast<uint64_t>(ref_ceil128);
         check(our_floor == ref_floor, "mul_div floor reference");
         check(our_ceil == ref_ceil, "mul_div ceil reference");
     }

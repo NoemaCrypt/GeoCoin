@@ -62,7 +62,7 @@ class Signing:
                 flags.extend(("--options", "runtime"))
         command("codesign", *flags, target, quiet=True)
 
-    def notarize(self, upload, staple):
+    def notarize(self, upload, staple=None):
         if self.notary_profile is None:
             return
         credentials = ["--keychain-profile", self.notary_profile]
@@ -77,8 +77,9 @@ class Signing:
             if submission:
                 command("xcrun", "notarytool", "log", submission, *credentials)
             raise ValueError(f"Apple notarization failed for {upload.name}: {response.get('status')}")
-        command("xcrun", "stapler", "staple", staple)
-        command("xcrun", "stapler", "validate", staple)
+        if staple is not None:
+            command("xcrun", "stapler", "staple", staple)
+            command("xcrun", "stapler", "validate", staple)
 
 
 def load_commands(binary):
@@ -470,6 +471,11 @@ def package(args):
         notices(bundle, "macos", [], args.dependencies)
         count = check_bundle(bundle, args.profile)
         print(f"Validated macos/{args.profile} bundle: {count} files")
+
+        if signing.identity != "-" and signing.notary_profile is not None:
+            bundle_zip = scratch / f"{bundle.name}-notary.zip"
+            command("ditto", "-c", "-k", "--keepParent", bundle, bundle_zip)
+            signing.notarize(bundle_zip, staple=None)
 
         archive = scratch / args.archive.name
         if not args.stage_only:

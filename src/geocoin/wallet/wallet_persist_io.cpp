@@ -79,11 +79,16 @@ bool set_private_file_permissions(const std::string& path) {
     (void)::CloseHandle(handle);
     return ok;
 #else
-    struct stat st {};
-    if (::lstat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != ::geteuid()) {
+    const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
         return false;
     }
-    return ::chmod(path.c_str(), S_IRUSR | S_IWUSR) == 0;
+    struct stat st {};
+    const bool ok = (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+                     st.st_uid == ::geteuid() &&
+                     ::fchmod(fd, S_IRUSR | S_IWUSR) == 0);
+    (void)::close(fd);
+    return ok;
 #endif
 }
 
@@ -343,7 +348,14 @@ bool rename_file_durably(
     ec = std::error_code(static_cast<int>(::GetLastError()), std::system_category());
     return false;
 #else
-    (void)replace_existing;
+    if (!replace_existing) {
+        if (!publish_wallet_file_exclusive(source, destination)) {
+            ec = std::error_code(errno != 0 ? errno : EEXIST, std::generic_category());
+            return false;
+        }
+        ec.clear();
+        return true;
+    }
     std::filesystem::rename(wallet_path(source), wallet_path(destination), ec);
     return !ec;
 #endif
@@ -385,6 +397,60 @@ bool publish_wallet_file_exclusive(const std::string& source, const std::string&
     (void)::unlink(source.c_str());
     return true;
 #endif
+}
+
+bool create_crash_safe_backup(const std::string& live_path, const std::string& bak_path) {
+    std::error_code ec;
+    const auto bak_status = std::filesystem::symlink_status(wallet_path(bak_path), ec);
+    if (ec && bak_status.type() != std::filesystem::file_type::not_found) {
+        return false;
+    }
+    if (!ec && bak_status.type() != std::filesystem::file_type::not_found &&
+        bak_status.type() != std::filesystem::file_type::regular) {
+        return false;
+    }
+
+    uint64_t live_size = 0;
+    ScopedReadFd src_fd(open_secure_input_file(live_path, live_size));
+    if (src_fd.get() < 0) {
+        return false;
+    }
+
+    std::string tmp_bak;
+    const int dst_fd = open_secure_temp_file(bak_path, tmp_bak);
+    if (dst_fd < 0) {
+        return false;
+    }
+
+    constexpr size_t kCopyChunkSize = 64u * 1024u;
+    bytes chunk;
+    chunk.resize(static_cast<size_t>(std::min<uint64_t>(live_size, kCopyChunkSize)));
+    SensitiveBytesGuard chunk_guard{chunk};
+    uint64_t remaining = live_size;
+    bool copy_ok = true;
+    while (remaining > 0) {
+        const size_t to_copy = static_cast<size_t>(std::min<uint64_t>(remaining, chunk.size()));
+        if (!read_all_from_fd(src_fd.get(), chunk.data(), to_copy) ||
+            !write_all_to_fd(dst_fd, chunk.data(), to_copy)) {
+            copy_ok = false;
+            break;
+        }
+        remaining -= to_copy;
+    }
+    src_fd.close();
+
+    const bool synced = copy_ok ? sync_and_close_fd(dst_fd) : (close_fd_without_sync(dst_fd), false);
+    if (!synced || !set_private_file_permissions(tmp_bak)) {
+        std::filesystem::remove(wallet_path(tmp_bak), ec);
+        return false;
+    }
+
+    if (!rename_file_durably(tmp_bak, bak_path, true, ec)) {
+        std::error_code remove_ec;
+        std::filesystem::remove(wallet_path(tmp_bak), remove_ec);
+        return false;
+    }
+    return sync_parent_directory(bak_path);
 }
 
 bool read_wallet_encryption_flag(const std::string& path, bool& encrypted) {

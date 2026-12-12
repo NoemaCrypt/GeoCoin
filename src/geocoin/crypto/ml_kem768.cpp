@@ -1,4 +1,5 @@
 #include "geocoin/crypto/ml_kem768.hpp"
+#include "geocoin/crypto/oqs_init.hpp"
 
 #include "geocoin/utils/secure_memory.hpp"
 
@@ -18,6 +19,7 @@ static_assert(kSharedSecretSize == OQS_KEM_ml_kem_768_length_shared_secret);
 } // namespace
 
 bool generate_keypair(KeyPair& out) {
+    detail::ensure_oqs_runtime_initialized();
     out.public_key.assign(kPublicKeySize, 0);
     out.secret_key.assign(kSecretKeySize, 0);
     if (OQS_KEM_ml_kem_768_keypair(out.public_key.data(), out.secret_key.data()) != OQS_SUCCESS) {
@@ -33,6 +35,7 @@ bool encapsulate(
     bytes& ciphertext,
     secure_bytes& shared_secret
 ) {
+    detail::ensure_oqs_runtime_initialized();
     ciphertext.clear();
     utils::cleanse_container(shared_secret);
     if (public_key.size() != kPublicKeySize) {
@@ -57,6 +60,7 @@ bool decapsulate(
     const secure_bytes& secret_key,
     secure_bytes& shared_secret
 ) {
+    detail::ensure_oqs_runtime_initialized();
     utils::cleanse_container(shared_secret);
     if (ciphertext.size() != kCiphertextSize || secret_key.size() != kSecretKeySize) {
         return false;

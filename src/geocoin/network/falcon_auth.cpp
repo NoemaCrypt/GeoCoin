@@ -100,7 +100,12 @@ bool FalconAuthenticator::get_next_challenge(
         return false;
     }
 
-    if (session->current_round >= 3) {
+    if (session->current_round < 0 || session->current_round >= 3) {
+        return false;
+    }
+
+    if (session->status != AuthStatus::NOT_STARTED &&
+        session->status != AuthStatus::IN_PROGRESS) {
         return false;
     }
 
@@ -133,7 +138,12 @@ bool FalconAuthenticator::handle_challenge(
         return false;
     }
 
-    if (session->current_round >= 3) {
+    if (session->current_round < 0 || session->current_round >= 3) {
+        return false;
+    }
+
+    if (session->status != AuthStatus::NOT_STARTED &&
+        session->status != AuthStatus::IN_PROGRESS) {
         return false;
     }
 
@@ -172,6 +182,11 @@ bool FalconAuthenticator::handle_challenge(
         response = crypto::respond_to_challenge(session->private_key, challenge);
     }
 
+    session->current_round++;
+    if (session->current_round >= 3) {
+        session->status = AuthStatus::COMPLETED;
+    }
+
     update_activity(session);
 
     return true;
@@ -185,7 +200,7 @@ bool FalconAuthenticator::verify_response(
         return false;
     }
 
-    if (session->current_round >= 3) {
+    if (session->current_round < 0 || session->current_round >= 3) {
         return false;
     }
 

@@ -196,12 +196,37 @@ void test_falcon_authenticator_state_machine_and_guards()
     for (int round = 0; round < 3; ++round) {
         expect(auth.get_next_challenge(verifier, challenge), "verifier issues challenge");
         expect(auth.handle_challenge(prover, challenge, response), "prover answers challenge");
+        expect(prover->current_round == round + 1, "prover increments current_round after each challenge");
         expect(auth.verify_response(verifier, response), "verifier accepts response");
     }
     expect(auth.is_authenticated(verifier), "verifier completes after three rounds");
     expect(auth.get_status(verifier) == AuthStatus::COMPLETED, "completed session reports completed");
+    expect(auth.is_authenticated(prover), "prover completes after three rounds");
+    expect(auth.get_status(prover) == AuthStatus::COMPLETED, "completed prover reports completed");
     expect(!auth.get_next_challenge(verifier, challenge), "completed verifier has no extra challenge");
+    expect(!auth.handle_challenge(prover, challenge, response), "completed prover rejects extra challenge");
     expect(!auth.verify_response(verifier, response), "completed verifier rejects extra response");
+
+    // F-NET-10: terminal states and negative round indices must be rejected.
+    expect(!auth.get_next_challenge(canceled, challenge), "canceled verifier cannot issue challenges");
+    std::shared_ptr<AuthSession> canceled_prover;
+    expect(auth.start_as_prover(key, channel_binding, canceled_prover), "prover starts for cancel check");
+    auth.cancel_session(canceled_prover);
+    expect(!auth.handle_challenge(canceled_prover, challenge, response),
+           "canceled prover rejects challenges");
+
+    std::shared_ptr<AuthSession> neg_verifier;
+    expect(auth.start_as_verifier(address, channel_binding, neg_verifier), "verifier starts for negative round check");
+    neg_verifier->current_round = -1;
+    expect(!auth.get_next_challenge(neg_verifier, challenge), "verifier rejects negative round in get_next_challenge");
+    neg_verifier->status = AuthStatus::IN_PROGRESS;
+    expect(!auth.verify_response(neg_verifier, response), "verifier rejects negative round in verify_response");
+
+    std::shared_ptr<AuthSession> neg_prover;
+    expect(auth.start_as_prover(key, channel_binding, neg_prover), "prover starts for negative round check");
+    neg_prover->current_round = -1;
+    expect(!auth.handle_challenge(neg_prover, challenge, response),
+           "prover rejects negative round in handle_challenge");
 
     expect(auth.start_as_verifier(address, channel_binding, verifier),
            "fresh verifier starts for failure checks");

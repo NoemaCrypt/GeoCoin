@@ -1,4 +1,5 @@
 #include "geocoin/node/node_config_loader.hpp"
+#include "geocoin/consensus/consensus.hpp"
 #include "geocoin/network/dns_seeds.h"
 #include "geocoin/utils/filesystem.hpp"
 
@@ -102,6 +103,15 @@ bool validate_node_config(NodeConfig& config, std::string& error) {
 
     if (!config.pruned_delete_old_blocks && config.pruned_delete_old_indexes) {
         config.pruned_delete_old_indexes = false;
+    }
+
+    constexpr Height kMinPrunedDeleteRetention = consensus::params::MAX_REORG_DEPTH + 1;
+    if (config.pruned_delete_old_blocks &&
+        config.pruned_block_retention < kMinPrunedDeleteRetention) {
+        error = "Invalid pruned-blocks: value must be at least " +
+                std::to_string(kMinPrunedDeleteRetention) +
+                " when pruned-delete-old-blocks is enabled";
+        return false;
     }
 
     return true;

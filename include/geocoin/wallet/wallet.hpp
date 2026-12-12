@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <optional>
 #include <span>
 #include <vector>
 #include <condition_variable>
@@ -264,6 +265,14 @@ public:
      * @return true если есть
      */
     bool has_key(const Address& address) const;
+
+    /**
+     * @brief Удалить ключ из кошелька (очищает приватный ключ в памяти)
+     *
+     * @param address Адрес
+     * @return true если ключ был найден и удален
+     */
+    bool remove_key(const Address& address);
 
     /**
      * @brief Получить баланс адреса
@@ -523,6 +532,39 @@ public:
     bool backup(const std::string& destination) const;
 
     /**
+     * Move-only RAII guard granting temporary access to vault private keys
+     * without extending or shortening any explicit unlock_deadline_.
+     *
+     * Lifetime precondition: ScopedVaultAccess holds a non-owning pointer to
+     * its originating Wallet. Callers must keep the Wallet alive for the full
+     * lifetime of every active ScopedVaultAccess (or call release() before the
+     * Wallet is destroyed).
+     */
+    class ScopedVaultAccess {
+    public:
+        ScopedVaultAccess() noexcept = default;
+        ~ScopedVaultAccess();
+
+        ScopedVaultAccess(ScopedVaultAccess&& other) noexcept;
+        ScopedVaultAccess& operator=(ScopedVaultAccess&& other) noexcept;
+        ScopedVaultAccess(const ScopedVaultAccess&) = delete;
+        ScopedVaultAccess& operator=(const ScopedVaultAccess&) = delete;
+
+        explicit operator bool() const noexcept { return valid_; }
+        void release() noexcept;
+
+    private:
+        friend class Wallet;
+        ScopedVaultAccess(Wallet* wallet, bool valid) noexcept
+            : wallet_(wallet), valid_(valid) {}
+
+        Wallet* wallet_ = nullptr;
+        bool valid_ = false;
+    };
+
+    ScopedVaultAccess acquire_vault_access(const std::string& password);
+
+    /**
      * @brief Очистить кэш пароля
      */
     void clear_password_cache();
@@ -633,6 +675,17 @@ public:
     bool remove_multisig_address(const std::string& address);
 
     /**
+     * @brief Восстановить предыдущее состояние записи мультиподписи (для отката при ошибке сохранения)
+     *
+     * @param address Мультиподпись адрес
+     * @param previous Предыдущая конфигурация или std::nullopt для удаления
+     */
+    void restore_multisig_address(
+        const std::string& address,
+        const std::optional<MultisigConfig>& previous
+    );
+
+    /**
      * @brief Вычислить debit для транзакции (сколько потратили) - как Bitcoin GetDebit
      *
      * @param wtx Транзакция кошелька
@@ -664,6 +717,7 @@ public:
 private:
     bool vault_mode_ = false;
     bool vault_keys_dirty_ = true;
+    mutable bool vault_needs_primary_repair_ = false;
     mutable Hash256 vault_saved_checksum_{};
     uint64_t wallet_revision_ = 0;
     mutable uint64_t vault_saved_revision_ = (std::numeric_limits<uint64_t>::max)();
@@ -671,16 +725,33 @@ private:
     bytes encrypted_keys_;
     bytes vault_meta_mac_;
     secure_bytes vault_master_key_;
+    size_t temp_unlock_refs_ = 0;
     std::chrono::steady_clock::time_point unlock_deadline_{};
     uint64_t unlock_until_ = 0;
     std::condition_variable vault_cv_;
     std::thread vault_timer_;
     bool vault_timer_stop_ = false;
+    bool explicit_unlock_active_locked() const;
+    bool check_auto_lock_locked();
+    void release_vault_access() noexcept;
     void lock_keys_locked();
     bool vault_locked_locked() const;
     bool verify_vault_password_locked(const std::string& password) const;
+    bool decrypt_vault_keys_into_memory_locked(const secure_bytes& master);
     bool refresh_vault_keys_locked();
     bool refresh_vault_meta_mac_locked(const byte* master_data, size_t master_len);
+    bool serialize_vault_document_locked(
+        const bytes& wrapped_master,
+        const bytes& encrypted_keys,
+        const bytes& meta_mac,
+        bytes& out_file,
+        Hash256& out_checksum
+    ) const;
+    bool change_vault_password_locked(
+        const std::string& filename,
+        const std::string& old_password,
+        const std::string& new_password
+    );
     bool save_vault_locked(const std::string& filename, bool preserve_backup) const;
     bool load_vault_locked(const std::string& filename, const std::string& password,
         WalletLoadResult& result);

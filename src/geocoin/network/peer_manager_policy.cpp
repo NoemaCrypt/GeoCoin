@@ -120,10 +120,10 @@ bool PeerManager::is_peer_banned_unlocked(const std::string& address) {
     return false;
 }
 
-void PeerManager::add_temp_ban_unlocked(const std::string& ip) {
+bool PeerManager::add_temp_ban_unlocked(const std::string& ip) {
     const std::string key = NetworkUtils::abuse_key(ip);
     if (key.empty()) {
-        return;
+        return false;
     }
 
     const auto now = std::chrono::steady_clock::now();
@@ -148,6 +148,7 @@ void PeerManager::add_temp_ban_unlocked(const std::string& ip) {
     }
 
     temp_banned_ips_[key] = now + detail::kPolicyTempBanDuration;
+    return true;
 }
 
 bool PeerManager::should_try_outbound_unlocked(const std::string& address, bool) const {
@@ -413,9 +414,8 @@ void PeerManager::penalize_peer_unlocked(PeerContext& ctx, uint32_t points, cons
     }
 
     if (ctx.policy_score >= detail::kPolicyBanScoreThreshold && ctx.peer) {
-        const std::string ip = detail::extract_ip(ctx.peer->get_address());
-        if (!ip.empty()) {
-            add_temp_ban_unlocked(ip);
+        const std::string ip = ctx.peer->get_remote_ip();
+        if (!ip.empty() && add_temp_ban_unlocked(ip)) {
             GEO_LOG_WARN(
                 "peers",
                 "Peer temporarily banned: " << ip

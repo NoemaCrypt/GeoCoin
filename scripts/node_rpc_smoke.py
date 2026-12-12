@@ -54,9 +54,13 @@ def tail_file(path: Path, lines: int = 80) -> str:
     return "\n".join(content[-lines:])
 
 
-def file_contains(path: Path, needle: str) -> bool:
+def file_contains(path: Path, needle: str, offset: int = 0) -> bool:
     try:
-        return needle in path.read_text(encoding="utf-8", errors="replace")
+        with path.open("rb") as handle:
+            if offset > 0:
+                handle.seek(offset)
+            content = handle.read().decode("utf-8", errors="replace")
+        return needle in content
     except OSError:
         return False
 
@@ -68,6 +72,7 @@ def wait_for_rpc(
     timeout: float,
     proc: subprocess.Popen | None = None,
     log_path: Path | None = None,
+    log_offset: int = 0,
 ):
     deadline = time.time() + timeout
     last_error = None
@@ -79,7 +84,7 @@ def wait_for_rpc(
             )
         try:
             rpc_call(url, user, password, "help", [])
-            if log_path is not None and not file_contains(log_path, "RPC server started"):
+            if log_path is not None and not file_contains(log_path, "RPC server started", offset=log_offset):
                 last_error = RuntimeError(
                     "RPC endpoint answered before the launched node reported RPC server started"
                 )
@@ -139,9 +144,24 @@ def read_secret_file(path: Path) -> str:
 
 
 def write_private_secret_file(path: Path, value: str):
-    path.write_text(f"{value}\n", encoding="utf-8")
-    if os.name != "nt":
-        path.chmod(0o600)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(path, flags, 0o600)
+    try:
+        if os.name != "nt" and hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            fd = -1
+            handle.write(f"{value}\n")
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def validate_rpc_roles(rpc_user: str, rpc_miner_user: str) -> None:
+    if rpc_miner_user == rpc_user:
+        raise RuntimeError("Miner RPC username must differ from admin RPC username")
 
 
 def run_external_miner(args, url: str, mining_address: str, blocks: int, summary: dict):
@@ -278,14 +298,18 @@ def start_node(args, data_dir: Path, log_path: Path):
 
     if args.activation_manifest:
         command.extend(["--activation-manifest", str(args.activation_manifest)])
-    if args.wallet_password:
-        command.extend(["--wallet-password", args.wallet_password])
+    wallet_password_file = getattr(args, "node_wallet_password_file", None)
+    if wallet_password_file is None and args.wallet_password:
+        wallet_password_file = data_dir / "wallet.pass"
+        write_private_secret_file(wallet_password_file, args.wallet_password)
+    if wallet_password_file is not None:
+        command.extend(["--wallet-password-file", str(wallet_password_file)])
     if args.debug:
         command.append("--debug")
 
     log_file = open(log_path, "a", encoding="utf-8")
     env = os.environ.copy()
-    if not args.wallet_password:
+    if not args.wallet_password and wallet_password_file is None:
         env.setdefault("GEOCOIN_ALLOW_PLAINTEXT_WALLET", "1")
     proc = subprocess.Popen(
         command,
@@ -313,6 +337,7 @@ def main():
     parser.add_argument("--rpc-miner-pass", default="smoke-miner-pass")
     parser.add_argument("--rpc-miner-pass-file", type=Path)
     parser.add_argument("--wallet-password", default="")
+    parser.add_argument("--wallet-password-file", type=Path)
     parser.add_argument("--mined-blocks", type=int, default=4)
     parser.add_argument("--coinbase-maturity", type=int, default=DEFAULT_COINBASE_MATURITY)
     parser.add_argument("--confirm-blocks", type=int, default=1)
@@ -336,6 +361,11 @@ def main():
     if args.rpc_miner_pass_file:
         args.rpc_miner_pass_file = args.rpc_miner_pass_file.resolve()
         args.rpc_miner_pass = read_secret_file(args.rpc_miner_pass_file)
+    if args.wallet_password_file:
+        args.wallet_password_file = args.wallet_password_file.resolve()
+        args.wallet_password = read_secret_file(args.wallet_password_file)
+
+    validate_rpc_roles(args.rpc_user, args.rpc_miner_user)
 
     temp_dir_obj = None
     if args.data_dir is None:
@@ -351,14 +381,19 @@ def main():
         args.node_rpc_pass_file = data_dir / "rpc-admin.pass"
         write_private_secret_file(args.node_rpc_pass_file, args.rpc_pass)
 
-    if args.rpc_miner_user == args.rpc_user and args.rpc_miner_pass == args.rpc_pass:
-        raise RuntimeError("Miner RPC credentials must differ from admin RPC credentials")
-
     if args.rpc_miner_pass_file:
         args.node_rpc_miner_pass_file = args.rpc_miner_pass_file
     else:
         args.node_rpc_miner_pass_file = data_dir / "rpc-miner.pass"
         write_private_secret_file(args.node_rpc_miner_pass_file, args.rpc_miner_pass)
+
+    if args.wallet_password_file:
+        args.node_wallet_password_file = args.wallet_password_file
+    elif args.wallet_password:
+        args.node_wallet_password_file = data_dir / "wallet.pass"
+        write_private_secret_file(args.node_wallet_password_file, args.wallet_password)
+    else:
+        args.node_wallet_password_file = None
 
     log_path = data_dir / "geocoin-node.log"
     url = f"http://{args.rpc_host}:{args.rpc_port}/"
@@ -372,8 +407,17 @@ def main():
     proc = None
     log_file = None
     try:
+        initial_log_offset = log_path.stat().st_size if log_path.exists() else 0
         proc, log_file = start_node(args, data_dir, log_path)
-        wait_for_rpc(url, args.rpc_user, args.rpc_pass, args.timeout, proc=proc, log_path=log_path)
+        wait_for_rpc(
+            url,
+            args.rpc_user,
+            args.rpc_pass,
+            args.timeout,
+            proc=proc,
+            log_path=log_path,
+            log_offset=initial_log_offset,
+        )
 
         wallet_info = rpc_call(url, args.rpc_user, args.rpc_pass, "createwallet", [args.wallet_password] if args.wallet_password else [])
         mining_address = wallet_info["address"]
@@ -436,8 +480,17 @@ def main():
         proc = None
         log_file = None
 
+        restart_log_offset = log_path.stat().st_size if log_path.exists() else 0
         proc, log_file = start_node(args, data_dir, log_path)
-        wait_for_rpc(url, args.rpc_user, args.rpc_pass, args.timeout)
+        wait_for_rpc(
+            url,
+            args.rpc_user,
+            args.rpc_pass,
+            args.timeout,
+            proc=proc,
+            log_path=log_path,
+            log_offset=restart_log_offset,
+        )
 
         restart_height = int(rpc_call(url, args.rpc_user, args.rpc_pass, "getblockcount", []))
         restart_tx_info = rpc_call(url, args.rpc_user, args.rpc_pass, "getrawtransaction", [txid, 1])

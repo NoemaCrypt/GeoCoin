@@ -95,6 +95,36 @@ bool Blockchain::get_block_by_height(Height height, Block& block) const {
     return block_storage_->get_block_by_height(height, block, true);
 }
 
+bool Blockchain::restore_block_witness(const Block& block) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (!block_storage_ || !block_storage_->is_open()) {
+        return false;
+    }
+
+    const Hash256 block_hash = block.get_hash();
+    const chain::BlockIndex* idx = find_block_index(block_hash);
+    if (!idx || !idx->has_data() || idx->is_failed()) {
+        return false;
+    }
+
+    try {
+        storage::BlockStorage::PrunedIndexAnchor anchor;
+        if (block_storage_->get_pruned_index_anchor(anchor)) {
+            if (idx->height < anchor.height) {
+                return false;
+            }
+            const chain::BlockIndex* ancestor = idx->get_ancestor(anchor.height);
+            if (!ancestor || ancestor->get_block_hash() != anchor.hash) {
+                return false;
+            }
+        }
+        return block_storage_->replace_existing_block_body(block);
+    } catch (const storage::ReadError& error) {
+        GEO_LOG_ERROR("blockchain", "Failed to restore block witness: " << error.what());
+        return false;
+    }
+}
+
 bool Blockchain::get_active_block_hash_by_height(Height height, Hash256& out_hash) const {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     chain::BlockIndex* idx = chain_active_[height];
@@ -115,7 +145,55 @@ bool Blockchain::prune_history(Height retention, bool prune_indexes, uint64_t* b
     if (height < retention) return true;
     const auto keep_from = height - retention + 1;
     try {
-        if (!chain_state_->prune_block_bodies_below_height(keep_from, bodies)) return false;
+        const bool bodies_ok = chain_state_->prune_block_bodies_below_height(keep_from, bodies);
+
+        if (block_storage_->is_open()) {
+            bool cleared_any_data = false;
+            bool has_pruned_height = false;
+            Height highest_pruned_height = 0;
+            for (Height h = 0; h < keep_from; ++h) {
+                chain::BlockIndex* active_idx = chain_active_[h];
+                if (!active_idx) {
+                    continue;
+                }
+                if (!block_storage_->has_block(active_idx->get_block_hash())) {
+                    has_pruned_height = true;
+                    highest_pruned_height = h;
+                    if (active_idx->has_data()) {
+                        active_idx->status.clear_flags(chain::BlockStatus::HAVE_DATA);
+                        active_idx->block_pos.set_null();
+                        cleared_any_data = true;
+                    }
+                    block_index_candidates_.erase(active_idx);
+                } else if (!active_idx->has_data()) {
+                    block_index_candidates_.erase(active_idx);
+                }
+            }
+            if (cleared_any_data) {
+                valid_ancestry_.clear();
+            }
+
+            if (keep_from > 0 && (bodies_ok || has_pruned_height)) {
+                const Height checkpoint_height = bodies_ok ? (keep_from - 1) : highest_pruned_height;
+                if (chain::BlockIndex* checkpoint = chain_active_[checkpoint_height]) {
+                    if (!has_policy_checkpoint_ || policy_checkpoint_height_ < checkpoint_height) {
+                        const Hash256 checkpoint_hash = checkpoint->get_block_hash();
+                        if (!block_storage_->set_policy_checkpoint(checkpoint_hash, checkpoint_height)) {
+                            GEO_LOG_WARN(
+                                "blockchain",
+                                "Failed to persist policy checkpoint at height " << checkpoint_height
+                            );
+                        }
+                        has_policy_checkpoint_ = true;
+                        policy_checkpoint_height_ = checkpoint_height;
+                        policy_checkpoint_hash_ = checkpoint_hash;
+                    }
+                }
+            }
+        }
+
+        if (!bodies_ok) return false;
+
         if (!prune_indexes) return true;
         uint64_t discarded_bodies = 0;
         const bool ok = prune_block_index_below_height(keep_from, indexes, &discarded_bodies);
@@ -162,20 +240,32 @@ bool Blockchain::prune_block_index_below_height(Height keep_from_height, uint64_
 
     // Keep header objects alive: sync and skip links can still reference them.
     // Their bodies and candidacy must nevertheless reflect the compacted DB.
+    bool cleared_any_data = false;
     const bool anchor_has_body = block_storage_->has_block(anchor->get_block_hash());
     for (auto& [hash, index] : block_index_) {
         const bool retained = index->height >= anchor_height && index->get_ancestor(anchor_height) == anchor;
         if (retained && (index.get() != anchor || anchor_has_body)) continue;
         block_index_candidates_.erase(index.get());
-        index->status = static_cast<chain::BlockStatus>(
-            static_cast<uint32_t>(index->status) & ~static_cast<uint32_t>(chain::BlockStatus::HAVE_DATA));
-        index->block_pos.file = -1;
-        index->block_pos.pos = 0;
+        if (index->has_data()) {
+            cleared_any_data = true;
+        }
+        index->status.clear_flags(chain::BlockStatus::HAVE_DATA);
+        index->block_pos.set_null();
+    }
+    if (cleared_any_data) {
+        valid_ancestry_.clear();
     }
     if (!has_policy_checkpoint_ || policy_checkpoint_height_ < anchor_height) {
+        const Hash256 anchor_hash = anchor->get_block_hash();
+        if (!block_storage_->set_policy_checkpoint(anchor_hash, anchor_height)) {
+            GEO_LOG_WARN(
+                "blockchain",
+                "Failed to persist policy checkpoint at height " << anchor_height
+            );
+        }
         has_policy_checkpoint_ = true;
         policy_checkpoint_height_ = anchor_height;
-        policy_checkpoint_hash_ = anchor->get_block_hash();
+        policy_checkpoint_hash_ = anchor_hash;
     }
     return true;
 }
@@ -494,6 +584,7 @@ bool Blockchain::recover_interrupted_active_chain_transition(bool has_pruned_anc
         return false;
     }
     if (repaired) {
+        (void)chain_state_->revalidate_active_tx_index();
         GEO_LOG_INFO("blockchain", "Recovered interrupted active-chain transition");
     }
     return true;

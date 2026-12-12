@@ -460,6 +460,15 @@ bool check_difficulty(
 );
 
 /**
+ * Вычисление следующей сложности (fail-closed при неполной истории предков/MTP)
+ */
+bool try_calculate_next_difficulty(
+    const chain::BlockIndex* prev_index,
+    Timestamp block_timestamp,
+    uint32_t& out_bits
+);
+
+/**
  * Вычисление следующей сложности
  */
 uint32_t calculate_next_difficulty(

@@ -411,19 +411,17 @@ void read_sidechain_payload(Transaction& tx, const bytes& data, size_t& offset) 
             if (offset + 32 > data.size()) throw std::runtime_error("Invalid transaction data");
             std::copy(data.begin() + offset, data.begin() + offset + 32, tx.sidechain_fraud_checkpoint_b.begin());
             offset += 32;
-            if (offset + 4 <= data.size()) {
-                tx.sidechain_fraud_checkpoint_index_a =
-                    static_cast<uint16_t>(data[offset]) |
-                    (static_cast<uint16_t>(data[offset + 1]) << 8);
-                offset += 2;
-                tx.sidechain_fraud_checkpoint_index_b =
-                    static_cast<uint16_t>(data[offset]) |
-                    (static_cast<uint16_t>(data[offset + 1]) << 8);
-                offset += 2;
-            } else {
-                tx.sidechain_fraud_checkpoint_index_a = 0xFFFF;
-                tx.sidechain_fraud_checkpoint_index_b = 0xFFFF;
+            if (offset + 4 > data.size()) {
+                throw std::runtime_error("Invalid transaction data");
             }
+            tx.sidechain_fraud_checkpoint_index_a =
+                static_cast<uint16_t>(data[offset]) |
+                (static_cast<uint16_t>(data[offset + 1]) << 8);
+            offset += 2;
+            tx.sidechain_fraud_checkpoint_index_b =
+                static_cast<uint16_t>(data[offset]) |
+                (static_cast<uint16_t>(data[offset + 1]) << 8);
+            offset += 2;
         }
     } else if (tx.type == TransactionType::SIDECHAIN_CHECKPOINT) {
         if (offset + 8 > data.size()) throw std::runtime_error("Invalid transaction data");

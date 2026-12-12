@@ -1,3 +1,7 @@
+#define main geocoin_multisig_cli_entry_for_test
+#include "../tools/multisig_cli.cpp"
+#undef main
+
 #include "geocoin/core/transaction.hpp"
 #include "geocoin/crypto/addresses.hpp"
 #include "geocoin/types.hpp"
@@ -10,11 +14,18 @@
 #include "geocoin/wallet/multisig_verifier.hpp"
 #include "wallet_state_fixture.hpp"
 
+#include <filesystem>
 #include <iostream>
 #include <memory>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -988,15 +999,182 @@ void test_multisig_workflow_builders()
            "hierarchical workflow rejects duplicate commitments");
 }
 
+void test_multisig_cli_f_tools_04(const char* self_exe)
+{
+    // 1. Direct parse_u8 validation: reject null, empty, whitespace, signs, trailing garbage, overflow.
+    expect(parse_u8("0", "m") == 0, "parse_u8 accepts 0");
+    expect(parse_u8("1", "m") == 1, "parse_u8 accepts 1");
+    expect(parse_u8("15", "n") == 15, "parse_u8 accepts 15");
+    expect(parse_u8("255", "n") == 255, "parse_u8 accepts 255");
+
+    for (const char* bad : {
+             static_cast<const char*>(nullptr), "", " ", " 1", "1 ", "\t2",
+             "+1", "-1", "-0", "1abc", "2xyz", "1.0", "0x10", "256",
+             "99999999999999999999999999999"}) {
+        bool threw = false;
+        try {
+            (void)parse_u8(bad, "m");
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        expect(threw, "parse_u8 must reject malformed or out-of-range input");
+    }
+
+    // Helper to invoke multisig_cli main() in-process with captured stdout/stderr.
+    struct CliOutcome {
+        int rc = -1;
+        std::string out;
+        std::string err;
+    };
+    auto run_cli_inproc = [](std::vector<std::string> args) -> CliOutcome {
+        std::vector<char*> argv;
+        argv.reserve(args.size() + 1);
+        for (auto& arg : args) {
+            argv.push_back(arg.data());
+        }
+        argv.push_back(nullptr);
+        std::ostringstream out_buf;
+        std::ostringstream err_buf;
+        auto* prev_out = std::cout.rdbuf(out_buf.rdbuf());
+        auto* prev_err = std::cerr.rdbuf(err_buf.rdbuf());
+        int rc = -1;
+        try {
+            rc = geocoin_multisig_cli_entry_for_test(static_cast<int>(args.size()), argv.data());
+        } catch (...) {
+            std::cout.rdbuf(prev_out);
+            std::cerr.rdbuf(prev_err);
+            throw;
+        }
+        std::cout.rdbuf(prev_out);
+        std::cerr.rdbuf(prev_err);
+        return {rc, out_buf.str(), err_buf.str()};
+    };
+
+    const auto addr1 = address_from_key(make_key(0x81)).str();
+    const auto addr2 = address_from_key(make_key(0x82)).str();
+
+    // Valid 2-of-2 creation and verification.
+    const auto ok_create = run_cli_inproc({"multisig_cli", "create", "2", "2", addr1, addr2});
+    expect(ok_create.rc == 0, "multisig_cli creates valid 2-of-2 address");
+    std::string valid_ms = ok_create.out;
+    while (!valid_ms.empty() && (valid_ms.back() == '\n' || valid_ms.back() == '\r')) {
+        valid_ms.pop_back();
+    }
+    expect(geocoin::wallet::is_multisig_address(valid_ms) &&
+               geocoin::crypto::verify_address(geocoin::Address(valid_ms)),
+           "multisig_cli created address is a valid GEOM multisig address");
+
+    const auto ok_verify = run_cli_inproc({"multisig_cli", "verify", valid_ms});
+    expect(ok_verify.rc == 0 && ok_verify.out.find("valid") != std::string::npos,
+           "multisig_cli verify accepts created multisig address");
+
+    // F-TOOLS-04: reject nested multisig participant!
+    const auto nested = run_cli_inproc({"multisig_cli", "create", "2", "2", addr1, valid_ms});
+    expect(nested.rc != 0 && nested.out.empty() &&
+               nested.err.find("Nested multisig") != std::string::npos,
+           "multisig_cli rejects nested multisig participant address");
+
+    // F-TOOLS-04: reject duplicate participant!
+    const auto duplicate = run_cli_inproc({"multisig_cli", "create", "2", "2", addr1, addr1});
+    expect(duplicate.rc != 0 && duplicate.out.empty() &&
+               duplicate.err.find("Duplicate participant") != std::string::npos,
+           "multisig_cli rejects duplicate participant address");
+
+    // F-TOOLS-04: reject trailing garbage / sign / whitespace / overflow in m and n.
+    for (const auto& bad_args : std::vector<std::vector<std::string>>{
+             {"multisig_cli", "create", "1abc", "2", addr1, addr2},
+             {"multisig_cli", "create", "1", "2xyz", addr1, addr2},
+             {"multisig_cli", "create", " 1", "2", addr1, addr2},
+             {"multisig_cli", "create", "+1", "2", addr1, addr2},
+             {"multisig_cli", "create", "-1", "2", addr1, addr2},
+             {"multisig_cli", "create", "1", "256", addr1},
+             {"multisig_cli", "create", "99999999999999999999", "2", addr1, addr2},
+             {"multisig_cli", "create", "", "2", addr1, addr2},
+         }) {
+        const auto res = run_cli_inproc(bad_args);
+        expect(res.rc != 0 && res.out.empty(),
+               "multisig_cli rejects malformed m/n integer arguments");
+    }
+
+#ifndef _WIN32
+    // Subprocess execution check in an isolated temp dir to verify real CLI exit codes.
+    if (self_exe != nullptr && self_exe[0] != '\0') {
+        const std::string abs_exe_str = std::filesystem::absolute(self_exe).string();
+        const auto tmp_dir = std::filesystem::temp_directory_path() /
+            ("geocoin_multisig_cli_test_" + std::to_string(static_cast<unsigned long>(::getpid())));
+        std::filesystem::create_directories(tmp_dir);
+        const std::string tmp_dir_str = tmp_dir.string();
+        struct DirGuard {
+            std::filesystem::path p;
+            ~DirGuard() {
+                std::error_code ec;
+                std::filesystem::remove_all(p, ec);
+            }
+        } dir_guard{tmp_dir};
+
+        auto run_subproc = [&](std::vector<std::string> cli_args) -> int {
+            std::vector<std::string> full;
+            full.reserve(cli_args.size() + 2);
+            full.push_back(abs_exe_str);
+            full.push_back("--exec-multisig-cli");
+            full.insert(full.end(), cli_args.begin(), cli_args.end());
+            std::vector<char*> argv;
+            argv.reserve(full.size() + 1);
+            for (auto& s : full) argv.push_back(s.data());
+            argv.push_back(nullptr);
+
+            const pid_t pid = ::fork();
+            if (pid == 0) {
+                if (::chdir(tmp_dir_str.c_str()) != 0) _exit(126);
+                const int devnull = ::open("/dev/null", O_WRONLY);
+                if (devnull >= 0) {
+                    (void)::dup2(devnull, STDOUT_FILENO);
+                    (void)::dup2(devnull, STDERR_FILENO);
+                    ::close(devnull);
+                }
+                ::execv(abs_exe_str.c_str(), argv.data());
+                _exit(127);
+            }
+            expect(pid > 0, "fork failed for multisig_cli subprocess test");
+            int status = 0;
+            expect(::waitpid(pid, &status, 0) == pid && WIFEXITED(status),
+                   "multisig_cli subprocess did not exit cleanly");
+            return WEXITSTATUS(status);
+        };
+
+        expect(run_subproc({"create", "2", "2", addr1, addr2}) == 0,
+               "subprocess multisig_cli create succeeds on distinct standard addresses");
+        expect(run_subproc({"create", "2", "2", addr1, valid_ms}) == 1,
+               "subprocess multisig_cli rejects nested multisig participant");
+        expect(run_subproc({"create", "2", "2", addr1, addr1}) == 1,
+               "subprocess multisig_cli rejects duplicate participant");
+        expect(run_subproc({"create", "2abc", "2", addr1, addr2}) == 1,
+               "subprocess multisig_cli rejects trailing garbage in m");
+    }
+#else
+    (void)self_exe;
+#endif
+}
+
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
+    if (argc >= 2 && std::string(argv[1]) == "--exec-multisig-cli") {
+        std::vector<char*> forwarded;
+        forwarded.reserve(static_cast<size_t>(argc));
+        forwarded.push_back(argv[0]);
+        for (int i = 2; i < argc; ++i) {
+            forwarded.push_back(argv[i]);
+        }
+        return geocoin_multisig_cli_entry_for_test(static_cast<int>(forwarded.size()), forwarded.data());
+    }
     try {
         test_angle_commitment_validation();
         test_plain_multisig_spend_validation();
         test_delegation_revoke_and_hierarchical_validation();
         test_multisig_workflow_builders();
+        test_multisig_cli_f_tools_04(argc > 0 ? argv[0] : nullptr);
         std::cout << "test_multisig_verifier_units: ok\n";
         return 0;
     } catch (const std::exception& e) {

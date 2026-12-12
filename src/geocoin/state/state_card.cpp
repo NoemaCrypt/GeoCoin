@@ -115,6 +115,11 @@ void ChainState::cache_card_instance_(const CardInstanceEntry& card) {
     if (card.status != 2) ++card_active_counts_[hash256_to_hex(card.program_id)];
 }
 
+bool ChainState::preflight_card_transaction_(const core::Transaction& tx, Height height) const {
+    CardTransition transition;
+    return prepare_card_effects(CardReadView(*this), tx, height, transition);
+}
+
 bool ChainState::apply_card_transaction_(const core::Transaction& tx, Height height) {
     CardTransition transition;
     if (!prepare_card_effects(CardReadView(*this), tx, height, transition)) return false;
@@ -132,7 +137,8 @@ bool ChainState::apply_card_transaction_(const core::Transaction& tx, Height hei
 bool ChainState::validate_card_transaction_(
     const core::Transaction& tx,
     std::optional<Height> evaluation_height,
-    bool require_canonical
+    bool require_canonical,
+    consensus::ValidationState* validation
 ) const {
     const bool enforce_hardening = require_canonical ||
         (evaluation_height.has_value() &&
@@ -142,7 +148,7 @@ bool ChainState::validate_card_transaction_(
         if (!error.empty()) GEO_LOG_ERROR("chainstate", error);
         return false;
     }
-    return verify_owned_utxo_inputs_(tx, nullptr, evaluation_height, require_canonical);
+    return verify_owned_utxo_inputs_(tx, nullptr, evaluation_height, require_canonical, validation);
 }
 
 } // namespace geocoin::state

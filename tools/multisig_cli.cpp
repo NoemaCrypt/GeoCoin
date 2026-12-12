@@ -1,8 +1,10 @@
 #include "geocoin/crypto/addresses.hpp"
 #include "geocoin/wallet/multisig.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <iostream>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -16,8 +18,21 @@ void print_usage(const char* argv0) {
 }
 
 uint8_t parse_u8(const char* s, const char* what) {
-    int v = std::stoi(s);
-    if (v < 0 || v > 255) {
+    if (s == nullptr) {
+        throw std::invalid_argument(std::string(what) + " must be an unsigned integer");
+    }
+    const std::string str(s);
+    if (str.empty()) {
+        throw std::invalid_argument(std::string(what) + " must not be empty");
+    }
+    for (unsigned char ch : str) {
+        if (ch < '0' || ch > '9') {
+            throw std::invalid_argument(std::string(what) + " must contain only ASCII digits");
+        }
+    }
+    size_t pos = 0;
+    const unsigned long v = std::stoul(str, &pos, 10);
+    if (pos != str.size() || v > 255) {
         throw std::out_of_range(std::string(what) + " out of range");
     }
     return static_cast<uint8_t>(v);
@@ -50,11 +65,21 @@ int main(int argc, char** argv) {
 
             std::vector<geocoin::Address> addrs;
             addrs.reserve(n);
+            std::set<std::string> seen_addrs;
 
             for (int i = 0; i < n; ++i) {
                 geocoin::Address addr(argv[4 + i]);
                 if (!geocoin::crypto::verify_address(addr)) {
                     std::cerr << "Invalid address: " << addr.str() << "\n";
+                    return 1;
+                }
+                if (geocoin::wallet::is_multisig_address(addr.str())) {
+                    std::cerr << "Nested multisig address is not allowed as participant: "
+                              << addr.str() << "\n";
+                    return 1;
+                }
+                if (!seen_addrs.insert(addr.str()).second) {
+                    std::cerr << "Duplicate participant address: " << addr.str() << "\n";
                     return 1;
                 }
                 addrs.push_back(addr);

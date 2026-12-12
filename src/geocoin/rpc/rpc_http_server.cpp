@@ -15,6 +15,50 @@ namespace {
 constexpr size_t kMaxPendingRpcRequests = 32;
 constexpr int kHttpWorkerCount = 4;
 constexpr size_t kMaxFallbackConnections = 512;
+
+#ifndef _WIN32
+void open_nonblocking_pipe(int (&fds)[2], const char* error_message) {
+    if (::pipe(fds) != 0) {
+        throw std::runtime_error(error_message);
+    }
+    for (int fd : fds) {
+        const int fl = ::fcntl(fd, F_GETFL, 0);
+        if (fl < 0 || ::fcntl(fd, F_SETFL, fl | O_NONBLOCK) != 0) {
+            (void)::close(fds[0]);
+            (void)::close(fds[1]);
+            fds[0] = -1;
+            fds[1] = -1;
+            throw std::runtime_error(error_message);
+        }
+        const int fdfl = ::fcntl(fd, F_GETFD, 0);
+        if (fdfl >= 0) {
+            (void)::fcntl(fd, F_SETFD, fdfl | FD_CLOEXEC);
+        }
+    }
+}
+#endif
+}
+
+void HTTPServer::wake_accept_loop() noexcept {
+#ifndef _WIN32
+    if (accept_wake_pipe_[1] >= 0) {
+        const char byte = 1;
+        (void)::write(accept_wake_pipe_[1], &byte, 1);
+    }
+#endif
+}
+
+void HTTPServer::close_accept_wake_pipe() noexcept {
+#ifndef _WIN32
+    if (accept_wake_pipe_[0] >= 0) {
+        (void)::close(accept_wake_pipe_[0]);
+        accept_wake_pipe_[0] = -1;
+    }
+    if (accept_wake_pipe_[1] >= 0) {
+        (void)::close(accept_wake_pipe_[1]);
+        accept_wake_pipe_[1] = -1;
+    }
+#endif
 }
 
 void HTTPServer::wake_io_loop() noexcept {
@@ -64,22 +108,27 @@ bool HTTPServer::start() {
         }
 
         request_gate_ = std::make_shared<HTTPRequestGate>(kMaxPendingRpcRequests);
+        const size_t effective_body_budget = max_inflight_body_bytes_ > 0
+            ? max_inflight_body_bytes_
+            : kDefaultMaxInFlightHttpBodyBytes;
+        body_budget_ = HTTPBodyBudget::create(effective_body_budget);
 #ifndef _WIN32
-        if (::pipe(wake_pipe_) != 0) {
-            throw std::runtime_error("failed to create RPC wake pipe");
+        open_nonblocking_pipe(wake_pipe_, "failed to create RPC wake pipe");
+        open_nonblocking_pipe(accept_wake_pipe_, "failed to create RPC accept wake pipe");
+#endif
+        const std::intptr_t bound_fd = socket_detail::listen_tcp(address_text, port_);
+        const auto bound_socket = socket_detail::from_fd(bound_fd);
+        if (!socket_detail::set_nonblocking(bound_socket)) {
+            socket_detail::close_socket(bound_socket);
+            throw std::runtime_error("failed to set RPC listen socket non-blocking");
         }
-        for (int fd : wake_pipe_) {
-            const int fl = ::fcntl(fd, F_GETFL, 0);
-            if (fl >= 0) {
-                (void)::fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-            }
-            const int fdfl = ::fcntl(fd, F_GETFD, 0);
-            if (fdfl >= 0) {
-                (void)::fcntl(fd, F_SETFD, fdfl | FD_CLOEXEC);
-            }
+#ifndef _WIN32
+        const int listen_fdfl = ::fcntl(bound_socket, F_GETFD, 0);
+        if (listen_fdfl >= 0) {
+            (void)::fcntl(bound_socket, F_SETFD, listen_fdfl | FD_CLOEXEC);
         }
 #endif
-        listen_fd_.store(socket_detail::listen_tcp(address_text, port_), std::memory_order_release);
+        listen_fd_.store(bound_fd, std::memory_order_release);
         running_.store(true, std::memory_order_release);
 
         const auto handler = request_handler_;
@@ -117,13 +166,6 @@ void HTTPServer::cleanup_locked() {
     }
     running_.store(false, std::memory_order_release);
 
-    const auto listen_fd = listen_fd_.exchange(-1, std::memory_order_acq_rel);
-    if (listen_fd >= 0) {
-        const auto socket = socket_detail::from_fd(listen_fd);
-        socket_detail::shutdown_both(socket);
-        socket_detail::close_socket(socket);
-    }
-
     std::deque<QueuedClient> discarded;
     {
         std::lock_guard<std::mutex> lock(queue_mutex_);
@@ -134,6 +176,7 @@ void HTTPServer::cleanup_locked() {
     }
     queue_cv_.notify_all();
     handler_cv_.notify_all();
+    wake_accept_loop();
     wake_io_loop();
 
     for (const auto& client : discarded) {
@@ -146,6 +189,14 @@ void HTTPServer::cleanup_locked() {
     if (accept_thread_.joinable()) {
         accept_thread_.join();
     }
+    const auto listen_fd = listen_fd_.exchange(-1, std::memory_order_acq_rel);
+    if (listen_fd >= 0) {
+        const auto socket = socket_detail::from_fd(listen_fd);
+        socket_detail::shutdown_both(socket);
+        socket_detail::close_socket(socket);
+    }
+    close_accept_wake_pipe();
+
     if (io_thread_.joinable()) {
         io_thread_.join();
     }
@@ -164,6 +215,8 @@ void HTTPServer::cleanup_locked() {
     }
     handler_threads_.clear();
     for (auto& job : abandoned_handlers) {
+        cleanse_http_request_secrets(job.request);
+        job.body_reservation.release();
         {
             std::lock_guard<std::mutex> lock(queue_mutex_);
             const auto it = std::find(active_fds_.begin(), active_fds_.end(), job.fd);
@@ -194,6 +247,7 @@ void HTTPServer::cleanup_locked() {
     }
 
     request_gate_.reset();
+    body_budget_.reset();
     active_connections_.store(0, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> counts_lock(connection_counts_mutex_);
@@ -224,6 +278,23 @@ void HTTPServer::set_connection_limits(size_t max_connections, size_t max_connec
     }
     max_connections_ = max_connections;
     max_connections_per_ip_ = max_connections_per_ip;
+}
+
+void HTTPServer::set_max_inflight_body_bytes(size_t max_bytes) {
+    std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
+    if (running_.load(std::memory_order_acquire)) {
+        throw std::logic_error("HTTP body budget cannot change while the server is running");
+    }
+    max_inflight_body_bytes_ = max_bytes;
+}
+
+size_t HTTPServer::reserved_body_bytes() const noexcept {
+    try {
+        std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
+        return body_budget_ ? body_budget_->reserved_bytes() : 0;
+    } catch (...) {
+        return 0;
+    }
 }
 
 void HTTPServer::release_connection_for_ip(const std::string& remote_ip) {
@@ -378,14 +449,19 @@ void HTTPServer::io_loop(
                 step = client.reader.advance(
                     request_gate_,
                     preflight_handler,
-                    [this, handler, group_key = client.group_key](std::intptr_t fd, HTTPRequest request) {
-                        return enqueue_handler(HandlerJob{
+                    [this, handler, group_key = client.group_key](
+                        std::intptr_t fd,
+                        HTTPRequest request,
+                        HTTPBodyReservation body_reservation) {
+                        return enqueue_handler(HandlerJob(
                             fd,
                             std::move(request),
+                            std::move(body_reservation),
                             handler,
                             group_key
-                        });
-                    });
+                        ));
+                    },
+                    body_budget_);
             } catch (const std::exception& error) {
                 GEO_LOG_ERROR(
                     "rpc",
@@ -422,12 +498,24 @@ void HTTPServer::io_loop(
 }
 
 bool HTTPServer::enqueue_handler(HandlerJob job) {
+    bool queued = false;
+    struct RejectCleanup {
+        HandlerJob& job;
+        bool& queued;
+        ~RejectCleanup() {
+            if (!queued) {
+                cleanse_http_request_secrets(job.request);
+                job.body_reservation.release();
+            }
+        }
+    } cleanup{job, queued};
     {
         std::lock_guard<std::mutex> lock(handler_mutex_);
         if (!running_.load(std::memory_order_acquire)) {
             return false;
         }
         handler_queue_.push_back(std::move(job));
+        queued = true;
     }
     handler_cv_.notify_one();
     return true;
@@ -467,6 +555,7 @@ void HTTPServer::handler_loop() {
         }
 
         finish_http_exchange(job.fd, job.request, std::move(response));
+        job.body_reservation.release();
         {
             std::lock_guard<std::mutex> lock(queue_mutex_);
             const auto it = std::find(active_fds_.begin(), active_fds_.end(), job.fd);
@@ -484,82 +573,167 @@ void HTTPServer::handler_loop() {
 
 void HTTPServer::accept_loop() {
     const auto listen_fd = socket_detail::from_fd(listen_fd_.load(std::memory_order_acquire));
+    if (!socket_detail::valid(listen_fd)) {
+        return;
+    }
     while (running_.load(std::memory_order_acquire)) {
-        sockaddr_storage address{};
-        socklen_t length = sizeof(address);
-        const auto client = ::accept(
-            listen_fd,
-            reinterpret_cast<sockaddr*>(&address),
-            &length);
-        if (!socket_detail::valid(client)) {
+#ifdef _WIN32
+        WSAPOLLFD pfd{};
+        pfd.fd = listen_fd;
+        pfd.events = POLLIN;
+        const int ready = ::WSAPoll(&pfd, 1, 50);
+        if (ready == 0) {
+            continue;
+        }
+        if (ready < 0) {
             if (!running_.load(std::memory_order_acquire)) {
                 break;
             }
             const int error = socket_detail::last_error();
-            if (socket_detail::transient_accept_error(error)) {
-                if (socket_detail::resource_exhaustion_accept_error(error)) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-                }
+            if (socket_detail::interrupted(error)) {
                 continue;
             }
-            GEO_LOG_ERROR("rpc", "RPC accept loop exiting on non-transient socket error " << error);
+            GEO_LOG_ERROR("rpc", "RPC accept poll failed with error " << error);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            continue;
+        }
+        if ((pfd.revents & (POLLERR | POLLNVAL)) != 0 && (pfd.revents & POLLIN) == 0) {
+            if (!running_.load(std::memory_order_acquire)) {
+                break;
+            }
+            GEO_LOG_ERROR("rpc", "RPC accept socket reported poll error");
             break;
+        }
+#else
+        pollfd fds[2]{};
+        nfds_t nfds = 0;
+        const bool has_wake = accept_wake_pipe_[0] >= 0;
+        if (has_wake) {
+            fds[nfds].fd = accept_wake_pipe_[0];
+            fds[nfds].events = POLLIN;
+            ++nfds;
+        }
+        const nfds_t listen_idx = nfds;
+        fds[nfds].fd = listen_fd;
+        fds[nfds].events = POLLIN;
+        ++nfds;
+
+        const int ready = ::poll(fds, nfds, has_wake ? -1 : 50);
+        if (ready == 0) {
+            continue;
+        }
+        if (ready < 0) {
+            if (!running_.load(std::memory_order_acquire)) {
+                break;
+            }
+            const int error = socket_detail::last_error();
+            if (socket_detail::interrupted(error)) {
+                continue;
+            }
+            GEO_LOG_ERROR("rpc", "RPC accept poll failed with error " << error);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            continue;
+        }
+        if (has_wake && (fds[0].revents & POLLIN) != 0) {
+            char sink[64];
+            while (::read(accept_wake_pipe_[0], sink, sizeof(sink)) > 0) {
+            }
         }
         if (!running_.load(std::memory_order_acquire)) {
-            socket_detail::close_socket(client);
             break;
         }
-
-        const std::string remote_addr = socket_detail::peer_address(client);
-        const std::string group_key = rpc_client_network_key(remote_addr);
-        bool accepted = false;
-        {
-            std::lock_guard<std::mutex> lock(connection_counts_mutex_);
-            const auto it = active_connections_by_ip_.find(group_key);
-            const size_t per_ip = (it == active_connections_by_ip_.end()) ? 0 : it->second;
-            const size_t active = active_connections_.load(std::memory_order_relaxed);
-            const size_t effective_global_cap = max_connections_ > 0
-                ? max_connections_
-                : kMaxFallbackConnections;
-            const bool under_global = active < effective_global_cap;
-            const bool under_ip = max_connections_per_ip_ == 0 || per_ip < max_connections_per_ip_;
-            if (under_global && under_ip) {
-                active_connections_by_ip_[group_key] = per_ip + 1;
-                active_connections_.fetch_add(1, std::memory_order_relaxed);
-                accepted = true;
-            }
-        }
-
-        if (!accepted) {
-            socket_detail::shutdown_both(client);
-            socket_detail::close_socket(client);
-            continue;
-        }
-        if (!socket_detail::set_nonblocking(client)) {
-            socket_detail::close_socket(client);
-            release_connection_for_ip(group_key);
-            continue;
-        }
-
-        bool queued = false;
-        {
-            std::lock_guard<std::mutex> lock(queue_mutex_);
-            if (running_.load(std::memory_order_acquire)) {
-                queue_.push_back(QueuedClient{
-                    socket_detail::to_fd(client),
-                    remote_addr,
-                    group_key
-                });
-                queued = true;
-            }
-        }
-        if (!queued) {
-            socket_detail::close_socket(client);
-            release_connection_for_ip(group_key);
+        const short listen_revents = fds[listen_idx].revents;
+        if ((listen_revents & (POLLERR | POLLNVAL)) != 0 &&
+            (listen_revents & POLLIN) == 0) {
+            GEO_LOG_ERROR("rpc", "RPC accept socket reported poll error");
             break;
         }
-        queue_cv_.notify_one();
-        wake_io_loop();
+        if ((listen_revents & POLLIN) == 0) {
+            continue;
+        }
+#endif
+
+        while (running_.load(std::memory_order_acquire)) {
+            sockaddr_storage address{};
+            socklen_t length = sizeof(address);
+            const auto client = ::accept(
+                listen_fd,
+                reinterpret_cast<sockaddr*>(&address),
+                &length);
+            if (!socket_detail::valid(client)) {
+                if (!running_.load(std::memory_order_acquire)) {
+                    break;
+                }
+                const int error = socket_detail::last_error();
+                if (socket_detail::would_block(error)) {
+                    break;
+                }
+                if (socket_detail::transient_accept_error(error)) {
+                    if (socket_detail::resource_exhaustion_accept_error(error)) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                        break;
+                    }
+                    continue;
+                }
+                GEO_LOG_ERROR("rpc", "RPC accept loop exiting on non-transient socket error " << error);
+                return;
+            }
+            if (!running_.load(std::memory_order_acquire)) {
+                socket_detail::close_socket(client);
+                return;
+            }
+
+            const std::string remote_addr = socket_detail::peer_address(client);
+            const std::string group_key = rpc_client_network_key(remote_addr);
+            bool accepted = false;
+            {
+                std::lock_guard<std::mutex> lock(connection_counts_mutex_);
+                const auto it = active_connections_by_ip_.find(group_key);
+                const size_t per_ip = (it == active_connections_by_ip_.end()) ? 0 : it->second;
+                const size_t active = active_connections_.load(std::memory_order_relaxed);
+                const size_t effective_global_cap = max_connections_ > 0
+                    ? max_connections_
+                    : kMaxFallbackConnections;
+                const bool under_global = active < effective_global_cap;
+                const bool under_ip = max_connections_per_ip_ == 0 || per_ip < max_connections_per_ip_;
+                if (under_global && under_ip) {
+                    active_connections_by_ip_[group_key] = per_ip + 1;
+                    active_connections_.fetch_add(1, std::memory_order_relaxed);
+                    accepted = true;
+                }
+            }
+
+            if (!accepted) {
+                socket_detail::shutdown_both(client);
+                socket_detail::close_socket(client);
+                continue;
+            }
+            if (!socket_detail::set_nonblocking(client)) {
+                socket_detail::close_socket(client);
+                release_connection_for_ip(group_key);
+                continue;
+            }
+
+            bool queued = false;
+            {
+                std::lock_guard<std::mutex> lock(queue_mutex_);
+                if (running_.load(std::memory_order_acquire)) {
+                    queue_.push_back(QueuedClient{
+                        socket_detail::to_fd(client),
+                        remote_addr,
+                        group_key
+                    });
+                    queued = true;
+                }
+            }
+            if (!queued) {
+                socket_detail::close_socket(client);
+                release_connection_for_ip(group_key);
+                return;
+            }
+            queue_cv_.notify_one();
+            wake_io_loop();
+        }
     }
 }
 

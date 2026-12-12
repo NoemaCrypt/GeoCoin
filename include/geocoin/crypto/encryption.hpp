@@ -1,6 +1,7 @@
 #pragma once
 
 #include "geocoin/types.hpp"
+#include <span>
 #include <string>
 #include <stdexcept>
 
@@ -27,6 +28,19 @@ bool derive_key_pbkdf2(
  * @param encrypted [out] Зашифрованные данные
  * @return true при успехе
  */
+bool encrypt_aes256(
+    std::span<const byte> data,
+    const std::string& password,
+    bytes& encrypted
+);
+
+bool encrypt_aes256(
+    std::span<const byte> data,
+    const std::string& password,
+    bytes& encrypted,
+    int iterations
+);
+
 bool encrypt_aes256(
     const bytes& data,
     const std::string& password,
@@ -73,6 +87,19 @@ bool decrypt_aes256(
     const bytes& encrypted,
     const std::string& password,
     bytes& data,
+    int iterations
+);
+
+bool decrypt_aes256(
+    const bytes& encrypted,
+    const std::string& password,
+    secure_bytes& data
+);
+
+bool decrypt_aes256(
+    const bytes& encrypted,
+    const std::string& password,
+    secure_bytes& data,
     int iterations
 );
 

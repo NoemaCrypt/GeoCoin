@@ -44,8 +44,20 @@ bool CorporatePage::isKeyInputReady(int sourceId) const
         case 1:
             return fileKeyPathEdit_ && !fileKeyPathEdit_->text().trimmed().isEmpty();
         case 2: {
-            QString key = manualKeyEdit_ ? manualKeyEdit_->text().trimmed() : QString();
-            return !key.isEmpty() && key.size() >= 32;
+            if (!manualKeyEdit_) {
+                return false;
+            }
+            QString raw = manualKeyEdit_->text();
+            GUIUtil::ScopedQStringCleanser rawCleanser(raw);
+            int start = 0;
+            int end = raw.size();
+            while (start < end && raw.at(start).isSpace()) {
+                ++start;
+            }
+            while (end > start && raw.at(end - 1).isSpace()) {
+                --end;
+            }
+            return (end - start) >= 32;
         }
         default:
             return false;
@@ -161,6 +173,11 @@ QGroupBox* CorporatePage::buildSignerKeyBox()
     fileKeyPathEdit_ = new QLineEdit(box);
     fileKeyPathEdit_->setPlaceholderText(tr("Path to file..."));
     fileKeyPathEdit_->setEnabled(false);
+    connect(fileKeyPathEdit_, &QLineEdit::textChanged, this, [this]() {
+        if (keySourceButtons_ && keySourceButtons_->checkedId() == 1) {
+            updateKeySourceState(1);
+        }
+    });
     browseKeyFileButton_ = new QPushButton(tr("Overview"), box);
     browseKeyFileButton_->setEnabled(false);
     connect(browseKeyFileButton_, &QPushButton::clicked, this, &CorporatePage::onBrowseKeyFile);
@@ -173,6 +190,11 @@ QGroupBox* CorporatePage::buildSignerKeyBox()
     manualKeyEdit_->setPlaceholderText(tr("Enter private key (hex)..."));
     manualKeyEdit_->setEchoMode(QLineEdit::Password);
     manualKeyEdit_->setEnabled(false);
+    connect(manualKeyEdit_, &QLineEdit::textChanged, this, [this]() {
+        if (keySourceButtons_ && keySourceButtons_->checkedId() == 2) {
+            updateKeySourceState(2);
+        }
+    });
     layout->addWidget(manualKeyEdit_);
 
     broadcastCheck_ = new QCheckBox(tr("Send commitment in network immediately"), box);
@@ -258,6 +280,8 @@ void CorporatePage::onSignCommitment()
 
     QString keyData;
     GUIUtil::ScopedQStringCleanser keyDataCleanser(keyData);
+    QString walletPassword;
+    GUIUtil::ScopedQStringCleanser walletPasswordCleanser(walletPassword);
     QString source;
 
     if (sourceId == 0) {
@@ -270,6 +294,23 @@ void CorporatePage::onSignCommitment()
         QString addressStr = walletKeyCombo_->currentText();
         source = "wallet";
         keyData = addressStr;
+        if (keyData.isEmpty()) {
+            GUIUtil::showStyledMessageBox(
+                this,
+                QMessageBox::Warning,
+                tr("Address not selected"),
+                tr("Select address from wallet."));
+            return;
+        }
+        if (walletModel_->isWalletEncrypted()) {
+            if (!GUIUtil::getStyledText(this,
+                                        tr("Password wallet"),
+                                        tr("Enter the wallet password to sign:"),
+                                        walletPassword,
+                                        QLineEdit::Password) || walletPassword.isEmpty()) {
+                return;
+            }
+        }
         logInfo(tr("Used key from wallet for addresses %1").arg(addressStr));
 
     } else if (sourceId == 1) {
@@ -280,7 +321,10 @@ void CorporatePage::onSignCommitment()
     } else {
         // Вручную
         source = "manual";
-        keyData = manualKeyEdit_->text().trimmed();
+        QString rawManualKey = manualKeyEdit_->text();
+        GUIUtil::ScopedQStringCleanser rawManualKeyCleanser(rawManualKey);
+        GUIUtil::scrubLineEdit(manualKeyEdit_);
+        keyData = rawManualKey.trimmed();
         logInfo(tr("Used key entered manually"));
     }
 
@@ -304,15 +348,6 @@ void CorporatePage::onSignCommitment()
                 tr("Specify the private key file."));
             return;
         }
-    } else if (source == "wallet") {
-        if (keyData.isEmpty()) {
-            GUIUtil::showStyledMessageBox(
-                this,
-                QMessageBox::Warning,
-                tr("Address not selected"),
-                tr("Select address from wallet."));
-            return;
-        }
     }
 
     logInfo(tr("Signing commitment (%1)...").arg(source));
@@ -322,10 +357,8 @@ void CorporatePage::onSignCommitment()
         signerDraftEdit_->toPlainText(),
         source,
         keyData,
-        broadcastCheck_->isChecked());
-    if (source == "manual" && manualKeyEdit_) {
-        manualKeyEdit_->clear();
-    }
+        broadcastCheck_->isChecked(),
+        walletPassword);
 }
 
 // ============================================================================
@@ -334,6 +367,9 @@ void CorporatePage::onSignCommitment()
 
 void CorporatePage::handleCommitmentReady(const QString& commitmentHex, const QString& commitmentHash, const QString& broadcastTxid)
 {
+    if (!commitmentInProgress_) {
+        return;
+    }
     setCommitmentInProgress(false);
 
     QString txid = broadcastTxid.isEmpty() ? commitmentHash : broadcastTxid;

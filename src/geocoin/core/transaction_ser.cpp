@@ -136,7 +136,10 @@ bytes Transaction::serialize() const {
 }
 
 void Transaction::append_witness(bytes& data) const {
-    const size_t witness_count = std::max(witnesses.size(), inputs.size());
+    if (witnesses.size() > inputs.size()) {
+        throw std::invalid_argument("Witness count exceeds input count");
+    }
+    const size_t witness_count = inputs.size();
     const TxWitness empty_witness;
 
     data.push_back(witness_version);

@@ -38,12 +38,20 @@
 #include <QCoreApplication>
 #include <QIcon>
 #include <QProcessEnvironment>
+#ifndef _WIN32
+#include <QSocketNotifier>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+#include <atomic>
+#include <cerrno>
 #include <memory>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <string>
+#include <utility>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -56,8 +64,11 @@ Q_IMPORT_PLUGIN(QOffscreenIntegrationPlugin)
 Q_IMPORT_PLUGIN(QICOPlugin)
 #endif
 
-// Global pointer for signal handler
-static GeoCoinApplication* g_app = nullptr;
+// Async-signal-safe shutdown signaling primitives
+static volatile std::sig_atomic_t g_shutdownRequested = 0;
+#ifndef _WIN32
+static std::atomic<int> g_shutdownPipeWriteFd{-1};
+#endif
 
 namespace {
 QPalette createGeoCoinLightPalette()
@@ -288,16 +299,148 @@ static void writeSmokeTrace(bool enabled, const QString& message)
 }
 
 
-// Signal handler for Ctrl+C (SIGINT) and SIGTERM
-static void handleShutdownSignal(int sig)
+// Signal handler for Ctrl+C (SIGINT) and SIGTERM (strictly async-signal-safe)
+static void handleShutdownSignal(int)
 {
-    if (g_app) {
-        // Request shutdown asynchronously from signal handler using lambda
-        QMetaObject::invokeMethod(g_app, [=]() {
-            g_app->requestShutdown();
-        }, Qt::QueuedConnection);
+#ifndef _WIN32
+    const int savedErrno = errno;
+    const int fd = g_shutdownPipeWriteFd.load(std::memory_order_relaxed);
+    if (fd >= 0) {
+        const char byte = 1;
+        const ssize_t written = ::write(fd, &byte, 1);
+        (void)written;
+    } else {
+        g_shutdownRequested = 1;
     }
+    errno = savedErrno;
+#else
+    g_shutdownRequested = 1;
+#endif
 }
+
+namespace {
+#ifndef _WIN32
+bool configureShutdownPipeFd(int fd)
+{
+    const int fdFlags = ::fcntl(fd, F_GETFD);
+    if (fdFlags < 0 || ::fcntl(fd, F_SETFD, fdFlags | FD_CLOEXEC) != 0) {
+        return false;
+    }
+    const int flFlags = ::fcntl(fd, F_GETFL);
+    if (flFlags < 0 || ::fcntl(fd, F_SETFL, flFlags | O_NONBLOCK) != 0) {
+        return false;
+    }
+    return true;
+}
+#endif
+
+class ShutdownSignalGuard final
+{
+public:
+    explicit ShutdownSignalGuard(GeoCoinApplication& app)
+    {
+        g_shutdownRequested = 0;
+        bool useTimerFallback = true;
+#ifndef _WIN32
+        int fds[2] = {-1, -1};
+        if (::pipe(fds) == 0) {
+            if (configureShutdownPipeFd(fds[0]) && configureShutdownPipeFd(fds[1])) {
+                readFd_ = fds[0];
+                writeFd_ = fds[1];
+                g_shutdownPipeWriteFd.store(writeFd_, std::memory_order_release);
+                notifier_ = new QSocketNotifier(readFd_, QSocketNotifier::Read, &app);
+                QObject::connect(notifier_, &QSocketNotifier::activated, &app, [this, &app]() {
+                    if (readFd_ >= 0) {
+                        char buf[64];
+                        while (::read(readFd_, buf, sizeof(buf)) > 0) {
+                        }
+                    }
+                    if (notifier_) {
+                        notifier_->setEnabled(false);
+                    }
+                    app.requestShutdown();
+                });
+                useTimerFallback = false;
+            } else {
+                ::close(fds[0]);
+                ::close(fds[1]);
+            }
+        }
+#endif
+        if (useTimerFallback) {
+            pollTimer_ = new QTimer(&app);
+            pollTimer_->setInterval(100);
+            QObject::connect(pollTimer_, &QTimer::timeout, &app, [this, &app]() {
+                if (g_shutdownRequested != 0) {
+                    g_shutdownRequested = 0;
+                    if (pollTimer_) {
+                        pollTimer_->stop();
+                    }
+                    app.requestShutdown();
+                }
+            });
+            pollTimer_->start();
+        }
+
+#ifndef _WIN32
+        struct sigaction sa{};
+        sa.sa_handler = handleShutdownSignal;
+        sigemptyset(&sa.sa_mask);
+        sa.sa_flags = SA_RESTART;
+        ::sigaction(SIGINT, &sa, nullptr);
+        ::sigaction(SIGTERM, &sa, nullptr);
+#else
+        std::signal(SIGINT, handleShutdownSignal);
+        std::signal(SIGTERM, handleShutdownSignal);
+#endif
+    }
+
+    ~ShutdownSignalGuard()
+    {
+#ifndef _WIN32
+        struct sigaction sa{};
+        sa.sa_handler = SIG_DFL;
+        sigemptyset(&sa.sa_mask);
+        ::sigaction(SIGINT, &sa, nullptr);
+        ::sigaction(SIGTERM, &sa, nullptr);
+        g_shutdownPipeWriteFd.exchange(-1, std::memory_order_acq_rel);
+        if (notifier_) {
+            notifier_->setEnabled(false);
+            delete notifier_;
+            notifier_ = nullptr;
+        }
+        if (readFd_ >= 0) {
+            ::close(readFd_);
+            readFd_ = -1;
+        }
+        if (writeFd_ >= 0) {
+            ::close(writeFd_);
+            writeFd_ = -1;
+        }
+#else
+        std::signal(SIGINT, SIG_DFL);
+        std::signal(SIGTERM, SIG_DFL);
+#endif
+        if (pollTimer_) {
+            pollTimer_->stop();
+            delete pollTimer_;
+            pollTimer_ = nullptr;
+        }
+        g_shutdownRequested = 0;
+    }
+
+    ShutdownSignalGuard(const ShutdownSignalGuard&) = delete;
+    ShutdownSignalGuard& operator=(const ShutdownSignalGuard&) = delete;
+
+private:
+#ifndef _WIN32
+    int readFd_ = -1;
+    int writeFd_ = -1;
+    QPointer<QSocketNotifier> notifier_;
+#endif
+    QPointer<QTimer> pollTimer_;
+};
+} // namespace
 
 int main(int argc, char *argv[])
 {
@@ -359,8 +502,8 @@ int main(int argc, char *argv[])
 
     // Создаем приложение и запускаем основной GUI-цикл.
     GeoCoinApplication app(argc, argv);
+    ShutdownSignalGuard shutdownSignalGuard(app);
     writeEarlySmokeTrace(earlySmokeTest, "after QApplication");
-    g_app = &app;
 #ifndef GEOCOIN_NATIVE_MACOS
 #ifndef _WIN32
     app.installEventFilter(new LightFileDialogThemeFilter(&app));
@@ -373,10 +516,6 @@ int main(int argc, char *argv[])
     QString selectedNetwork = QStringLiteral("degree");
     quint16 selectedP2pPort = 0;
     QString activationManifest;
-
-    // Setup signal handlers for graceful shutdown
-    std::signal(SIGINT, handleShutdownSignal);   // Ctrl+C
-    std::signal(SIGTERM, handleShutdownSignal);  // kill command
 
     // Parse command line arguments
     QStringList args = app.arguments();
@@ -546,7 +685,7 @@ int main(int argc, char *argv[])
     app.setP2pPort(selectedP2pPort);
     app.setActivationManifestPath(activationManifest);
     QString startupWalletPassword = qEnvironmentVariable("GEOCOIN_QT_WALLET_PASSWORD");
-    app.setStartupWalletPassword(startupWalletPassword);
+    app.setStartupWalletPassword(std::move(startupWalletPassword));
     GUIUtil::cleanseQString(startupWalletPassword);
 
     app.setDataDirectory(dataDir);

@@ -123,6 +123,9 @@ private:
 };
 
 inline bool is_regular_nonreparse_file(HANDLE handle, uint64_t* size = nullptr) noexcept {
+    if (::GetFileType(handle) != FILE_TYPE_DISK) {
+        return false;
+    }
     BY_HANDLE_FILE_INFORMATION info{};
     if (!::GetFileInformationByHandle(handle, &info) ||
         (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) {
@@ -133,6 +136,120 @@ inline bool is_regular_nonreparse_file(HANDLE handle, uint64_t* size = nullptr) 
             static_cast<uint64_t>(info.nFileSizeLow);
     }
     return true;
+}
+
+inline bool is_file_private_to_current_user(HANDLE handle) noexcept {
+    try {
+        HANDLE raw_token = nullptr;
+        if (!::OpenProcessToken(::GetCurrentProcess(), TOKEN_QUERY, &raw_token)) {
+            return false;
+        }
+        ScopedWindowsHandle token(raw_token);
+
+        DWORD required = 0;
+        (void)::GetTokenInformation(token.get(), TokenUser, nullptr, 0, &required);
+        if (required == 0) {
+            return false;
+        }
+        std::vector<unsigned char> token_user(required);
+        if (!::GetTokenInformation(token.get(), TokenUser, token_user.data(), required, &required)) {
+            return false;
+        }
+        const PSID current_user_sid = reinterpret_cast<TOKEN_USER*>(token_user.data())->User.Sid;
+        if (current_user_sid == nullptr || !::IsValidSid(current_user_sid)) {
+            return false;
+        }
+
+        std::vector<unsigned char> token_owner;
+        PSID current_owner_sid = nullptr;
+        DWORD owner_required = 0;
+        (void)::GetTokenInformation(token.get(), TokenOwner, nullptr, 0, &owner_required);
+        if (owner_required >= static_cast<DWORD>(sizeof(TOKEN_OWNER))) {
+            token_owner.resize(owner_required);
+            if (::GetTokenInformation(
+                    token.get(),
+                    TokenOwner,
+                    token_owner.data(),
+                    owner_required,
+                    &owner_required) &&
+                owner_required >= static_cast<DWORD>(sizeof(TOKEN_OWNER))) {
+                current_owner_sid = reinterpret_cast<TOKEN_OWNER*>(token_owner.data())->Owner;
+            }
+        }
+
+        PSID owner_sid = nullptr;
+        PACL dacl = nullptr;
+        PSECURITY_DESCRIPTOR sd = nullptr;
+        if (::GetSecurityInfo(
+                handle,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &owner_sid,
+                nullptr,
+                &dacl,
+                nullptr,
+                &sd) != ERROR_SUCCESS) {
+            return false;
+        }
+        struct ScopedLocalFree {
+            PSECURITY_DESCRIPTOR ptr = nullptr;
+            ~ScopedLocalFree() {
+                if (ptr != nullptr) {
+                    (void)::LocalFree(ptr);
+                }
+            }
+        } sd_guard{sd};
+
+        const bool owner_allowed =
+            owner_sid != nullptr && ::IsValidSid(owner_sid) &&
+            (::EqualSid(owner_sid, current_user_sid) ||
+             (current_owner_sid != nullptr && ::IsValidSid(current_owner_sid) &&
+              ::EqualSid(owner_sid, current_owner_sid)));
+        if (!owner_allowed || dacl == nullptr) {
+            return false;
+        }
+
+        ACL_SIZE_INFORMATION acl_info{};
+        if (!::GetAclInformation(dacl, &acl_info, sizeof(acl_info), AclSizeInformation)) {
+            return false;
+        }
+
+        for (DWORD i = 0; i < acl_info.AceCount; ++i) {
+            LPVOID raw_ace = nullptr;
+            if (!::GetAce(dacl, i, &raw_ace) || raw_ace == nullptr) {
+                return false;
+            }
+            const auto* header = static_cast<const ACE_HEADER*>(raw_ace);
+            if ((header->AceFlags & INHERIT_ONLY_ACE) != 0) {
+                continue;
+            }
+            if (header->AceType == ACCESS_DENIED_ACE_TYPE
+#ifdef ACCESS_DENIED_OBJECT_ACE_TYPE
+                || header->AceType == ACCESS_DENIED_OBJECT_ACE_TYPE
+#endif
+#ifdef ACCESS_DENIED_CALLBACK_ACE_TYPE
+                || header->AceType == ACCESS_DENIED_CALLBACK_ACE_TYPE
+#endif
+#ifdef ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE
+                || header->AceType == ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE
+#endif
+            ) {
+                continue;
+            }
+            if (header->AceType == ACCESS_ALLOWED_ACE_TYPE) {
+                const auto* allow_ace = static_cast<const ACCESS_ALLOWED_ACE*>(raw_ace);
+                const PSID ace_sid = reinterpret_cast<PSID>(const_cast<DWORD*>(&allow_ace->SidStart));
+                if (!::IsValidSid(ace_sid) || !::EqualSid(ace_sid, current_user_sid)) {
+                    return false;
+                }
+                continue;
+            }
+            return false;
+        }
+        return true;
+    } catch (...) {
+        return false;
+    }
 }
 
 inline bool restrict_file_to_current_user(HANDLE handle) noexcept {

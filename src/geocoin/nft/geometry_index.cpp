@@ -19,25 +19,64 @@ std::optional<std::set<uint32_t>> tiles(const std::vector<coordinates::Geographi
     return result;
 }
 }
-void GeometryIndex::insert(const Hash256& id, const coordinates::Geometry& geometry) {
-    erase(id);
-    const auto selected = tiles(coordinates::geometry_boxes(geometry));
-    auto& memberships = memberships_[id];
-    if (!selected) { global_.insert(id); return; }
-    for (const auto cell : *selected) { cells_[cell].insert(id); memberships.push_back(cell); }
+void GeometryIndex::Grid::insert_tiles(
+    const Hash256& id,
+    const std::optional<std::set<uint32_t>>& selected
+) {
+    if (!selected) {
+        global.insert(id);
+        return;
+    }
+    if (selected->empty()) {
+        return;
+    }
+    std::vector<uint32_t> list;
+    list.reserve(selected->size());
+    for (const auto cell : *selected) {
+        cells[cell].insert(id);
+        list.push_back(cell);
+    }
+    memberships.emplace(id, std::move(list));
 }
-void GeometryIndex::erase(const Hash256& id) {
-    if (const auto it = memberships_.find(id); it != memberships_.end()) {
+void GeometryIndex::Grid::erase(const Hash256& id) {
+    if (const auto it = memberships.find(id); it != memberships.end()) {
         for (const auto cell : it->second) {
-            auto entry = cells_.find(cell);
-            if (entry != cells_.end()) {
+            auto entry = cells.find(cell);
+            if (entry != cells.end()) {
                 entry->second.erase(id);
-                if (entry->second.empty()) cells_.erase(entry);
+                if (entry->second.empty()) cells.erase(entry);
             }
         }
-        memberships_.erase(it);
+        memberships.erase(it);
     }
-    global_.erase(id);
+    global.erase(id);
+}
+std::set<Hash256> GeometryIndex::Grid::candidates(
+    const std::optional<std::set<uint32_t>>& selected
+) const {
+    auto result = global;
+    if (!selected) {
+        for (const auto& [id, membership] : memberships) result.insert(id);
+    } else {
+        for (const auto cell : *selected) {
+            if (const auto it = cells.find(cell); it != cells.end()) {
+                result.insert(it->second.begin(), it->second.end());
+            }
+        }
+    }
+    return result;
+}
+void GeometryIndex::insert(const Hash256& id, const coordinates::Geometry& geometry, bool cadastral) {
+    erase(id);
+    const auto selected = tiles(coordinates::geometry_boxes(geometry));
+    all_.insert_tiles(id, selected);
+    if (cadastral) {
+        cadastral_.insert_tiles(id, selected);
+    }
+}
+void GeometryIndex::erase(const Hash256& id) {
+    all_.erase(id);
+    cadastral_.erase(id);
     std::lock_guard lock(cache_mutex_);
     if (const auto it = cache_.find(id); it != cache_.end()) {
         cache_bytes_ -= it->second.bytes;
@@ -46,15 +85,10 @@ void GeometryIndex::erase(const Hash256& id) {
     }
 }
 std::set<Hash256> GeometryIndex::candidates(const std::vector<coordinates::GeographicBox>& boxes) const {
-    auto result = global_;
-    const auto selected = tiles(boxes);
-    if (!selected) {
-        for (const auto& [id, membership] : memberships_) result.insert(id);
-    } else {
-        for (const auto cell : *selected)
-            if (const auto it = cells_.find(cell); it != cells_.end()) result.insert(it->second.begin(), it->second.end());
-    }
-    return result;
+    return all_.candidates(tiles(boxes));
+}
+std::set<Hash256> GeometryIndex::cadastral_candidates(const std::vector<coordinates::GeographicBox>& boxes) const {
+    return cadastral_.candidates(tiles(boxes));
 }
 std::shared_ptr<const coordinates::PreparedGeometry> GeometryIndex::prepare(
     const Hash256& id, const coordinates::Geometry& geometry) const {

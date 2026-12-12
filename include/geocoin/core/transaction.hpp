@@ -153,6 +153,25 @@ inline bool is_known_transaction_type(TransactionType type) {
     }
 }
 
+constexpr bool transaction_requires_input_witness(TransactionType type) {
+    switch (type) {
+        case TransactionType::STANDARD:
+        case TransactionType::NFT_CREATE:
+        case TransactionType::NFT_TRANSFER:
+        case TransactionType::NFT_BURN:
+        case TransactionType::CADASTRAL_DOC:
+        case TransactionType::CARD_PROGRAM_DEFINE:
+        case TransactionType::CARD_ISSUE:
+        case TransactionType::CARD_UPDATE_STATUS:
+        case TransactionType::CARD_UPDATE_POLICY:
+        case TransactionType::LOCK_DEPOSIT:
+        case TransactionType::TOP_UP_SIDECHAIN_DEPOSIT:
+            return true;
+        default:
+            return false;
+    }
+}
+
 enum class SidechainKind : uint8_t {
     FINANCIAL = 0,
     ACCOUNTING = 1,
@@ -406,6 +425,7 @@ public:
      */
     Hash256 get_hash() const;
     static Hash256 canonical_hash_from_serialized(const bytes& data);
+    Hash256 get_input_signature_message_hash() const;
 
     /**
      * @brief Подписание всех входов одним ключом
@@ -416,6 +436,8 @@ public:
     /**
      * @brief Подписание конкретного входа
      */
+    bool try_sign_input(size_t input_index, const bytes& private_key);
+    bool try_sign_input(size_t input_index, const crypto::falcon512::ExpandedKeyPair& keypair);
     void sign_input(size_t input_index, const bytes& private_key);
     void sign_input(size_t input_index, const crypto::falcon512::ExpandedKeyPair& keypair);
 

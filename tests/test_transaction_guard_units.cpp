@@ -1,5 +1,7 @@
 #include "geocoin/consensus/consensus.hpp"
+#include "geocoin/core/merkle.hpp"
 #include "geocoin/core/transaction.hpp"
+#include "geocoin/crypto/falcon512.hpp"
 #include "geocoin/crypto/geo_area.hpp"
 #include "geocoin/crypto/ioke_sha256.h"
 #include "geocoin/crypto/signatures.hpp"
@@ -793,11 +795,23 @@ void test_deserialize_structured_roundtrips()
         data.resize(data.size() - 4);
         data.push_back(geocoin::consensus::params::WITNESS_FORMAT_VERSION_CURRENT);
         append_varint(data, 0);
-        const auto parsed = deserialize_ok(data);
-        expect(parsed.sidechain_fraud_checkpoint_index_a == 0xffff,
-               "legacy slash checkpoint index a defaults to single-tx reference");
-        expect(parsed.sidechain_fraud_checkpoint_index_b == 0xffff,
-               "legacy slash checkpoint index b defaults to single-tx reference");
+        expect_throws(
+            [&]() {
+                size_t offset = 0;
+                (void)geocoin::core::Transaction::deserialize(data, offset);
+            },
+            "truncated SLASH_DEPOSIT missing 4-byte fraud checkpoint indices throws"
+        );
+
+        geocoin::bytes truncated_raw = tx.serialize_without_witness();
+        truncated_raw.resize(truncated_raw.size() - 4);
+        expect_throws(
+            [&]() {
+                size_t offset = 0;
+                (void)geocoin::core::Transaction::deserialize(truncated_raw, offset);
+            },
+            "SLASH_DEPOSIT truncated immediately after fraud checkpoint hashes throws"
+        );
     }
     {
         const auto parsed = deserialize_ok(make_sidechain_transaction(TransactionType::LOCK_DEPOSIT).serialize());
@@ -1493,21 +1507,84 @@ void test_hash_constructor_and_typed_signature_guards()
     );
     expect(!changed_spend.verify(), "sidechain spend rejects an empty expected signer");
 
-    const geocoin::bytes foundation_key = make_key(0xac);
+    const geocoin::bytes foundation_key = make_key(0x65);
+    const geocoin::bytes foundation_key2 = make_key(0x66);
+    const geocoin::bytes non_participant_key = make_key(0xac);
     Transaction foundation = make_foundation_update_transaction();
     foundation.foundation_signatures.clear();
     expect(!foundation.verify(), "foundation update rejects an empty signature set early");
-    foundation.foundation_signatures.push_back(sign_payload(
-        geocoin::core::build_foundation_update_payload_for_signing(foundation),
-        foundation_key
-    ));
-    expect(foundation.verify(), "foundation update accepts a well-formed recovered signature");
+    const auto foundation_payload = geocoin::core::build_foundation_update_payload_for_signing(foundation);
+    const auto participant_sig1 = sign_payload(foundation_payload, foundation_key);
+    const auto participant_sig2 = sign_payload(foundation_payload, foundation_key2);
+    const auto outsider_sig = sign_payload(foundation_payload, non_participant_key);
+    foundation.foundation_signatures.push_back(participant_sig1);
+    expect(foundation.verify(), "foundation update accepts a valid participant signature meeting quorum");
     auto changed_foundation = foundation;
     changed_foundation.foundation_new_address = address_from_seed(0xad);
     expect(!changed_foundation.verify(), "foundation signature binds the new configuration");
     changed_foundation = foundation;
     changed_foundation.foundation_signatures = {geocoin::Signature{0x01, 0x02}};
     expect(!changed_foundation.verify(), "foundation update rejects a malformed signature");
+
+    // F-CORE-03: foundation participant membership, duplicate signer, quorum, and pre-6000 compat.
+    {
+        auto outsider_only = foundation;
+        outsider_only.foundation_signatures = {outsider_sig};
+        expect(!outsider_only.verify(true), "foundation update rejects non-participant signer (strict)");
+        expect(!outsider_only.verify(false), "foundation update rejects non-participant signer without quorum (legacy)");
+
+        auto mixed_outsider = foundation;
+        mixed_outsider.foundation_signatures = {participant_sig1, outsider_sig};
+        expect(!mixed_outsider.verify(true), "foundation update rejects extra non-participant signature in strict mode");
+        expect(mixed_outsider.verify(false), "foundation update ignores extra non-participant signature in pre-6000 mode");
+
+        auto dup_signer = foundation;
+        dup_signer.foundation_signatures = {participant_sig1, participant_sig1};
+        expect(!dup_signer.verify(true), "foundation update rejects duplicate signer in strict mode");
+        expect(dup_signer.verify(false), "foundation update ignores duplicate signer when quorum already met in pre-6000 mode");
+
+        auto dup_insufficient = foundation;
+        dup_insufficient.foundation_m = 2;
+        const auto payload_m2 = geocoin::core::build_foundation_update_payload_for_signing(dup_insufficient);
+        const auto sig1_m2 = sign_payload(payload_m2, foundation_key);
+        const auto sig2_m2 = sign_payload(payload_m2, foundation_key2);
+        dup_insufficient.foundation_signatures = {sig1_m2, sig1_m2};
+        expect(!dup_insufficient.verify(true), "foundation update rejects duplicate signer failing 2-of-2 quorum (strict)");
+        expect(!dup_insufficient.verify(false), "foundation update rejects duplicate signer failing 2-of-2 quorum (legacy)");
+        dup_insufficient.foundation_signatures = {sig1_m2, sig2_m2};
+        expect(dup_insufficient.verify(true), "foundation update accepts 2 distinct participant signatures for 2-of-2");
+
+        auto bad_mn = foundation;
+        bad_mn.foundation_m = 0;
+        expect(!bad_mn.verify(true), "foundation update rejects m == 0");
+        bad_mn = foundation;
+        bad_mn.foundation_m = 3;
+        expect(!bad_mn.verify(true), "foundation update rejects m > n");
+        bad_mn = foundation;
+        bad_mn.foundation_participants.pop_back();
+        expect(!bad_mn.verify(true), "foundation update rejects participants.size() != n");
+    }
+
+    // F-CORE-03: non-STANDARD tx with null coinbase outpoint is NOT coinbase, and still gets bad-cb-type.
+    {
+        Transaction fake_cb;
+        fake_cb.version = 2;
+        fake_cb.type = TransactionType::CADASTRAL_DOC;
+        fake_cb.timestamp = 1700000000;
+        fake_cb.cadastral_doc_hash = hash_from_seed(0x90);
+        fake_cb.cadastral_nft_id = hash_from_seed(0x91);
+        geocoin::core::TxInput null_in;
+        null_in.prev_tx_hash = geocoin::Hash256{};
+        null_in.vout = 0xFFFFFFFFu;
+        fake_cb.inputs.push_back(null_in);
+        expect(!fake_cb.is_coinbase(), "non-STANDARD null-outpoint transaction is not coinbase");
+        expect(!fake_cb.verify(), "non-STANDARD null-outpoint transaction cannot bypass verify()");
+        expect(!fake_cb.verify_input(0), "non-STANDARD null-outpoint transaction cannot bypass verify_input()");
+        geocoin::consensus::ValidationState cb_state;
+        expect(!geocoin::consensus::check_transaction(fake_cb, cb_state) &&
+                   cb_state.get_reject_reason() == "bad-cb-type",
+               "consensus::check_transaction preserves bad-cb-type for non-STANDARD null-outpoint tx");
+    }
 
     const geocoin::bytes angle_key = make_key(0xae);
     const geocoin::Address angle_signer = address_from_seed(0xae);
@@ -1550,6 +1627,34 @@ void test_hash_constructor_and_typed_signature_guards()
         address_from_seed(0xaf), hash_from_seed(0xb0), angle_key, angle_signer, "degree"
     );
     expect(constructed_angle.verify(), "constructed angle commitment signature verifies");
+
+    // F-CORE-03: verify_angle_commitment_transaction checks inputs.size() == 1 and recovered == signer_address.
+    {
+        Transaction wrong_signer_angle = constructed_angle;
+        wrong_signer_angle.signer_address = address_from_seed(0xb1);
+        const geocoin::Hash256 new_msg = wrong_signer_angle.get_angle_commitment_message_hash();
+        wrong_signer_angle.inputs[0].prev_tx_hash = new_msg;
+        // Signed by angle_key (0xae), while signer_address claims 0xb1!
+        wrong_signer_angle.inputs[0].signature = geocoin::crypto::sign_angle_commitment(new_msg, angle_key);
+        expect(!wrong_signer_angle.verify(),
+               "angle commitment rejects valid signature from key that does not match signer_address");
+
+        Transaction empty_signer_angle = constructed_angle;
+        empty_signer_angle.signer_address = geocoin::Address();
+        const geocoin::Hash256 empty_msg = empty_signer_angle.get_angle_commitment_message_hash();
+        empty_signer_angle.inputs[0].prev_tx_hash = empty_msg;
+        empty_signer_angle.inputs[0].signature = geocoin::crypto::sign_angle_commitment(empty_msg, angle_key);
+        expect(!empty_signer_angle.verify(),
+               "angle commitment rejects empty signer_address");
+
+        Transaction extra_input_angle = constructed_angle;
+        extra_input_angle.inputs.push_back(make_input(0xb9));
+        const geocoin::Hash256 extra_msg = extra_input_angle.get_angle_commitment_message_hash();
+        extra_input_angle.inputs[0].prev_tx_hash = extra_msg;
+        extra_input_angle.inputs[0].signature = geocoin::crypto::sign_angle_commitment(extra_msg, angle_key);
+        expect(!extra_input_angle.verify(),
+               "angle commitment rejects transactions with more than 1 input");
+    }
     expect(
         constructed_angle.inputs.size() == 1 &&
         constructed_angle.inputs.front().prev_tx_hash ==
@@ -2442,6 +2547,122 @@ void test_delegation_limits_are_consensus_bounded()
     }
 }
 
+void test_merkle_and_cross_layer_helpers()
+{
+    using geocoin::core::Transaction;
+    using geocoin::core::TransactionType;
+
+    // F-CORE-04: verify_merkle_path must require current_index == 0 after walking the path.
+    {
+        const geocoin::Hash256 h0 = hash_from_seed(0x01);
+        const geocoin::Hash256 h1 = hash_from_seed(0x02);
+        const geocoin::Hash256 h2 = hash_from_seed(0x03);
+        const std::vector<geocoin::Hash256> single{h0};
+        const geocoin::Hash256 single_root = geocoin::core::compute_merkle_root(single);
+        const auto empty_path = geocoin::core::compute_merkle_path(single, 0);
+        expect(geocoin::core::verify_merkle_path(h0, empty_path, single_root, 0),
+               "single-leaf merkle proof verifies at index 0");
+        expect(!geocoin::core::verify_merkle_path(h0, empty_path, single_root, 1),
+               "single-leaf merkle proof rejects out-of-range index 1");
+        expect(!geocoin::core::verify_merkle_path(h0, empty_path, single_root, (std::numeric_limits<size_t>::max)()),
+               "single-leaf merkle proof rejects SIZE_MAX index");
+
+        const std::vector<geocoin::Hash256> pair{h0, h1};
+        const geocoin::Hash256 pair_root = geocoin::core::compute_merkle_root(pair);
+        const auto p0 = geocoin::core::compute_merkle_path(pair, 0);
+        const auto p1 = geocoin::core::compute_merkle_path(pair, 1);
+        expect(geocoin::core::verify_merkle_path(h0, p0, pair_root, 0), "2-leaf merkle proof index 0");
+        expect(geocoin::core::verify_merkle_path(h1, p1, pair_root, 1), "2-leaf merkle proof index 1");
+        expect(!geocoin::core::verify_merkle_path(h0, p0, pair_root, 2),
+               "2-leaf merkle proof rejects aliased out-of-range index 2");
+        expect(!geocoin::core::verify_merkle_path(h1, p1, pair_root, 3),
+               "2-leaf merkle proof rejects aliased out-of-range index 3");
+
+        const std::vector<geocoin::Hash256> trio{h0, h1, h2};
+        const geocoin::Hash256 trio_root = geocoin::core::compute_merkle_root(trio);
+        for (size_t i = 0; i < trio.size(); ++i) {
+            const auto path = geocoin::core::compute_merkle_path(trio, i);
+            expect(geocoin::core::verify_merkle_path(trio[i], path, trio_root, i),
+                   "3-leaf merkle proof verifies at exact index");
+            expect(!geocoin::core::verify_merkle_path(trio[i], path, trio_root, i + (size_t{1} << path.size())),
+                   "3-leaf merkle proof rejects aliased high-bit index");
+        }
+    }
+
+    // F-STATE-13: transaction_requires_input_witness covers exactly the 11 UTXO-witness types.
+    {
+        for (const auto t : {
+                 TransactionType::STANDARD,
+                 TransactionType::NFT_CREATE,
+                 TransactionType::NFT_TRANSFER,
+                 TransactionType::NFT_BURN,
+                 TransactionType::CADASTRAL_DOC,
+                 TransactionType::CARD_PROGRAM_DEFINE,
+                 TransactionType::CARD_ISSUE,
+                 TransactionType::CARD_UPDATE_STATUS,
+                 TransactionType::CARD_UPDATE_POLICY,
+                 TransactionType::LOCK_DEPOSIT,
+                 TransactionType::TOP_UP_SIDECHAIN_DEPOSIT}) {
+            expect(geocoin::core::transaction_requires_input_witness(t),
+                   "witness-bearing transaction type requires input witness");
+        }
+        for (const auto t : {
+                 TransactionType::ANGLE_COMMITMENT,
+                 TransactionType::MULTISIG_SPEND,
+                 TransactionType::DELEGATION_PROOF,
+                 TransactionType::REVOKE_DELEGATION,
+                 TransactionType::SPEND_DEPOSIT,
+                 TransactionType::UNLOCK_DEPOSIT,
+                 TransactionType::ISSUE_SIDECHAIN,
+                 TransactionType::MINT_SIDECHAIN,
+                 TransactionType::REDEEM_SIDECHAIN,
+                 TransactionType::UPDATE_FOUNDATION_ADDRESS,
+                 TransactionType::SIDECHAIN_CHECKPOINT,
+                 TransactionType::UPDATE_SIDECHAIN_COMMITTEE,
+                 TransactionType::SLASH_DEPOSIT,
+                 TransactionType::BATCH_SIDECHAIN_CHECKPOINT,
+                 TransactionType::INTEREST_DISTRIBUTION,
+                 TransactionType::DECOMMISSION_SIDECHAIN,
+                 TransactionType::REGISTER_ACCOUNTING_SIDECHAIN}) {
+            expect(!geocoin::core::transaction_requires_input_witness(t),
+                   "non-witness transaction type does not require input witness");
+        }
+    }
+
+    // F-TOOLS-01 & F-TOOLS-11: get_input_signature_message_hash() and try_sign_input().
+    {
+        Transaction tx = make_standard_tx();
+        const geocoin::Hash256 preimage_before = tx.get_input_signature_message_hash();
+        expect(!tx.try_sign_input(5, make_key(0xe1)), "try_sign_input fails on out-of-range index");
+        expect(!tx.try_sign_input(0, geocoin::bytes{1, 2, 3}), "try_sign_input fails on short key");
+
+        geocoin::crypto::falcon512::ExpandedKeyPair empty_kp;
+        expect(!tx.try_sign_input(0, empty_kp), "try_sign_input fails on invalid ExpandedKeyPair");
+
+        expect(tx.try_sign_input(0, make_key(0xe1)), "try_sign_input succeeds with valid seed32");
+        expect(tx.verify_input(0), "input signed via try_sign_input(seed) verifies");
+        expect(tx.get_input_signature_message_hash() == preimage_before,
+               "get_input_signature_message_hash is invariant to input.signature_hash");
+
+        geocoin::crypto::falcon512::ExpandedKeyPair kp;
+        expect(geocoin::crypto::falcon512::expand_keypair_from_seed32(make_key(0xe2), kp),
+               "expand keypair for try_sign_input");
+        expect(tx.try_sign_input(0, kp), "try_sign_input succeeds with valid ExpandedKeyPair");
+        expect(tx.verify_input(0), "input signed via try_sign_input(ExpandedKeyPair) verifies");
+        expect(geocoin::crypto::verify_transaction_input_detached(
+                   tx.get_input_signature_message_hash(),
+                   0,
+                   tx.witnesses[0].public_key,
+                   tx.witnesses[0].signature),
+               "detached verification with get_input_signature_message_hash succeeds");
+
+        Transaction multisig_tx = make_standard_tx();
+        multisig_tx.type = TransactionType::MULTISIG_SPEND;
+        expect(!multisig_tx.try_sign_input(0, kp),
+               "try_sign_input returns false for multisig-family transaction types");
+    }
+}
+
 } // namespace
 
 int main()
@@ -2457,6 +2678,7 @@ int main()
         test_hash_constructor_and_typed_signature_guards();
         test_consensus_typed_transaction_guards();
         test_delegation_limits_are_consensus_bounded();
+        test_merkle_and_cross_layer_helpers();
         std::cout << "test_transaction_guard_units: ok\n";
         return 0;
     } catch (const std::exception& ex) {

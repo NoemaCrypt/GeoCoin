@@ -409,8 +409,11 @@ bool PeerDiscovery::is_banned(const DiscoveredPeer& info) const {
         return false;
     }
 
-    uint64_t now = current_time();
-    uint64_t ban_until = info.last_seen + ban_time_;
+    const uint64_t now = current_time();
+    const uint64_t max_u64 = (std::numeric_limits<uint64_t>::max)();
+    const uint64_t ban_until = (info.last_seen > max_u64 - ban_time_)
+        ? max_u64
+        : (info.last_seen + ban_time_);
 
     return now < ban_until;
 }
@@ -420,6 +423,10 @@ uint64_t PeerDiscovery::current_time() {
 }
 
 void PeerDiscovery::start_dns_thread(size_t peer_count, bool force) {
+    start_dns_thread([peer_count]() { return peer_count; }, force);
+}
+
+void PeerDiscovery::start_dns_thread(std::function<size_t()> peer_count_provider, bool force) {
     std::lock_guard<std::mutex> lifecycle_lock(dns_lifecycle_mutex_);
     // Останавливаем предыдущий поток если он еще работает
     stop_dns_thread_unlocked();
@@ -427,27 +434,41 @@ void PeerDiscovery::start_dns_thread(size_t peer_count, bool force) {
     // Запускаем новый поток
     dns_thread_running_ = true;
     try {
-        dns_thread_ = std::thread([this, peer_count, force]() {
+        dns_thread_ = std::thread([this, provider = std::move(peer_count_provider), force]() {
             try {
+                auto current_peer_count = [&provider]() -> size_t {
+                    return provider ? provider() : 0;
+                };
+
                 // Как в Bitcoin: только запрашиваем DNS если нужда острая
                 // (addrman.size() > 0 && !forcednsseed) -> ждем 11 секунд и проверяем пиров
-                if (count() > 0 && !force) {
-                    GEO_LOG_INFO("peers", "DNS: Waiting 11 seconds to check if peers are available...");
-
-                    // Ждем 11 секунд (как в Bitcoin)
-                    for (int i = 0; i < 110 && dns_thread_running_; i++) {
-                        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-                    }
-
-                    if (!dns_thread_running_) {
-                        return;  // Поток остановлен
-                    }
-
-                    // Проверяем количество пиров (как в Bitcoin: if (vNodes.size() >= 2))
-                    if (peer_count >= 2) {
-                        GEO_LOG_INFO("peers", "P2P peers available (" << peer_count << "). Skipped DNS seeding.");
+                if (!force) {
+                    const size_t initial_peers = current_peer_count();
+                    if (initial_peers >= 2) {
+                        GEO_LOG_INFO("peers", "P2P peers available (" << initial_peers << "). Skipped DNS seeding.");
                         dns_thread_running_ = false;
                         return;
+                    }
+
+                    if (count() > 0) {
+                        GEO_LOG_INFO("peers", "DNS: Waiting 11 seconds to check if peers are available...");
+
+                        // Ждем 11 секунд (как в Bitcoin)
+                        for (int i = 0; i < 110 && dns_thread_running_; i++) {
+                            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                        }
+
+                        if (!dns_thread_running_) {
+                            return;  // Поток остановлен
+                        }
+
+                        // Проверяем актуальное количество пиров (как в Bitcoin: if (vNodes.size() >= 2))
+                        const size_t live_peers = current_peer_count();
+                        if (live_peers >= 2) {
+                            GEO_LOG_INFO("peers", "P2P peers available (" << live_peers << "). Skipped DNS seeding.");
+                            dns_thread_running_ = false;
+                            return;
+                        }
                     }
                 }
 

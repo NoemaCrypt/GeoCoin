@@ -3,20 +3,27 @@
 #include "geocoin/core/transaction.hpp"
 #include "geocoin/crypto/addresses.hpp"
 #include "geocoin/crypto/challenge_response.hpp"
+#include "geocoin/crypto/encryption.hpp"
 #include "geocoin/crypto/falcon512.hpp"
 #include "geocoin/crypto/geo_area.hpp"
+#include "geocoin/crypto/ml_kem768.hpp"
 #include "geocoin/crypto/signatures.hpp"
 #include "geocoin/network/falcon_auth.hpp"
 #include "geocoin/state/state.hpp"
 #include "geocoin/utils/bytes.hpp"
+#include "geocoin/utils/secure_memory.hpp"
 #include "geocoin/wallet/wallet.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <memory>
+#include <new>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -345,15 +352,186 @@ void test_expanded_keypair_reuse_in_tx_wallet_and_p2p_auth() {
     expect(auth.is_authenticated(verifier), "3-round P2P auth completed with cached ExpandedKeyPair");
 }
 
+void test_concurrent_oqs_init_and_pq_primitives() {
+    // F-CORE-01: Concurrent cold-start Falcon-512 + ML-KEM-768 initialization & execution.
+    std::atomic<int> failures{0};
+    std::vector<std::thread> workers;
+    constexpr int kThreads = 8;
+    for (int t = 0; t < kThreads; ++t) {
+        workers.emplace_back([t, &failures]() {
+            try {
+                if (!crypto::falcon512::available()) {
+                    failures.fetch_add(1, std::memory_order_relaxed);
+                    return;
+                }
+                (void)crypto::falcon512::avx2_enabled();
+                const bytes seed = make_seed(static_cast<uint8_t>(0x90 + t));
+                const Hash256 msg = make_digest(static_cast<uint8_t>(0xA0 + t));
+                crypto::falcon512::ExpandedKeyPair kp;
+                bytes sig;
+                bytes sig_clean;
+                if (!crypto::falcon512::expand_keypair_from_seed32(seed, kp) ||
+                    !crypto::falcon512::sign_digest32_with_expanded(msg, kp, sig) ||
+                    !crypto::falcon512::verify_digest32(msg, kp.public_key, sig) ||
+                    !crypto::falcon512::sign_digest32_clean(msg, kp, sig_clean) ||
+                    !crypto::falcon512::verify_digest32_clean(msg, kp.public_key, sig_clean)) {
+                    failures.fetch_add(1, std::memory_order_relaxed);
+                    return;
+                }
+
+                crypto::ml_kem768::KeyPair kem_kp;
+                bytes ct;
+                secure_bytes ss_enc;
+                secure_bytes ss_dec;
+                if (!crypto::ml_kem768::generate_keypair(kem_kp) ||
+                    !crypto::ml_kem768::encapsulate(kem_kp.public_key, ct, ss_enc) ||
+                    !crypto::ml_kem768::decapsulate(ct, kem_kp.secret_key, ss_dec) ||
+                    ss_enc.size() != ss_dec.size() ||
+                    !std::equal(ss_enc.begin(), ss_enc.end(), ss_dec.begin())) {
+                    failures.fetch_add(1, std::memory_order_relaxed);
+                }
+            } catch (...) {
+                failures.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+    for (auto& w : workers) {
+        w.join();
+    }
+    expect(failures.load(std::memory_order_relaxed) == 0,
+           "F-CORE-01 concurrent Falcon-512 and ML-KEM-768 operations succeed without race");
+}
+
+void test_locked_memory_and_helpers() {
+    // F-CORE-05: secure_allocator overflow guard, slab sub-allocation, sibling survival, oversized path, alignment.
+    {
+        bool threw = false;
+        try {
+            secure_allocator<uint64_t> alloc;
+            (void)alloc.allocate((std::numeric_limits<std::size_t>::max)() / sizeof(uint64_t) + 1);
+        } catch (const std::bad_array_new_length&) {
+            threw = true;
+        }
+        expect(threw, "F-CORE-05 secure_allocator rejects multiplication overflow with bad_array_new_length");
+
+        const auto baseline = utils::locked_memory::pool_stats();
+        {
+            secure_bytes sibling_a(64, 0xAA);
+            {
+                secure_bytes sibling_b(64, 0xBB);
+                const auto during = utils::locked_memory::pool_stats();
+                expect(during.live_pooled_allocations >= baseline.live_pooled_allocations + 2,
+                       "F-CORE-05 sibling keys tracked in locked pool");
+            }
+            const auto after_b = utils::locked_memory::pool_stats();
+            expect(after_b.live_pooled_allocations >= baseline.live_pooled_allocations + 1 &&
+                       after_b.chunk_count >= 1,
+                   "F-CORE-05 freeing sibling_b retains locked chunk for surviving sibling_a");
+            expect(std::all_of(sibling_a.begin(), sibling_a.end(), [](byte b) { return b == 0xAA; }),
+                   "F-CORE-05 surviving sibling_a data remains intact");
+        }
+
+        // Coalescing stress: repeated alloc/free should reuse a single chunk.
+        const auto before_churn = utils::locked_memory::pool_stats();
+        for (int i = 0; i < 200; ++i) {
+            secure_bytes tmp(1281, static_cast<byte>(i & 0xFF));
+            expect(tmp.size() == 1281 && tmp[0] == static_cast<byte>(i & 0xFF),
+                   "F-CORE-05 pooled allocation stores expected bytes");
+        }
+        const auto after_churn = utils::locked_memory::pool_stats();
+        expect(after_churn.chunk_count <= before_churn.chunk_count + 1,
+               "F-CORE-05 free-list coalescing prevents chunk leak across repeated allocations");
+
+        // Oversized (> 32 KiB) dedicated page allocation path.
+        {
+            secure_bytes huge(48 * 1024, 0x5C);
+            const auto stats = utils::locked_memory::pool_stats();
+            expect(stats.live_oversized_allocations >= baseline.live_oversized_allocations + 1,
+                   "F-CORE-05 oversized allocation tracked separately from slab chunks");
+            expect(huge.front() == 0x5C && huge.back() == 0x5C, "F-CORE-05 oversized allocation readable/writable");
+        }
+        expect(utils::locked_memory::pool_stats().live_oversized_allocations == baseline.live_oversized_allocations,
+               "F-CORE-05 oversized allocation released cleanly");
+
+        // Over-aligned type allocation.
+        struct alignas(64) AlignedSecret {
+            uint8_t bytes_data[64];
+        };
+        secure_allocator<AlignedSecret> aligned_alloc;
+        AlignedSecret* aligned_ptr = aligned_alloc.allocate(2);
+        expect(aligned_ptr != nullptr &&
+                   (reinterpret_cast<std::uintptr_t>(aligned_ptr) % 64u) == 0u,
+               "F-CORE-05 secure_allocator honors over-aligned types");
+        aligned_alloc.deallocate(aligned_ptr, 2);
+    }
+
+    // F-TOOLS-01: crypto::unpack_falcon_signature public API.
+    {
+        const bytes seed = make_seed(0xC1);
+        const Hash256 digest = make_digest(0xC2);
+        const Signature packed = crypto::sign_recoverable_message(digest, seed);
+        bytes pub;
+        Signature sig;
+        expect(crypto::unpack_falcon_signature(packed, pub, sig),
+               "F-TOOLS-01 unpack_falcon_signature unpacks valid F512 signature");
+        expect(pub.size() == kFalcon512PublicKeySize && !sig.empty(),
+               "F-TOOLS-01 unpacked pubkey and signature have valid lengths");
+        expect(crypto::falcon512::verify_digest32(digest, pub, sig),
+               "F-TOOLS-01 unpacked components verify against digest");
+
+        Signature bad_magic = packed;
+        bad_magic[0] = 'X';
+        expect(!crypto::unpack_falcon_signature(bad_magic, pub, sig) && pub.empty() && sig.empty(),
+               "F-TOOLS-01 unpack_falcon_signature rejects bad magic and clears outputs");
+        Signature truncated = packed;
+        truncated.pop_back();
+        expect(!crypto::unpack_falcon_signature(truncated, pub, sig),
+               "F-TOOLS-01 unpack_falcon_signature rejects truncated packed signature");
+    }
+
+    // F-WALLET-14: span encrypt_aes256 and secure_bytes decrypt_aes256.
+    {
+        secure_bytes secret(48, 0x7E);
+        bytes cipher;
+        expect(crypto::encrypt_aes256(std::span<const byte>(secret), "pw-test", cipher, 1000),
+               "F-WALLET-14 span encrypt_aes256 encrypts secure_bytes");
+        secure_bytes recovered;
+        expect(crypto::decrypt_aes256(cipher, "pw-test", recovered, 1000),
+               "F-WALLET-14 secure_bytes decrypt_aes256 decrypts ciphertext");
+        expect(recovered.size() == secret.size() &&
+                   std::equal(recovered.begin(), recovered.end(), secret.begin()),
+               "F-WALLET-14 decrypted secure_bytes matches original secret");
+    }
+
+    // F-TOOLS-21: secure_zero_container and secure_clear_and_shrink.
+    {
+        bytes buf(256, 0xAB);
+        utils::secure_zero_container(buf);
+        expect(buf.size() == 256 && std::all_of(buf.begin(), buf.end(), [](byte b) { return b == 0; }),
+               "F-TOOLS-21 secure_zero_container zeroes bytes in place without resizing");
+
+        std::string secret_str(256, 'S');
+        utils::secure_clear_and_shrink(secret_str);
+        expect(secret_str.empty(), "F-TOOLS-21 secure_clear_and_shrink clears std::string");
+
+        secure_bytes sbuf(256, 0xCD);
+        utils::secure_clear_and_shrink(sbuf);
+        expect(sbuf.empty() && sbuf.capacity() == 0,
+               "F-TOOLS-21 secure_clear_and_shrink clears and releases secure_bytes capacity");
+    }
+}
+
 } // namespace
 
 int main() {
     try {
         consensus::SelectParams(consensus::Network::MAIN);
+        test_concurrent_oqs_init_and_pq_primitives();
         test_golden_vectors_and_keygen_determinism();
         test_clean_and_avx2_cross_verification();
         test_canonical_encoding_and_negative_vectors();
         test_expanded_keypair_reuse_in_tx_wallet_and_p2p_auth();
+        test_locked_memory_and_helpers();
         std::cout << "test_falcon512_security: " << checks << " checks passed\n";
         return 0;
     } catch (const std::exception& e) {

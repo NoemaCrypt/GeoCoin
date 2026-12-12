@@ -505,6 +505,11 @@ bool Mempool::add_transaction(const core::Transaction& tx) {
         }
         if (tx.type == core::TransactionType::UPDATE_SIDECHAIN_COMMITTEE) {
             ++pending_committee_updates_by_id_[tx.sidechain_id];
+        } else if (tx.type == core::TransactionType::BATCH_SIDECHAIN_CHECKPOINT) {
+            for (const auto& item : tx.sidechain_batch_checkpoints) {
+                pending_batch_checkpoint_keys_.insert(
+                    BatchCheckpointKey{item.sidechain_id, item.checkpoint_height});
+            }
         }
         for (const auto& [sid, tx_dep_fee] : sidechain_deposit_fees) {
             Amount& pending_fee = pending_sidechain_fees_by_id_[sid];
@@ -798,6 +803,11 @@ bool Mempool::remove_transaction_locked(const Hash256& tx_hash) {
                 } else {
                     --cu_it->second;
                 }
+            }
+        } else if (entry.tx.type == core::TransactionType::BATCH_SIDECHAIN_CHECKPOINT) {
+            for (const auto& item : entry.tx.sidechain_batch_checkpoints) {
+                pending_batch_checkpoint_keys_.erase(
+                    BatchCheckpointKey{item.sidechain_id, item.checkpoint_height});
             }
         }
         for (const auto& [sid, tx_dep_fee] : entry.sidechain_deposit_fees) {
@@ -1479,13 +1489,17 @@ void Mempool::remove_block_transactions(const core::Block& block) {
 
     std::set<Hash256> exact_hashes;
     std::set<std::pair<Hash256, uint32_t>> block_spent_outpoints;
+    std::vector<Hash256> observed;
     const Hash256 active_tip = chain_state_ ? chain_state_->get_tip_hash_snapshot() : Hash256{};
     const bool block_is_active_tip =
         !chain_state_ || active_tip == Hash256{} || active_tip == block.get_hash();
     if (block_is_active_tip) {
+        observed.reserve(block.transactions.size());
         for (size_t i = 0; i < block.transactions.size(); ++i) {
             const auto& tx = block.transactions[i];
-            exact_hashes.insert(tx.get_hash());
+            const Hash256 tx_hash = tx.get_hash();
+            observed.push_back(tx_hash);
+            exact_hashes.insert(tx_hash);
             if (i == 0 && tx.is_coinbase()) {
                 continue;
             }
@@ -1494,6 +1508,13 @@ void Mempool::remove_block_transactions(const core::Block& block) {
                     block_spent_outpoints.emplace(input.prev_tx_hash, input.vout);
                 }
             }
+        }
+        if (!block.transactions.empty()) {
+            fee_estimator_.block_connected(
+                block.get_hash(),
+                chain_state_ ? chain_state_->get_height() : 0,
+                observed
+            );
         }
     }
 
@@ -1566,6 +1587,7 @@ void Mempool::clear() {
     pending_sidechain_txs_by_id_.clear();
     pending_committee_updates_by_id_.clear();
     pending_sidechain_fees_by_id_.clear();
+    pending_batch_checkpoint_keys_.clear();
     current_size_ = 0;
     {
         std::lock_guard<std::mutex> relay_lock(relay_mutex_);
@@ -1940,15 +1962,52 @@ bool Mempool::has_conflicts(const core::Transaction& tx) const {
         authorization && protocol_authorization_keys_.count(*authorization) > 0) {
         return true;
     }
-    if (tx.type == core::TransactionType::DELEGATION_PROOF) {
+    if (tx.type == core::TransactionType::ANGLE_COMMITMENT) {
+        if (!tx.inputs.empty() && angle_commitment_keys_.count(tx.inputs[0].prev_tx_hash) > 0) {
+            return true;
+        }
+    } else if (tx.type == core::TransactionType::MULTISIG_SPEND) {
+        if (tx.unused_payload_field() == nullptr) {
+            try {
+                if (!is_null_hash256(tx.delegation_proof_txid)) {
+                    if (hierarchical_spend_keys_.count(tx.get_hierarchical_spend_hash()) > 0) {
+                        return true;
+                    }
+                } else if (multisig_spend_keys_.count(tx.get_hash_without_commitments()) > 0) {
+                    return true;
+                }
+            } catch (...) {
+            }
+        }
+    } else if (tx.type == core::TransactionType::DELEGATION_PROOF) {
         const auto nonces = delegation_nonces_.find(tx.primary_multisig_address.str());
         if (nonces != delegation_nonces_.end() && nonces->second.count(tx.nonce) > 0) {
             return true;
         }
-    }
-    if (tx.type == core::TransactionType::NFT_CREATE && tx.nft_create.has_value() &&
-        nft_id_keys_.count(tx.nft_create->nft_id) > 0) {
-        return true;
+        if (tx.unused_payload_field() == nullptr) {
+            try {
+                if (delegation_proof_keys_.count(tx.get_delegation_proof_hash()) > 0) {
+                    return true;
+                }
+            } catch (...) {
+            }
+        }
+    } else if (tx.type == core::TransactionType::REVOKE_DELEGATION) {
+        if (revoke_delegation_keys_.count(tx.revoked_delegation_proof_txid) > 0) {
+            return true;
+        }
+    } else if (tx.type == core::TransactionType::NFT_CREATE) {
+        if (tx.nft_create.has_value() && nft_id_keys_.count(tx.nft_create->nft_id) > 0) {
+            return true;
+        }
+    } else if (tx.type == core::TransactionType::BATCH_SIDECHAIN_CHECKPOINT) {
+        std::unordered_set<BatchCheckpointKey, BatchCheckpointKeyHasher> seen_keys;
+        for (const auto& item : tx.sidechain_batch_checkpoints) {
+            const BatchCheckpointKey key{item.sidechain_id, item.checkpoint_height};
+            if (!seen_keys.insert(key).second || pending_batch_checkpoint_keys_.count(key) > 0) {
+                return true;
+            }
+        }
     }
     // ANGLE_COMMITMENT has no UTXO input. Every transaction that pays a
     // protocol package fee participates in the normal spent-output index.

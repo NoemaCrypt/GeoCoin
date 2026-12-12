@@ -7,6 +7,7 @@
 #include "geocoin/network/message_limits.hpp"
 #include "geocoin/network/services.hpp"
 #include "geocoin/node/node_runtime.hpp"
+#include "geocoin/storage/read_status.hpp"
 #include "geocoin/utils/bytes.hpp"
 #include "geocoin/utils/logger.hpp"
 #include "geocoin/utils/logging.hpp"
@@ -140,10 +141,20 @@ void Node::request_pending_transactions() {
 }
 
 bool Node::request_witness(const Hash256& block_hash) {
-    if (!running_ || !peer_manager_ || !blockchain_ ||
-        !blockchain_->has_block_index(block_hash) ||
-        (block_storage_ && !block_storage_->has_block(block_hash))) {
+    if (!running_.load(std::memory_order_acquire) || !peer_manager_ || !blockchain_ ||
+        !block_storage_ || !block_storage_->is_open() ||
+        !blockchain_->has_block_index(block_hash)) {
         return false;
+    }
+    try {
+        if (!block_storage_->has_block(block_hash)) {
+            return false;
+        }
+    } catch (const storage::ReadError&) {
+        if (!running_.load(std::memory_order_acquire) || !block_storage_->is_open()) {
+            return false;
+        }
+        throw;
     }
 
     const std::string request_key = utils::hash256_to_hex(block_hash);
@@ -280,8 +291,8 @@ void Node::handle_peer_message(
                 // header with an arbitrary body. Validate both commitments before the
                 // existing on-disk copy is replaced, and consume the request only after
                 // the durable write succeeds.
-                if (witness_requested && blockchain_ && block_storage_) {
-                    if (const auto* idx = blockchain_->find_block_index(block_hash)) {
+                if (witness_requested && blockchain_) {
+                    if (blockchain_->has_block_index(block_hash)) {
                         consensus::ValidationState restore_state;
                         if (!consensus::check_block(
                                 msg.block,
@@ -301,14 +312,7 @@ void Node::handle_peer_message(
                             break;
                         }
 
-                        int32_t file = 0;
-                        uint32_t pos = 0;
-                        if (!block_storage_->save_block_with_pos(
-                                msg.block,
-                                idx->height,
-                                file,
-                                pos,
-                                /*enforce_validation=*/false)) {
+                        if (!blockchain_->restore_block_witness(msg.block)) {
                             GEO_METRIC_INC("node.witness_restores_failed_total", 1);
                             break;
                         }
@@ -431,8 +435,21 @@ void Node::handle_peer_message(
                 size_t response_payload_bytes = 0;
                 for (const auto& item : msg.items) {
                     if (item.type == network::InvMessage::InvType::BLOCK) {
+                        if (!running_.load(std::memory_order_acquire) || !blockchain_ ||
+                            !block_storage_ || !block_storage_->is_open()) {
+                            break;
+                        }
                         core::Block block;
-                        if (blockchain_->get_block(item.hash, block)) {
+                        bool found = false;
+                        try {
+                            found = blockchain_->get_block(item.hash, block);
+                        } catch (const storage::ReadError&) {
+                            if (!running_.load(std::memory_order_acquire) || !block_storage_->is_open()) {
+                                break;
+                            }
+                            throw;
+                        }
+                        if (found) {
                             network::BlockMessage block_msg;
                             block_msg.block = block;
                             const bytes response = block_msg.serialize();
@@ -533,6 +550,12 @@ void Node::handle_peer_message(
 
             default:
                 break;
+        }
+    } catch (const storage::ReadError& e) {
+        if (running_.load(std::memory_order_acquire) &&
+            (!block_storage_ || block_storage_->is_open())) {
+            GEO_LOG_WARN("node", "Local storage read error while handling message from "
+                << peer->get_address() << ": " << e.what());
         }
     } catch (const std::exception& e) {
         GEO_LOG_WARN("node", "Message handling error from " << peer->get_address() << ": " << e.what());

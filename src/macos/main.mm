@@ -370,6 +370,11 @@ GeoCoinNativeFrontend::GeoCoinNativeFrontend(GeoCoinApplication& app, GeoCoinGUI
     shell.onPageChanged = ^(NSString* page) { frontend->showWorkflow(page); };
     shell.onMenuAction = ^(NSString* action) {
         if ([action isEqualToString:@"quit"]) {
+            if (application->isShuttingDown()) return;
+            if (!application->isSmokeTestMode() && !application->isGuiE2eTestMode() &&
+                !workflowWindow->confirmBeforeShutdown()) {
+                return;
+            }
             application->requestShutdown();
             return;
         }

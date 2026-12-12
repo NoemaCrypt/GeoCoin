@@ -3,8 +3,10 @@
 
 #include "geocoin/network/addrman.hpp"
 #include "geocoin/network/messages.hpp"
+#include "geocoin/storage/read_status.hpp"
 #include "geocoin/utils/logger.hpp"
 #include "geocoin/utils/metrics.hpp"
+#include "geocoin/utils/secure_memory.hpp"
 
 #include <exception>
 #include <limits>
@@ -37,29 +39,44 @@ NodeComponentHandle Node::component_handle() {
 }
 
 bool Node::connect_to_peer(const std::string& address) {
-    std::lock_guard<std::mutex> lifecycle_lock(lifecycle_control_mutex_);
-    if (!running_) {
+    bytes local_private_key;
+    utils::ScopedContainerCleanser key_cleanser(local_private_key);
+    std::shared_ptr<network::PeerManager> peer_manager_snapshot;
+    {
+        std::lock_guard<std::mutex> lifecycle_lock(lifecycle_control_mutex_);
+        if (lifecycle_state_ != LifecycleState::RUNNING ||
+            !running_.load(std::memory_order_acquire) ||
+            !peer_manager_) {
+            return false;
+        }
+        local_private_key = private_key_;
+        peer_manager_snapshot = peer_manager_;
+    }
+
+    const bool success = peer_manager_snapshot->add_outbound_peer(address, local_private_key, true);
+    if (!success) {
         return false;
     }
 
-    const bool success = peer_manager_->add_outbound_peer(address, private_key_, true);
-    if (success) {
-        {
-            std::lock_guard<std::mutex> lock(outbound_reconnect_targets_mutex_);
-            outbound_reconnect_targets_.insert(address);
+    if (!running_.load(std::memory_order_acquire)) {
+        if (auto peer = peer_manager_snapshot->get_peer(address)) {
+            peer_manager_snapshot->disconnect_peer(peer, "node-stopped-during-connect");
         }
-        std::shared_ptr<network::AddrMan> addrman_snapshot;
-        {
-            std::lock_guard<std::mutex> lock(addrman_mutex_);
-            if (!addrman_) {
-                addrman_ = std::make_shared<network::AddrMan>();
-            }
-            addrman_snapshot = addrman_;
-        }
-        addrman_snapshot->add(address, "manual-connect");
-        addrman_snapshot->good(address);
+        return false;
     }
-    return success;
+
+    record_outbound_reconnect_target_(address, /*manual=*/true);
+    std::shared_ptr<network::AddrMan> addrman_snapshot;
+    {
+        std::lock_guard<std::mutex> lock(addrman_mutex_);
+        if (!addrman_) {
+            addrman_ = std::make_shared<network::AddrMan>();
+        }
+        addrman_snapshot = addrman_;
+    }
+    addrman_snapshot->add(address, "manual-connect");
+    addrman_snapshot->good(address);
+    return true;
 }
 
 bool Node::submit_transaction(const core::Transaction& tx) {
@@ -158,32 +175,69 @@ void Node::clear_chain_mutation_event_callback() {
 }
 
 Amount Node::get_balance(const Address& address) const {
+    if (!chain_state_) {
+        return 0;
+    }
     return chain_state_->get_balance(address);
 }
 
 bool Node::get_block(const Hash256& block_hash, core::Block& block) const {
-    return chain_state_->get_block(block_hash, block);
+    if (!running_.load(std::memory_order_acquire) || !chain_state_ ||
+        !block_storage_ || !block_storage_->is_open()) {
+        return false;
+    }
+    try {
+        return chain_state_->get_block(block_hash, block);
+    } catch (const storage::ReadError&) {
+        if (!running_.load(std::memory_order_acquire) || !block_storage_->is_open()) {
+            return false;
+        }
+        throw;
+    }
 }
 
 bool Node::get_block_by_height(Height height, core::Block& block) const {
-    return chain_state_->get_block_by_height(height, block);
+    if (!running_.load(std::memory_order_acquire) || !chain_state_ ||
+        !block_storage_ || !block_storage_->is_open()) {
+        return false;
+    }
+    try {
+        return chain_state_->get_block_by_height(height, block);
+    } catch (const storage::ReadError&) {
+        if (!running_.load(std::memory_order_acquire) || !block_storage_->is_open()) {
+            return false;
+        }
+        throw;
+    }
 }
 
 bool Node::get_transaction(const Hash256& tx_hash, core::Transaction& tx) const {
+    if (!running_.load(std::memory_order_acquire)) {
+        return false;
+    }
     // Сначала проверяем mempool
-    if (mempool_->get_transaction(tx_hash, tx)) {
+    if (mempool_ && mempool_->get_transaction(tx_hash, tx)) {
         return true;
     }
 
     // Поиск в активной цепи через ChainState.
     // Не читаем tx-index storage_ напрямую: старые datadir могли содержать
     // stale записи до введения epoch-aware active-tx индекса.
-    if (chain_state_) {
+    if (!chain_state_ || (block_storage_ && !block_storage_->is_open())) {
+        return false;
+    }
+    try {
         auto tx_ptr = chain_state_->get_transaction(tx_hash);
         if (tx_ptr) {
             tx = *tx_ptr;
             return true;
         }
+    } catch (const storage::ReadError&) {
+        if (!running_.load(std::memory_order_acquire) ||
+            (block_storage_ && !block_storage_->is_open())) {
+            return false;
+        }
+        throw;
     }
 
     return false;

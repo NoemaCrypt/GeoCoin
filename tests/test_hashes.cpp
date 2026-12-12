@@ -2,9 +2,12 @@
 #include "geocoin/crypto/ioke_ripemd160.h"
 #include "geocoin/crypto/ioke_sha256.h"
 #include "geocoin/utils/bytes.hpp"
+#include <atomic>
 #include <iostream>
 #include <cstdint>
 #include <cstring>
+#include <thread>
+#include <vector>
 
 using namespace geocoin;
 
@@ -135,6 +138,54 @@ void test_ioke_sha256_c_api() {
               "6a09e667bb67ae853c6ef372a54ff53a510e527f9b05688c1f83d9ab5be0cd19",
           "SHA256 initial state writes IV");
     ioke_sha256_set_backend(IOKE_SHA256_BACKEND_AUTO);
+
+    // F-CORE-08: Unaligned multi-block buffers must produce identical SHA-256 digests.
+    {
+        bytes padded(260, 0);
+        for (size_t i = 0; i < long_data.size(); ++i) {
+            padded[i] = long_data[i];
+        }
+        unsigned char aligned_digest[IOKE_SHA256_DIGEST_LENGTH]{};
+        check(IOKE_SHA256(padded.data(), long_data.size(), aligned_digest) == aligned_digest,
+              "SHA256 aligned buffer succeeds");
+        for (size_t shift = 1; shift <= 15; ++shift) {
+            bytes shifted(shift + long_data.size(), 0xEE);
+            std::memcpy(shifted.data() + shift, long_data.data(), long_data.size());
+            unsigned char unaligned_digest[IOKE_SHA256_DIGEST_LENGTH]{};
+            check(IOKE_SHA256(shifted.data() + shift, long_data.size(), unaligned_digest) == unaligned_digest,
+                  "SHA256 unaligned buffer succeeds");
+            check(std::memcmp(aligned_digest, unaligned_digest, IOKE_SHA256_DIGEST_LENGTH) == 0,
+                  "SHA256 unaligned buffer digest matches aligned digest");
+        }
+    }
+
+    // F-CORE-06: Concurrent backend switches and hashing must be race-free and bit-exact.
+    {
+        std::atomic<int> mismatch{0};
+        std::vector<std::thread> threads;
+        for (int t = 0; t < 6; ++t) {
+            threads.emplace_back([t, &long_data, &expected_long, &mismatch]() {
+                for (int iter = 0; iter < 50; ++iter) {
+                    if (t == 0) {
+                        ioke_sha256_set_backend((iter % 3 == 0) ? IOKE_SHA256_BACKEND_LEGACY
+                                               : (iter % 3 == 1) ? IOKE_SHA256_BACKEND_NATIVE
+                                                                 : IOKE_SHA256_BACKEND_AUTO);
+                        (void)ioke_sha256_backend_name();
+                    }
+                    unsigned char digest[IOKE_SHA256_DIGEST_LENGTH]{};
+                    if (!IOKE_SHA256(long_data.data(), long_data.size(), digest) ||
+                        std::memcmp(digest, expected_long.data(), IOKE_SHA256_DIGEST_LENGTH) != 0) {
+                        mismatch.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            });
+        }
+        for (auto& th : threads) {
+            th.join();
+        }
+        ioke_sha256_set_backend(IOKE_SHA256_BACKEND_AUTO);
+        check(mismatch.load() == 0, "F-CORE-06 concurrent backend switch + hashing produces exact digests");
+    }
 }
 
 void test_ioke_ripemd160_c_api() {
@@ -174,6 +225,38 @@ void test_ioke_ripemd160_c_api() {
     check(bytes(split, split + IOKE_RIPEMD160_DIGEST_LENGTH) ==
               bytes(expected_long.begin(), expected_long.end()),
           "RIPEMD160 split C API matches crypto wrapper");
+
+    // F-CORE-10: Update(ctx, NULL, 0) with buffered partial data must not invoke memcpy(dst, NULL, 0)
+    // and must preserve exact digest; overflow and corrupted buffer_len must fail cleanly.
+    {
+        IOKE_RIPEMD160_CTX zero_len_ctx{};
+        unsigned char digest[IOKE_RIPEMD160_DIGEST_LENGTH]{};
+        check(IOKE_RIPEMD160_Init(&zero_len_ctx) == 1, "RIPEMD160 zero-len init succeeds");
+        check(IOKE_RIPEMD160_Update(&zero_len_ctx, abc.data(), 1) == 1, "RIPEMD160 buffer first byte");
+        check(IOKE_RIPEMD160_Update(&zero_len_ctx, nullptr, 0) == 1,
+              "RIPEMD160 Update(ctx, NULL, 0) succeeds with non-empty buffer");
+        check(IOKE_RIPEMD160_Update(&zero_len_ctx, abc.data() + 1, 2) == 1, "RIPEMD160 buffer remaining bytes");
+        check(IOKE_RIPEMD160_Final(digest, &zero_len_ctx) == 1, "RIPEMD160 zero-len final succeeds");
+        check(utils::bytes_to_hex(digest, sizeof(digest)) == "8eb208f7e05d987a9b044a8e98c6b087f15a0bfc",
+              "RIPEMD160 Update(ctx, NULL, 0) preserves exact digest");
+
+        IOKE_RIPEMD160_CTX bad_ctx{};
+        const unsigned char one = 0x01;
+        check(IOKE_RIPEMD160_Init(&bad_ctx) == 1, "RIPEMD160 overflow init succeeds");
+        bad_ctx.total_len = UINT64_MAX >> 3;
+        check(IOKE_RIPEMD160_Update(&bad_ctx, &one, 1) == 0,
+              "RIPEMD160 Update rejects length overflowing 64-bit bit count");
+        bad_ctx.total_len = (UINT64_MAX >> 3) + 1;
+        check(IOKE_RIPEMD160_Final(digest, &bad_ctx) == 0,
+              "RIPEMD160 Final rejects total_len overflowing 64-bit bit count");
+
+        check(IOKE_RIPEMD160_Init(&bad_ctx) == 1, "RIPEMD160 corrupted buffer_len init succeeds");
+        bad_ctx.buffer_len = IOKE_RIPEMD160_BLOCK_LENGTH;
+        check(IOKE_RIPEMD160_Update(&bad_ctx, &one, 1) == 0,
+              "RIPEMD160 Update rejects corrupted buffer_len >= 64");
+        check(IOKE_RIPEMD160_Final(digest, &bad_ctx) == 0,
+              "RIPEMD160 Final rejects corrupted buffer_len >= 64");
+    }
 }
 
 void test_byte_helpers() {

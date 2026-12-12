@@ -16,6 +16,7 @@
 QT_BEGIN_NAMESPACE
 class QApplication;
 class QIcon;
+class QLineEdit;
 class QScrollArea;
 class QStackedWidget;
 class QWidget;
@@ -33,6 +34,9 @@ namespace GUIUtil
 
     /** Best-effort overwrite of a QString that held a secret. */
     void cleanseQString(QString& value);
+
+    /** Best-effort scrub of a QLineEdit holding a secret, its undo stack, and its QString buffer. */
+    void scrubLineEdit(QLineEdit* edit);
 
     /** Ensures a sensitive QString is overwritten on every return path. */
     class ScopedQStringCleanser final

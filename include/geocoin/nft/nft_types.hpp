@@ -238,6 +238,7 @@ public:
  */
 class NFTRegistryImpl : public NFTRegistry {
 private:
+    friend struct NFTRegistryTestAccess;
     // Маппинг NFT ID -> Владелец
     std::map<Hash256, Address> owners_;
 

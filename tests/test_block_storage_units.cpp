@@ -6,10 +6,12 @@
 #include "geocoin/storage/block_storage.hpp"
 #include "geocoin/storage/read_status.hpp"
 #include "geocoin/storage/witness_payload.hpp"
+#include "geocoin/utils/bytes.hpp"
 #include "geocoin/utils/varint.hpp"
 #include "test_utils.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
@@ -19,6 +21,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifndef _WIN32
@@ -88,6 +91,11 @@ struct BlockStorageTestAccess {
     static std::string chainwork_key(const BlockStorage& storage, const Hash256& hash)
     {
         return storage.chainwork_key(hash);
+    }
+
+    static std::string failed_block_key(const BlockStorage& storage, const Hash256& hash)
+    {
+        return storage.failed_block_key(hash);
     }
 };
 
@@ -307,6 +315,8 @@ void test_closed_storage_guards()
     expect(!storage.save_block(block, 0, false), "closed storage rejects save_block");
     expect(!storage.save_block_with_pos(block, 0, file, pos, false),
            "closed storage rejects save_block_with_pos");
+    expect(!storage.replace_existing_block_body(block),
+           "closed storage rejects replace_existing_block_body");
     expect_read_error([&] { (void)storage.get_block(hash, block); }, "closed storage rejects get_block", geocoin::storage::ReadStatus::IO_ERROR);
     expect_read_error([&] { (void)storage.get_block_by_height(0, block); }, "closed storage rejects get_block_by_height", geocoin::storage::ReadStatus::IO_ERROR);
     expect_read_error([&] { (void)storage.get_block_hashes_by_height(0); }, "closed storage has no height hashes", geocoin::storage::ReadStatus::IO_ERROR);
@@ -1536,6 +1546,269 @@ void test_split_write_pending_and_merge_iterator()
            "split-write pending survives reopen");
 }
 
+void test_replace_existing_block_body()
+{
+    using Access = geocoin::storage::BlockStorageTestAccess;
+
+    TempDir dir("geocoin-block-storage-replace-body");
+    geocoin::storage::BlockStorage storage(dir.path().string());
+    expect(storage.is_open(), "replace_existing_block_body storage opens");
+
+    const auto genesis = make_block({}, 0, {make_coinbase_tx(0)}, 1);
+    const auto block1 = make_block(genesis.get_hash(), 1, {make_coinbase_tx(1), make_witness_tx()}, 2);
+    const auto block2 = make_block(block1.get_hash(), 2, {make_coinbase_tx(2)}, 3);
+    const auto unknown = make_block(block2.get_hash(), 3, {make_coinbase_tx(3)}, 4);
+
+    expect(!storage.replace_existing_block_body(unknown),
+           "replace_existing_block_body rejects unknown block");
+
+    expect(storage.save_block(genesis, 0, false), "save genesis");
+    expect(storage.save_block(block1, 1, false), "save witnessed block 1");
+    expect(storage.save_block(block2, 2, false), "save block 2");
+    expect(storage.set_active_block_and_tip(0, genesis.get_hash()), "activate genesis");
+    expect(storage.set_active_block_and_tip(1, block1.get_hash()), "activate block 1");
+    expect(storage.set_active_block_and_tip(2, block2.get_hash()), "activate block 2");
+
+    std::string bi_before;
+    std::string best_before;
+    expect(Access::get(storage, Access::block_index_key(storage, block1.get_hash()), bi_before),
+           "read bi: before replace");
+    expect(Access::get(storage, Access::best_block_key(storage), best_before),
+           "read best before replace");
+
+    // Witness-prune block 1 so b:<hash> is stripped and witness:/witnessh: exist.
+    expect(storage.prune_witness_at_height(1), "prune witness on block 1");
+    geocoin::core::Block stripped;
+    expect(storage.get_block(block1.get_hash(), stripped, false) &&
+               !block_has_material_witness(stripped),
+           "stored body for block 1 is witness-stripped before replace");
+    geocoin::bytes payload;
+    expect(storage.get_witness_payload(block1.get_hash(), payload) && !payload.empty(),
+           "witness payload exists before replace");
+
+    // Tampered / witness-stripped replacement fails commitment check and leaves store intact.
+    expect(!storage.replace_existing_block_body(stripped),
+           "replace_existing_block_body rejects witness-stripped block failing commitments");
+    expect(storage.get_witness_payload(block1.get_hash(), payload),
+           "rejected replace preserves witness payload");
+
+    // Replacing with the full block atomically restores inline witness body and removes witness:* keys.
+    expect(storage.replace_existing_block_body(block1),
+           "replace_existing_block_body accepts full commitment-matching block");
+    geocoin::core::Block restored;
+    expect(storage.get_block(block1.get_hash(), restored, true) &&
+               block_has_material_witness(restored),
+           "replaced block body contains material witnesses and verifies");
+    expect(!storage.get_witness_payload(block1.get_hash(), payload),
+           "replace_existing_block_body deletes witness payload keys");
+
+    std::string bi_after;
+    std::string best_after;
+    expect(Access::get(storage, Access::block_index_key(storage, block1.get_hash()), bi_after) &&
+               bi_after == bi_before,
+           "replace_existing_block_body does not modify bi:<hash>");
+    expect(Access::get(storage, Access::best_block_key(storage), best_after) &&
+               best_after == best_before,
+           "replace_existing_block_body does not modify best block");
+    expect(storage.get_block_hashes_by_height(1).size() == 1 &&
+               storage.get_children(genesis.get_hash()).size() == 1,
+           "replace_existing_block_body preserves hh: and pc: indexes");
+
+    // Body-pruned block (bi: exists, b: deleted) must be rejected.
+    expect(storage.prune_block_body_at_height(0), "prune genesis body");
+    expect(!storage.has_block(genesis.get_hash()), "genesis body is gone");
+    expect(!storage.replace_existing_block_body(genesis),
+           "replace_existing_block_body rejects body-pruned block missing b:<hash>");
+}
+
+void test_anchor_body_prune_and_failed_marker_cleanup()
+{
+    using Access = geocoin::storage::BlockStorageTestAccess;
+
+    // Part 1: Anchor body is pruned when anchor.height >= next_height AND when anchor.height < next_height,
+    // plus failed-block markers bf:<hash> for pruned blocks are deleted during index pruning.
+    {
+        TempDir dir("geocoin-block-storage-anchor-prune");
+        geocoin::storage::BlockStorage storage(dir.path().string());
+        expect(storage.is_open(), "anchor prune storage opens");
+
+        const auto b0 = make_block({}, 0, {make_coinbase_tx(0)}, 1);
+        const auto b1 = make_block(b0.get_hash(), 1, {make_coinbase_tx(1)}, 2);
+        const auto b2 = make_block(b1.get_hash(), 2, {make_coinbase_tx(2)}, 3);
+        const auto b3 = make_block(b2.get_hash(), 3, {make_coinbase_tx(3)}, 4);
+        const auto b4 = make_block(b3.get_hash(), 4, {make_coinbase_tx(4)}, 5);
+        const auto fork1 = make_block(b0.get_hash(), 1, {make_coinbase_tx(1)}, 99);
+
+        for (const auto& [blk, h] : std::vector<std::pair<geocoin::core::Block, geocoin::Height>>{
+                 {b0, 0}, {b1, 1}, {b2, 2}, {b3, 3}, {b4, 4}, {fork1, 1}}) {
+            expect(storage.save_block(blk, h, false), "save fixture block");
+        }
+        for (const auto& [blk, h] : std::vector<std::pair<geocoin::core::Block, geocoin::Height>>{
+                 {b0, 0}, {b1, 1}, {b2, 2}, {b3, 3}, {b4, 4}}) {
+            expect(storage.set_active_block_and_tip(h, blk.get_hash()), "set active block");
+        }
+        expect(storage.mark_block_failed(fork1.get_hash()), "mark fork block failed");
+        std::string failed_val;
+        expect(Access::get(storage, Access::failed_block_key(storage, fork1.get_hash()), failed_val),
+               "bf:<fork1> exists before index prune");
+
+        // Prune active bodies below height 2 (0 and 1). Body 2 remains on disk.
+        uint64_t pruned = 0;
+        expect(storage.prune_block_bodies_below_height(2, 0, &pruned) && pruned == 2,
+               "prune bodies 0 and 1");
+        expect(storage.has_block(b2.get_hash()), "body 2 still present before index prune");
+
+        // Compact indexes below height 3 -> b2 becomes PrunedIndexAnchor, removing a:2 and fork1.
+        uint64_t idx_pruned = 0;
+        expect(storage.prune_block_indexes_below_height(
+                   3, b2.get_hash(), b2.header, geocoin::uint256(300), &idx_pruned) &&
+                   idx_pruned == 3,
+               "prune indexes below height 3");
+        expect(!Access::get(storage, Access::failed_block_key(storage, fork1.get_hash()), failed_val),
+               "F-STATE-05 prune_block_indexes_below_height deletes bf:<hash> for pruned blocks");
+        geocoin::Hash256 active_h2{};
+        expect(!storage.get_active_block_hash(2, active_h2), "a:2 removed by index compaction");
+        expect(storage.has_block(b2.get_hash()), "anchor b2 body still present after index compaction");
+
+        // Now prune bodies below height 4 -> must prune anchor b2 (via anchor fallback in loop) and b3.
+        pruned = 0;
+        expect(storage.prune_block_bodies_below_height(4, 0, &pruned) && pruned == 2,
+               "F-STATE-05 prune_block_bodies_below_height prunes anchor body at height 2 and body 3");
+        expect(!storage.has_block(b2.get_hash()) && !storage.has_block(b3.get_hash()) &&
+                   storage.has_block(b4.get_hash()),
+               "anchor body and height 3 pruned while height 4 retained");
+    }
+
+    // Part 2: Anchor body still on disk when body-prune cursor already advanced past anchor.height.
+    {
+        TempDir dir("geocoin-block-storage-anchor-behind-cursor");
+        geocoin::storage::BlockStorage storage(dir.path().string());
+        expect(storage.is_open(), "behind-cursor storage opens");
+
+        const auto b0 = make_block({}, 0, {make_coinbase_tx(0)}, 11);
+        const auto b1 = make_block(b0.get_hash(), 1, {make_coinbase_tx(1)}, 12);
+        const auto b2 = make_block(b1.get_hash(), 2, {make_coinbase_tx(2)}, 13);
+        const auto b3 = make_block(b2.get_hash(), 3, {make_coinbase_tx(3)}, 14);
+        for (const auto& [blk, h] : std::vector<std::pair<geocoin::core::Block, geocoin::Height>>{
+                 {b0, 0}, {b1, 1}, {b2, 2}, {b3, 3}}) {
+            expect(storage.save_block(blk, h, false), "save behind-cursor block");
+            expect(storage.set_active_block_and_tip(h, blk.get_hash()), "set behind-cursor active");
+        }
+        uint64_t pruned = 0;
+        expect(storage.prune_block_bodies_below_height(1, 0, &pruned) && pruned == 1, "prune b0");
+        expect(storage.prune_block_indexes_below_height(
+                   2, b1.get_hash(), b1.header, geocoin::uint256(200)),
+               "anchor at height 1");
+        // Advance block_body_prune_next_height past anchor.height (simulate legacy cursor at 3).
+        const auto cursor_bytes = geocoin::utils::encode_height_le(3);
+        expect(Access::put(
+                   storage,
+                   "block_body_prune_next_height",
+                   std::string(reinterpret_cast<const char*>(cursor_bytes.data()), cursor_bytes.size())),
+               "seed cursor past anchor");
+        expect(storage.has_block(b1.get_hash()), "anchor b1 body still on disk");
+
+        pruned = 0;
+        expect(storage.prune_block_bodies_below_height(3, 1, &pruned) && pruned == 1,
+               "F-STATE-05 prunes anchor body behind cursor while honoring max_blocks");
+        expect(!storage.has_block(b1.get_hash()), "anchor b1 body removed even when cursor >= keep_from_height");
+    }
+}
+
+void test_concurrent_close_and_readers()
+{
+    TempDir dir("geocoin-block-storage-concurrent-close");
+    geocoin::storage::BlockStorage storage(dir.path().string());
+    expect(storage.is_open(), "concurrent close storage opens");
+
+    const auto b0 = make_block({}, 0, {make_coinbase_tx(0)}, 1);
+    const auto b1 = make_block(b0.get_hash(), 1, {make_coinbase_tx(1), make_witness_tx()}, 2);
+    const auto b2 = make_block(b1.get_hash(), 2, {make_coinbase_tx(2)}, 3);
+    expect(storage.save_block(b0, 0, false), "save b0");
+    expect(storage.save_block(b1, 1, false), "save b1");
+    expect(storage.save_block(b2, 2, false), "save b2");
+    expect(storage.set_active_block_and_tip(0, b0.get_hash()), "active b0");
+    expect(storage.set_active_block_and_tip(1, b1.get_hash()), "active b1");
+    expect(storage.set_active_block_and_tip(2, b2.get_hash()), "active b2");
+
+    std::atomic<bool> stop{false};
+    std::atomic<bool> unexpected_error{false};
+    std::atomic<size_t> successful_reads{0};
+    std::atomic<size_t> closed_reads{0};
+
+    auto reader_loop = [&](int id) {
+        while (!stop.load(std::memory_order_relaxed)) {
+            try {
+                if (id % 3 == 0) {
+                    geocoin::core::Block out;
+                    (void)storage.get_block(b1.get_hash(), out, true);
+                    (void)storage.get_block_count();
+                } else if (id % 3 == 1) {
+                    (void)storage.get_all_block_hashes();
+                    (void)storage.get_children(b0.get_hash());
+                } else {
+                    (void)storage.get_all_block_index_records();
+                    (void)storage.get_block_hashes_by_height(1);
+                }
+                successful_reads.fetch_add(1, std::memory_order_relaxed);
+            } catch (const geocoin::storage::ReadError& err) {
+                if (err.status() == geocoin::storage::ReadStatus::IO_ERROR) {
+                    closed_reads.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    unexpected_error.store(true, std::memory_order_relaxed);
+                }
+            } catch (...) {
+                unexpected_error.store(true, std::memory_order_relaxed);
+            }
+        }
+    };
+
+    std::vector<std::thread> readers;
+    for (int i = 0; i < 6; ++i) {
+        readers.emplace_back(reader_loop, i);
+    }
+
+    // Concurrent compound mutators alongside readers before close().
+    std::thread writer([&]() {
+        for (int i = 0; i < 12; ++i) {
+            (void)storage.replace_active_chain(
+                {{0, b0.get_hash()}, {1, b1.get_hash()}, {2, b2.get_hash()}},
+                b2.get_hash(),
+                2);
+            (void)storage.set_transaction_archiver({});
+        }
+    });
+
+    while (successful_reads.load(std::memory_order_relaxed) < 20) {
+        std::this_thread::yield();
+    }
+    writer.join();
+
+    // Close while reader threads are actively issuing RocksDB reads/iterators.
+    storage.close();
+    expect(!storage.is_open(), "storage reports closed immediately after close()");
+
+    // Let readers observe closed state briefly before stopping.
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    stop.store(true, std::memory_order_relaxed);
+    for (auto& t : readers) {
+        t.join();
+    }
+
+    expect(!unexpected_error.load(std::memory_order_relaxed),
+           "F-NODE-03 concurrent close vs readers produces zero unexpected errors or UAF");
+    expect(closed_reads.load(std::memory_order_relaxed) > 0,
+           "F-NODE-03 readers cleanly observe IO_ERROR after close()");
+
+    // Immediately reopen the same datadir to verify RocksDB handles & locks were
+    // deterministically destroyed before close() returned.
+    expect(storage.open(dir.path().string()) && storage.is_open(),
+           "F-NODE-03 BlockStorage deterministically releases RocksDB locks on close()");
+    geocoin::core::Block reopened;
+    expect(storage.get_block(b1.get_hash(), reopened, true),
+           "reopened storage reads previously persisted blocks cleanly");
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -1584,6 +1857,9 @@ int main(int argc, char** argv)
         test_active_chain_transition_journal();
         test_split_write_pending_and_merge_iterator();
         test_validation_and_witness_guard_paths();
+        test_replace_existing_block_body();
+        test_anchor_body_prune_and_failed_marker_cleanup();
+        test_concurrent_close_and_readers();
         std::cout << "Block storage unit tests passed\n";
         return 0;
     } catch (const std::exception& ex) {

@@ -30,6 +30,7 @@ public:
     virtual bool connect(std::chrono::milliseconds timeout) = 0;
     virtual void close() noexcept = 0;
     virtual bool is_open() const noexcept = 0;
+    virtual std::string remote_ip() const { return {}; }
 
     // send() returns bytes written, or -1 when no stream is available. A
     // partial write is terminal: the transport must close the stream because

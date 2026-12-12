@@ -424,9 +424,8 @@ MiningResult mine_metal(const MiningJob& job, const std::vector<int>& device_ids
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(job.timeout_sec);
     const auto work = apple::make_work(job.block_bytes, job.bits);
 
-    std::atomic<bool> found{false};
+    MultiGpuCoordinator coordinator;
     std::atomic<uint64_t> total_hashes{0};
-    std::mutex result_mutex;
     std::mutex progress_mutex;
     auto next_progress = std::chrono::steady_clock::now();
     const auto progress_interval = std::chrono::milliseconds(
@@ -440,7 +439,7 @@ MiningResult mine_metal(const MiningJob& job, const std::vector<int>& device_ids
             uint64_t lane_hashes = 0;
             @autoreleasepool {
                 try {
-                    if (job_cancelled(job)) return;
+                    if (job_cancelled(job) || coordinator.should_stop()) return;
                     id<MTLDevice> mtl_device = device.device;
                     const bool contiguous = nonce_stride == 1;
                     const MetalPipeline pipeline = metal_pipeline(mtl_device, contiguous);
@@ -468,7 +467,7 @@ MiningResult mine_metal(const MiningJob& job, const std::vector<int>& device_ids
                     constexpr uint64_t nonce_low_range = 1ull << 32;
                     uint64_t prepared_nonce_high = nonce_low_range;
 
-                    while (!found.load(std::memory_order_relaxed) &&
+                    while (!coordinator.should_stop() &&
                            !job_cancelled(job) &&
                            std::chrono::steady_clock::now() < deadline) {
                         uint64_t per_launch = std::min(sizing.attempts(), kMetalMaxLaunchAttempts);
@@ -528,21 +527,15 @@ MiningResult mine_metal(const MiningJob& job, const std::vector<int>& device_ids
                         }
 
                         if (*reinterpret_cast<int32_t*>(found_buf.contents) != 0) {
-                            bool expected = false;
-                            if (found.compare_exchange_strong(expected, true)) {
-                                std::lock_guard<std::mutex> lock(result_mutex);
-                                final_result.found = true;
-                                final_result.device_id = device.id;
-                                final_result.nonce = *reinterpret_cast<uint64_t*>(nonce_buf.contents);
-                                std::memcpy(final_result.hash.data(), hash_buf.contents, 32);
-                            }
+                            const uint64_t winning_nonce = *reinterpret_cast<uint64_t*>(nonce_buf.contents);
+                            Hash256 winning_hash{};
+                            std::memcpy(winning_hash.data(), hash_buf.contents, 32);
+                            (void)coordinator.record_solution(final_result, device.id, winning_nonce, winning_hash);
                             break;
                         }
                     }
                 } catch (const std::exception& e) {
-                    found.store(true, std::memory_order_relaxed);
-                    std::lock_guard<std::mutex> lock(result_mutex);
-                    final_result.error = e.what();
+                    coordinator.record_error(final_result, e.what());
                 }
             }
             if (lane < final_result.device_hashes.size()) {

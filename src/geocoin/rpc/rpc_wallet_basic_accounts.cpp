@@ -4,6 +4,7 @@
 #include "geocoin/rpc/rpc_encoding.hpp"
 #include "geocoin/rpc/rpc_wallet_helpers.hpp"
 #include "geocoin/rpc/rpc_params.hpp"
+#include "geocoin/wallet/address_funds.hpp"
 
 #include <cstdlib>
 #include <exception>
@@ -40,7 +41,9 @@ void RPCServer::register_wallet_basic_account_methods() {
     register_method({
         .name = "createwallet",
         .method = [this](const json& params) -> json {
-            auto& wallet = require_wallet();
+            const auto wallet_ptr = require_wallet_ptr();
+            auto& wallet = *wallet_ptr;
+            std::lock_guard<std::mutex> wallet_lock(wallet_lifecycle_mutex_);
             if (wallet.get_key_count() != 0 || std::filesystem::exists(wallet.get_file_path()))
                 throw RPCException(RPC_WALLET_ERROR, "Wallet already exists");
             std::string password = optional_param<std::string>(params, 0, "");
@@ -67,6 +70,9 @@ void RPCServer::register_wallet_basic_account_methods() {
 
             // Сохраняем кошелек
             if (!(password.empty() ? wallet.save(password) : wallet.enable_vault(password))) {
+                if (wallet.last_save_status() == wallet::Wallet::SaveStatus::FAILED) {
+                    wallet.clear();
+                }
                 throw RPCException(RPC_WALLET_ERROR, "Не удалось сохранить кошелек");
             }
 
@@ -88,17 +94,22 @@ void RPCServer::register_wallet_basic_account_methods() {
     register_method({
         .name = "getbalance",
         .method = [this](const json& params) -> json {
+            (void)params;
             auto& wallet = require_wallet();
             auto& chain_state = require_chain_state();
 
-            auto addresses = wallet.get_all_addresses();
+            const auto pending = pending_mempool_transactions(mempool_.get());
+            const auto addresses = wallet.get_spendable_addresses();
             Amount total_balance = 0;
 
             for (const auto& addr : addresses) {
-                const Amount balance = chain_state.get_balance(addr);
+                const auto funds = wallet::classify_address_funds(chain_state, addr, pending);
+                if (!funds.valid) {
+                    throw RPCException(RPC_WALLET_ERROR, "Некорректный баланс кошелька");
+                }
                 total_balance = checked_add_amount_or_throw(
                     total_balance,
-                    balance,
+                    funds.available,
                     "Переполнение баланса кошелька",
                     RPC_INTERNAL_ERROR
                 );
@@ -159,13 +170,15 @@ void RPCServer::register_wallet_basic_account_methods() {
     register_method({
         .name = "getnewaddress",
         .method = [this](const json& params) -> json {
-            auto& wallet = require_wallet();
+            const auto wallet_ptr = require_wallet_ptr();
+            auto& wallet = *wallet_ptr;
 
             std::string label = optional_param<std::string>(params, 0, "");
             std::string password = optional_param<std::string>(params, 1, "");
             utils::ScopedContainerCleanser<std::string> passwordCleanser(password);
 
-            require_wallet_password(
+            std::lock_guard<std::mutex> wallet_lock(wallet_lifecycle_mutex_);
+            const auto vault_access = require_wallet_password(
                 wallet,
                 password,
                 "Кошелек защищен паролем: укажите password вторым аргументом"
@@ -178,6 +191,9 @@ void RPCServer::register_wallet_basic_account_methods() {
 
             // Сохраняем кошелек
             if (!wallet.save(password)) {
+                if (wallet.last_save_status() == wallet::Wallet::SaveStatus::FAILED) {
+                    (void)wallet.remove_key(addr);
+                }
                 throw RPCException(RPC_WALLET_ERROR, "Не удалось сохранить кошелек");
             }
 
@@ -195,7 +211,8 @@ void RPCServer::register_wallet_basic_account_methods() {
     register_method({
         .name = "importprivkey",
         .method = [this](const json& params) -> json {
-            auto& wallet = require_wallet();
+            const auto wallet_ptr = require_wallet_ptr();
+            auto& wallet = *wallet_ptr;
 
             std::string privkey_hex = required_param(
                 params,
@@ -209,13 +226,7 @@ void RPCServer::register_wallet_basic_account_methods() {
             const bool rescan = optional_param<bool>(params, 3, true);
             const Height rescan_from = optional_param<Height>(params, 4, 0);
 
-            require_wallet_password(
-                wallet,
-                password,
-                "Кошелек защищен паролем: укажите password третьим аргументом"
-            );
-
-            // Конвертируем hex в bytes
+            // Validate key format before burning PBKDF2 rounds in require_wallet_password.
             if (privkey_hex.length() != 64) {
                 throw RPCException(RPC_INVALID_PARAMETER, "Неверная длина приватного ключа (должно быть 64 hex символа)");
             }
@@ -233,15 +244,27 @@ void RPCServer::register_wallet_basic_account_methods() {
                 throw RPCException(RPC_WALLET_ERROR, "Не удалось вычислить адрес из приватного ключа");
             }
 
+            std::lock_guard<std::mutex> wallet_lock(wallet_lifecycle_mutex_);
+            const auto vault_access = require_wallet_password(
+                wallet,
+                password,
+                "Кошелек защищен паролем: укажите password третьим аргументом"
+            );
+
             // Re-importing the same key is intentionally idempotent. This lets
             // callers resume an incomplete history scan from next_height after
             // temporarily unavailable or pruned block data has been restored.
             wallet::KeyInfo existing_key;
             bool already_imported = wallet.get_key_info(addr, existing_key);
-            if (!already_imported && !wallet.import_private_key(private_key, label)) {
-                // A concurrent request may have inserted the same key between
-                // the lookup and import. Re-read it before reporting failure.
-                already_imported = wallet.get_key_info(addr, existing_key);
+            bool inserted_new_key = false;
+            if (!already_imported) {
+                if (wallet.import_private_key(private_key, label)) {
+                    inserted_new_key = true;
+                } else {
+                    // A concurrent request may have inserted the same key between
+                    // the lookup and import. Re-read it before reporting failure.
+                    already_imported = wallet.get_key_info(addr, existing_key);
+                }
             }
             if (already_imported) {
                 if (existing_key.private_key.size() != private_key.size() ||
@@ -279,6 +302,10 @@ void RPCServer::register_wallet_basic_account_methods() {
             // Persist the imported key together with any history and anchored
             // scan progress that was recovered above.
             if (!wallet.save(password)) {
+                if (inserted_new_key &&
+                    wallet.last_save_status() == wallet::Wallet::SaveStatus::FAILED) {
+                    (void)wallet.remove_key(addr);
+                }
                 throw RPCException(RPC_WALLET_ERROR, "Не удалось сохранить кошелек");
             }
 
@@ -310,7 +337,8 @@ void RPCServer::register_wallet_basic_account_methods() {
     register_method({
         .name = "dumpprivkey",
         .method = [this](const json& params) -> json {
-            auto& wallet = require_wallet();
+            const auto wallet_ptr = require_wallet_ptr();
+            auto& wallet = *wallet_ptr;
 
             std::string address_str = required_param(
                 params,
@@ -321,13 +349,16 @@ void RPCServer::register_wallet_basic_account_methods() {
             std::string password = optional_param<std::string>(params, 1, "");
             utils::ScopedContainerCleanser<std::string> passwordCleanser(password);
 
-            require_wallet_password(
+            Address address(address_str);
+            if (!wallet.has_key(address)) {
+                throw RPCException(RPC_WALLET_ERROR, "Адрес не найден в кошельке");
+            }
+
+            const auto vault_access = require_wallet_password(
                 wallet,
                 password,
                 "Кошелек защищен паролем: укажите password вторым аргументом"
             );
-
-            Address address(address_str);
 
             bytes private_key;
             utils::ScopedContainerCleanser<bytes> privateKeyCleanser(private_key);

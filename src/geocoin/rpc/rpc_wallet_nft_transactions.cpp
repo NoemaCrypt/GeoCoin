@@ -74,17 +74,13 @@ void RPCServer::register_wallet_nft_transaction_methods() {
     register_method({
         .name = "createnft",
         .method = [this](const json& params) -> json {
-            auto& wallet = require_wallet();
+            const auto wallet_ptr = require_wallet_ptr();
+            auto& wallet = *wallet_ptr;
             auto& chain_state = require_chain_state();
 
             const json& request = required_object_param(params, 0, "createnft requires an object parameter");
             std::string password = optional_object_password(request);
             utils::ScopedContainerCleanser<std::string> passwordCleanser(password);
-            require_wallet_password(
-                wallet,
-                password,
-                "Кошелек защищен паролем: укажите password в объекте запроса"
-            );
             const json& metadata_json = required_object_field(request, "metadata", "metadata is required");
             nft::NFTMetadata defaults;
             defaults.creator = wallet.get_address().str();
@@ -102,6 +98,11 @@ void RPCServer::register_wallet_nft_transaction_methods() {
                 throw RPCException(RPC_INVALID_PARAMETER, "royalty_percent must be in range 0..10000");
             }
             const Amount fee = optional_fee_from_rpc(request);
+            const auto vault_access = require_wallet_password(
+                wallet,
+                password,
+                "Кошелек защищен паролем: укажите password в объекте запроса"
+            );
 
             std::shared_ptr<state::ChainState> chain_state_ptr(&chain_state, [](state::ChainState*){});
             core::Transaction tx;
@@ -132,20 +133,24 @@ void RPCServer::register_wallet_nft_transaction_methods() {
     register_method({
         .name = "transfernft",
         .method = [this](const json& params) -> json {
-            auto& wallet = require_wallet();
+            const auto wallet_ptr = require_wallet_ptr();
+            auto& wallet = *wallet_ptr;
             auto& chain_state = require_chain_state();
 
             const json& request = required_object_param(params, 0, "transfernft requires an object parameter");
             std::string password = optional_object_password(request);
             utils::ScopedContainerCleanser<std::string> passwordCleanser(password);
-            require_wallet_password(
+            const Hash256 nft_id = required_hash256_field(request, "nft_id", "nft_id must be a 32-byte hex string");
+            const Address to(required_string_field(request, "to", "to address is required").get<std::string>());
+            if (!crypto::verify_address(to)) {
+                throw RPCException(RPC_INVALID_ADDRESS_OR_KEY, "invalid recipient address");
+            }
+            const Amount fee = optional_fee_from_rpc(request);
+            const auto vault_access = require_wallet_password(
                 wallet,
                 password,
                 "Кошелек защищен паролем: укажите password в объекте запроса"
             );
-            const Hash256 nft_id = required_hash256_field(request, "nft_id", "nft_id must be a 32-byte hex string");
-            const Address to(required_string_field(request, "to", "to address is required").get<std::string>());
-            const Amount fee = optional_fee_from_rpc(request);
 
             std::shared_ptr<state::ChainState> chain_state_ptr(&chain_state, [](state::ChainState*){});
             core::Transaction tx;
@@ -176,19 +181,20 @@ void RPCServer::register_wallet_nft_transaction_methods() {
     register_method({
         .name = "burnnft",
         .method = [this](const json& params) -> json {
-            auto& wallet = require_wallet();
+            const auto wallet_ptr = require_wallet_ptr();
+            auto& wallet = *wallet_ptr;
             auto& chain_state = require_chain_state();
 
             const json& request = required_object_param(params, 0, "burnnft requires an object parameter");
             std::string password = optional_object_password(request);
             utils::ScopedContainerCleanser<std::string> passwordCleanser(password);
-            require_wallet_password(
+            const Hash256 nft_id = required_hash256_field(request, "nft_id", "nft_id must be a 32-byte hex string");
+            const Amount fee = optional_fee_from_rpc(request);
+            const auto vault_access = require_wallet_password(
                 wallet,
                 password,
                 "Кошелек защищен паролем: укажите password в объекте запроса"
             );
-            const Hash256 nft_id = required_hash256_field(request, "nft_id", "nft_id must be a 32-byte hex string");
-            const Amount fee = optional_fee_from_rpc(request);
 
             std::shared_ptr<state::ChainState> chain_state_ptr(&chain_state, [](state::ChainState*){});
             core::Transaction tx;

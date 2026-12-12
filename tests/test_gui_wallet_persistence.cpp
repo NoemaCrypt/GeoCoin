@@ -1,5 +1,7 @@
 #include "test_utils.hpp"
 #include "walletmodel.h"
+#include "geocoin/crypto/addresses.hpp"
+#include "geocoin/utils/bytes.hpp"
 
 #include <QApplication>
 #include <QDir>
@@ -254,7 +256,7 @@ void check_staged_paths_and_locks()
     geocoin::test::expect(!contender.model.stageWallet(first, password) && contender.model.walletOperationCode() == QStringLiteral("wallet_lock"),
         "per-wallet lock collides even with a different node directory");
     QProcess child;
-    child.start(QCoreApplication::applicationFilePath(), {QStringLiteral("-platform"), QStringLiteral("offscreen"),
+    child.start(QCoreApplication::applicationFilePath(), {QStringLiteral("-platform"), QGuiApplication::platformName(),
         QStringLiteral("--wallet-lock-probe"), first});
     geocoin::test::expect(child.waitForFinished(15000) && child.exitStatus() == QProcess::NormalExit && child.exitCode() == 0,
         "wallet lock also excludes a second process");
@@ -270,6 +272,93 @@ void check_staged_paths_and_locks()
     quiesce_and_close(active.model);
     active.model.closeWallet();
     geocoin::test::expect(!active.model.isWalletLoaded(), "double close is idempotent after quiescing");
+}
+
+void check_replace_import_quiesce_and_atomicity()
+{
+    QTemporaryDir dir;
+    QTemporaryDir lockOwnerDir;
+    geocoin::test::expect(dir.isValid() && lockOwnerDir.isValid(), "replace-import temp directories");
+
+    const QString initialPwd = QStringLiteral("initial-passphrase");
+    const QString replacementPwd = QStringLiteral("replacement-passphrase");
+
+    geocoin::bytes replacementKey(32, 0);
+    replacementKey.back() = 0x7a;
+    geocoin::Address expectedReplacementAddress;
+    geocoin::test::expect(
+        geocoin::crypto::compute_address_from_private_key(replacementKey, expectedReplacementAddress),
+        "derive expected replacement address");
+    const QString replacementKeyHex = QString::fromStdString(geocoin::utils::bytes_to_hex(replacementKey));
+    const QString expectedAddressStr = QString::fromStdString(expectedReplacementAddress.str());
+
+    Model session(dir.path());
+    geocoin::test::expect(session.model.createWallet(session.path, initialPwd), "create initial wallet");
+    const auto originalWallet = session.model.getWallet();
+    const QString originalAddress = session.model.getAddress();
+    geocoin::test::expect(originalAddress != expectedAddressStr, "replacement key differs from initial key");
+
+    // 1. Replace-mode import must refuse an unquiesced live wallet without mutating it.
+    geocoin::test::expect(!session.model.importPrivateKey(replacementKeyHex, replacementPwd, false),
+                          "F-GUI-03: replace import rejects unquiesced live wallet");
+    geocoin::test::expect(session.model.walletOperationCode() == QStringLiteral("wallet_busy"),
+                          "F-GUI-03: unquiesced replace import reports wallet_busy");
+    geocoin::test::expect(session.model.getWallet() == originalWallet &&
+                          session.model.getAddress() == originalAddress &&
+                          !session.model.hasUnsavedChanges(),
+                          "F-GUI-03: unquiesced rejection preserves active wallet untouched");
+
+    // 2. Quiesced replace import with invalid key preserves original wallet untouched.
+    quiesce(session.model);
+    geocoin::test::expect(!session.model.importPrivateKey(QStringLiteral("not-hex"), replacementPwd, false),
+                          "F-GUI-03: invalid key fails replace import");
+    geocoin::test::expect(session.model.walletOperationCode() == QStringLiteral("invalid_key"),
+                          "F-GUI-03: invalid key reports invalid_key");
+    geocoin::test::expect(session.model.getWallet() == originalWallet &&
+                          session.model.getAddress() == originalAddress,
+                          "F-GUI-03: invalid key preserves original wallet untouched");
+    session.model.resumeWalletActivity();
+
+    // 3. Quiesced replace import when backup lock fails emits walletSaveError and preserves live wallet.
+    QString saveError;
+    geocoin::test::expect(session.model.saveWallet(initialPwd, &saveError), "create .bak file for lock contention");
+    int saveErrorCount = 0;
+    QObject::connect(&session.model, &WalletModel::walletSaveError,
+                     [&saveErrorCount](const QString&) { ++saveErrorCount; });
+    {
+        Model backupOwner(lockOwnerDir.path());
+        geocoin::test::expect(backupOwner.model.loadWallet(session.path + QStringLiteral(".bak"), initialPwd),
+                              "lock .bak with independent WalletModel");
+        quiesce(session.model);
+        geocoin::test::expect(!session.model.importPrivateKey(replacementKeyHex, replacementPwd, false),
+                              "F-GUI-03: replace import fails when backup lock is contended");
+        geocoin::test::expect(session.model.walletOperationCode() == QStringLiteral("backup_lock") &&
+                              saveErrorCount == 1,
+                              "F-GUI-03: contended backup lock reports backup_lock and emits walletSaveError");
+        geocoin::test::expect(session.model.getWallet() == originalWallet &&
+                              session.model.getAddress() == originalAddress,
+                              "F-GUI-03: failed save leaves original wallet untouched");
+        session.model.resumeWalletActivity();
+        quiesce_and_close(backupOwner.model);
+    }
+
+    // 4. Quiesced replace import succeeds atomically and resumes wallet activity.
+    quiesce(session.model);
+    geocoin::test::expect(session.model.importPrivateKey(replacementKeyHex, replacementPwd, false),
+                          "F-GUI-03: quiesced replace import succeeds");
+    geocoin::test::expect(session.model.getWallet() != originalWallet &&
+                          session.model.getAddress() == expectedAddressStr &&
+                          !session.model.hasUnsavedChanges(),
+                          "F-GUI-03: replace import swaps to staged wallet cleanly");
+    geocoin::test::expect(!session.model.isQuiesced(),
+                          "F-GUI-03: replace import resumes wallet activity after swap");
+
+    quiesce_and_close(session.model);
+    geocoin::test::expect(!session.model.loadWallet(session.path, initialPwd),
+                          "F-GUI-03: old password no longer opens replaced wallet");
+    geocoin::test::expect(session.model.loadWallet(session.path, replacementPwd) &&
+                          session.model.getAddress() == expectedAddressStr,
+                          "F-GUI-03: replaced wallet persists durably on disk");
 }
 
 } // namespace
@@ -297,6 +386,7 @@ int main(int argc, char** argv)
         check_unencrypted_wallet_can_be_encrypted();
         check_corrupt_file_recovery();
         check_staged_paths_and_locks();
+        check_replace_import_quiesce_and_atomicity();
         std::cout << "GUI wallet persistence tests passed\n";
         return 0;
     } catch (const std::exception& error) {

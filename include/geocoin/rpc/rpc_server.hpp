@@ -191,6 +191,7 @@ private:
 
     core::Blockchain& require_blockchain() const;
     wallet::Wallet& require_wallet() const;
+    std::shared_ptr<wallet::Wallet> require_wallet_ptr() const;
     state::ChainState& require_chain_state() const;
     network::Mempool& require_mempool() const;
     network::PeerManager& require_peer_manager() const;
@@ -229,6 +230,7 @@ private:
 
     // Thread safety
     mutable std::mutex lifecycle_mutex_;
+    mutable std::mutex wallet_lifecycle_mutex_;
     mutable std::mutex mutex_;
     mutable std::mutex auth_failures_mutex_;
     struct AuthFailureState {

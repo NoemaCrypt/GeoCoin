@@ -1,6 +1,7 @@
 // GeoCoinCoreBridge — ObjC bridge over src/qt WalletModel/ClientModel (Qt Core models reused 1:1).
 #import <Foundation/Foundation.h>
 #import <AppKit/AppKit.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 class WalletModel;
@@ -13,7 +14,7 @@ class MiningPage;
 NS_ASSUME_NONNULL_BEGIN
 
 typedef void (^GeoCountsBlock)(NSInteger count);
-typedef void (^GeoBalanceBlock)(double available, double pending, double immature, double watchOnly);
+typedef void (^GeoBalanceBlock)(int64_t available, int64_t pending, int64_t immature, int64_t watchOnly);
 typedef void (^GeoAddressBlock)(NSString* address);
 typedef void (^GeoEmptyBlock)(void);
 typedef void (^GeoMessageBlock)(NSString* title, NSString* message, NSUInteger style);
@@ -76,6 +77,8 @@ typedef void (^GeoGpuExitBlock)(NSInteger exitCode);
 - (nullable NSImage*)logoImage;         // :/images/logo.png
 - (nullable NSImage*)backgroundImageForTheme:(NSString*)theme;
 - (NSArray<NSNumber*>*)watchOnlyBalances;
+- (NSString*)formatAmountWithUnit:(int64_t)angles;
+- (NSString*)formatBalanceTotalWithUnit:(int64_t)available pending:(int64_t)pending immature:(int64_t)immature;
 - (NSString*)localized:(NSString*)source context:(NSString*)context;
 - (void)updateSyncProgress:(double)progress current:(NSInteger)current target:(NSInteger)target;
 - (void)observeAddress:(GeoAddressBlock)observer;
@@ -97,8 +100,6 @@ typedef void (^GeoGpuExitBlock)(NSInteger exitCode);
 // QAbstractTableModel snapshots (DisplayRole cells) for NSTableView sources.
 - (NSArray<NSDictionary<NSString*, NSString*>*>*)transactions;  // TransactionTableModel
 - (NSArray<NSDictionary<NSString*, NSString*>*>*)addressBook;   // AddressTableModel
-/// WalletModel::sendCoins(address, amount satoshi, fee satoshi, password)
-- (NSInteger)sendCoinsTo:(NSString*)address amount:(double)amountGEO fee:(double)feeGEO;
 - (NSString*)standardFee;
 - (void)confirmSendCoinsTo:(NSString*)address amount:(NSString*)amount fee:(NSString*)fee
                   window:(nullable NSWindow*)window completion:(GeoEmptyBlock)completion;

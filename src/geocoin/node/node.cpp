@@ -526,6 +526,9 @@ Node::~Node() {
 void Node::stop() {
     std::lock_guard<std::mutex> stop_lock(stop_control_mutex_);
     std::unique_lock<std::mutex> lifecycle_lock(lifecycle_control_mutex_);
+    lifecycle_cv_.wait(lifecycle_lock, [this]() {
+        return lifecycle_state_ != LifecycleState::STARTING;
+    });
     if (lifecycle_state_ == LifecycleState::STOPPED) {
         return;
     }
@@ -545,6 +548,8 @@ void Node::stop() {
     shutdown_runtime_components();
     lifecycle_lock.lock();
     lifecycle_state_ = LifecycleState::STOPPED;
+    lifecycle_lock.unlock();
+    lifecycle_cv_.notify_all();
 }
 
 bool Node::start(const bytes& private_key) {
@@ -552,7 +557,7 @@ bool Node::start(const bytes& private_key) {
 }
 
 NodeStartResult Node::start_with_result(const bytes& private_key) {
-    std::lock_guard<std::mutex> lifecycle_lock(lifecycle_control_mutex_);
+    std::unique_lock<std::mutex> lifecycle_lock(lifecycle_control_mutex_);
     if (lifecycle_state_ != LifecycleState::CREATED) {
         if (lifecycle_state_ == LifecycleState::STOPPED) {
             GEO_LOG_WARN("node", "A stopped Node instance cannot be restarted; construct a new Node");
@@ -566,10 +571,16 @@ NodeStartResult Node::start_with_result(const bytes& private_key) {
 
     private_key_ = private_key;
 
-    const auto fail_start = [this](NodeStartFailure failure, const std::string& reason) {
+    const auto fail_start = [&](NodeStartFailure failure, const std::string& reason) {
         GEO_LOG_ERROR("node", "Node startup failed: " << reason);
+        if (lifecycle_lock.owns_lock()) {
+            lifecycle_lock.unlock();
+        }
         shutdown_runtime_components();
+        lifecycle_lock.lock();
         lifecycle_state_ = LifecycleState::STOPPED;
+        lifecycle_lock.unlock();
+        lifecycle_cv_.notify_all();
         return NodeStartResult{failure, reason};
     };
 
@@ -582,6 +593,13 @@ NodeStartResult Node::start_with_result(const bytes& private_key) {
                 config_error.empty() ? "invalid runtime configuration" : config_error
             );
         }
+
+        // Release lifecycle_control_mutex_ before blocking/slow startup phases
+        // so concurrent observers do not stall and fail_start rollback cannot
+        // deadlock while joining workers. Concurrent stop() waits on
+        // lifecycle_cv_ until startup leaves STARTING.
+        lifecycle_lock.unlock();
+
         exception_context = NodeStartFailure::ACTIVATION_MANIFEST;
         load_activation_manifest();
 
@@ -641,7 +659,6 @@ NodeStartResult Node::start_with_result(const bytes& private_key) {
         );
     }
 
-    lifecycle_state_ = LifecycleState::RUNNING;
     GEO_METRIC_INC("node.start_total", 1);
 
     if (detail::node_verbose_enabled()) {
@@ -651,6 +668,11 @@ NodeStartResult Node::start_with_result(const bytes& private_key) {
         LogPrintf("  Height: %llu\n", static_cast<unsigned long long>(blockchain_->get_height()));
         LogPrintf("  Supply: %lld angles\n", static_cast<long long>(chain_state_->get_total_supply()));
     }
+
+    lifecycle_lock.lock();
+    lifecycle_state_ = LifecycleState::RUNNING;
+    lifecycle_lock.unlock();
+    lifecycle_cv_.notify_all();
 
     return {NodeStartFailure::NONE, {}};
 }

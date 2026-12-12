@@ -15,6 +15,21 @@
 
 namespace geocoin::core {
 
+namespace {
+
+bool has_unresolved_active_chain_transition(
+    const std::shared_ptr<storage::BlockStorage>& block_storage
+) {
+    if (!block_storage) {
+        return false;
+    }
+    storage::ActiveChainTransitionRecord pending;
+    return block_storage->get_active_chain_transition(pending) !=
+           storage::ActiveChainTransitionReadResult::NOT_FOUND;
+}
+
+} // namespace
+
 bool Blockchain::is_chain_valid(chain::BlockIndex* tip) {
     if (!tip) {
         return false;
@@ -26,6 +41,9 @@ bool Blockchain::is_chain_valid(chain::BlockIndex* tip) {
     for (auto* index = tip; index; index = index->prev) {
         GEO_METRIC_INC("blockchain.ancestry_entries_checked_total", 1);
         if (index->is_failed()) return false;
+        if (chain_active_.tip() && !chain_active_.contains(index) && !index->has_data()) {
+            return false;
+        }
         if (valid_ancestry_.contains(index)) break;
         checked.push_back(index);
     }
@@ -211,6 +229,9 @@ bool Blockchain::connect_tip(consensus::ValidationState& state, chain::BlockInde
     if (!index) {
         return state.error("null index");
     }
+    if (has_unresolved_active_chain_transition(block_storage_)) {
+        return state.error("unresolved active-chain transition");
+    }
     Block block;
     if (!load_block_from_disk(index, block)) {
         return state.error("failed to load block from disk");
@@ -239,8 +260,7 @@ bool Blockchain::connect_tip(consensus::ValidationState& state, chain::BlockInde
 
     // Если apply_block прошёл — undo гарантирован (ChainState enforce).
     index->status |= chain::BlockStatus::HAVE_UNDO;
-    index->status |= chain::BlockStatus::VALID_CHAIN;
-    index->status |= chain::BlockStatus::VALID_SCRIPTS;
+    index->raise_validity(chain::BlockStatus::VALID_SCRIPTS);
 
     // Важно: active-chain индекс = SoT, поэтому любые ошибки персистентности
     // должны приводить к откату применения блока.
@@ -271,6 +291,10 @@ bool Blockchain::connect_tip(consensus::ValidationState& state, chain::BlockInde
 
 bool Blockchain::disconnect_tip(consensus::ValidationState& state) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
+
+    if (has_unresolved_active_chain_transition(block_storage_)) {
+        return state.error("unresolved active-chain transition");
+    }
 
     chain::BlockIndex* tip = chain_active_.tip();
     if (!tip) {
@@ -401,6 +425,10 @@ bool Blockchain::transition_to_tip(chain::BlockIndex* best_tip, consensus::Valid
 
         while (chain_active_.tip() && chain_active_.tip() != fork) {
             if (!disconnect_tip(state)) {
+                if (has_unresolved_active_chain_transition(block_storage_) ||
+                    (chain_state_ && !chain_state_->has_derived_state_snapshot())) {
+                    return false;
+                }
                 if (!restore_old_branch()) {
                     return state.error("reorg disconnect failed and old chain recovery failed");
                 }
@@ -437,6 +465,11 @@ bool Blockchain::transition_to_tip(chain::BlockIndex* best_tip, consensus::Valid
                 // Keep the candidate retryable after the local failure is repaired.
                 if (state.is_invalid()) {
                     record_permanent_failure(idx);
+                }
+
+                if (has_unresolved_active_chain_transition(block_storage_) ||
+                    (chain_state_ && !chain_state_->has_derived_state_snapshot())) {
+                    return false;
                 }
 
                 // Откатываем всё, что успели подключить по новой ветке.
@@ -486,6 +519,7 @@ bool Blockchain::transition_to_tip(chain::BlockIndex* best_tip, consensus::Valid
         (void)chain_state_->prune_expired_undo_history();
     }
 
+    rebase_policy_checkpoint_if_needed(fork);
     maybe_update_policy_checkpoint();
 
     return true;

@@ -35,7 +35,7 @@ inline std::string read_secret_file(
 #if defined(_WIN32)
     ScopedWindowsHandle handle(::CreateFileW(
         path.c_str(),
-        GENERIC_READ | READ_CONTROL | WRITE_DAC,
+        GENERIC_READ | READ_CONTROL,
         FILE_SHARE_READ,
         nullptr,
         OPEN_EXISTING,
@@ -49,7 +49,7 @@ inline std::string read_secret_file(
 
     uint64_t file_size = 0;
     if (!is_regular_nonreparse_file(handle.get(), &file_size) ||
-        !restrict_file_to_current_user(handle.get()) ||
+        !is_file_private_to_current_user(handle.get()) ||
         file_size == 0 || file_size > max_secret_size + 2) {
         throw std::runtime_error(std::string(label) +
             " file must be a private regular file of bounded size: " + path.string());
@@ -70,6 +70,9 @@ inline std::string read_secret_file(
     }
 #else
     int open_flags = O_RDONLY;
+#ifdef O_NONBLOCK
+    open_flags |= O_NONBLOCK;
+#endif
 #ifdef O_NOFOLLOW
     open_flags |= O_NOFOLLOW;
 #endif

@@ -441,13 +441,13 @@ bool AddrMan::evict_one_unlocked(const std::string& preferred_group) {
             }
             continue;
         }
-        if (a.last_try != b.last_try) {
-            if (a.last_try < b.last_try) {
+        if (a.attempts != b.attempts) {
+            if (a.attempts > b.attempts) {
                 best = it;
             }
             continue;
         }
-        if (a.attempts > b.attempts) {
+        if (a.last_try < b.last_try) {
             best = it;
         }
     }

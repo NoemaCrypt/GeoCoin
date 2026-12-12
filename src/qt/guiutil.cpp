@@ -38,6 +38,8 @@
 #include <algorithm>
 #include <filesystem>
 #include <limits>
+#include <vector>
+#include <openssl/crypto.h>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -130,9 +132,27 @@ void cleanseQString(QString& value)
     if (value.isEmpty()) {
         return;
     }
-    value.detach();
-    value.fill(QChar(0));
+    if (value.isDetached()) {
+        OPENSSL_cleanse(value.data(), static_cast<size_t>(value.size()) * sizeof(QChar));
+    }
     value.clear();
+}
+
+void scrubLineEdit(QLineEdit* edit)
+{
+    if (!edit) {
+        return;
+    }
+    QString captured = edit->text();
+    if (!captured.isEmpty()) {
+        edit->setText(QString(captured.size(), QChar(0)));
+    }
+    edit->clear();
+    // QLineEdit::clear() pushes a removal onto the undo stack instead of
+    // clearing it; setText(QString()) resets QWidgetLineControl::m_history
+    // and drops any remaining widget COW reference before cleansing.
+    edit->setText(QString());
+    cleanseQString(captured);
 }
 
 void cleanseString(std::string& value)
@@ -145,7 +165,7 @@ bool readPrivateKeyFileHex(
     QString& privateKeyHex,
     QString& error
 ) {
-    privateKeyHex.clear();
+    cleanseQString(privateKeyHex);
     error.clear();
     if (path.trimmed().isEmpty()) {
         error = QObject::tr("Private key file path is empty");
@@ -166,32 +186,56 @@ bool readPrivateKeyFileHex(
         return false;
     }
 
-    QString candidate = QString::fromUtf8(secret.data(), static_cast<int>(secret.size()));
-    ScopedQStringCleanser candidateCleanser(candidate);
-    if (candidate.startsWith(QStringLiteral("Private Key"), Qt::CaseInsensitive)) {
-        const qsizetype separator = candidate.indexOf(QLatin1Char(':'));
-        if (separator < 0) {
+    size_t start = 0;
+    size_t end = secret.size();
+    constexpr const char kLabelPrefix[] = "private key";
+    constexpr size_t kLabelPrefixLen = sizeof(kLabelPrefix) - 1;
+    auto asciiLower = [](unsigned char c) -> unsigned char {
+        return (c >= 'A' && c <= 'Z') ? static_cast<unsigned char>(c - 'A' + 'a') : c;
+    };
+    auto isAsciiSpace = [](unsigned char c) -> bool {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v';
+    };
+
+    bool hasLabelPrefix = secret.size() >= kLabelPrefixLen;
+    for (size_t i = 0; hasLabelPrefix && i < kLabelPrefixLen; ++i) {
+        if (asciiLower(static_cast<unsigned char>(secret[i])) !=
+            static_cast<unsigned char>(kLabelPrefix[i])) {
+            hasLabelPrefix = false;
+        }
+    }
+    if (hasLabelPrefix) {
+        const size_t separator = secret.find(':');
+        if (separator == std::string::npos) {
             error = QObject::tr("Private key file has an invalid label");
             return false;
         }
-        candidate = candidate.mid(separator + 1).trimmed();
+        start = separator + 1;
+        while (start < end && isAsciiSpace(static_cast<unsigned char>(secret[start]))) {
+            ++start;
+        }
+        while (end > start && isAsciiSpace(static_cast<unsigned char>(secret[end - 1]))) {
+            --end;
+        }
     }
 
-    if (candidate.size() != 64) {
+    const size_t hexLen = end - start;
+    if (hexLen != 64) {
         error = QObject::tr("Private key file must contain exactly one 32-byte hex key");
         return false;
     }
-    for (const QChar ch : candidate) {
-        const bool isHex = (ch >= QLatin1Char('0') && ch <= QLatin1Char('9')) ||
-            (ch >= QLatin1Char('a') && ch <= QLatin1Char('f')) ||
-            (ch >= QLatin1Char('A') && ch <= QLatin1Char('F'));
+    for (size_t i = start; i < end; ++i) {
+        const unsigned char ch = static_cast<unsigned char>(secret[i]);
+        const bool isHex = (ch >= '0' && ch <= '9') ||
+            (ch >= 'a' && ch <= 'f') ||
+            (ch >= 'A' && ch <= 'F');
         if (!isHex) {
             error = QObject::tr("Private key file contains non-hex characters");
             return false;
         }
     }
 
-    privateKeyHex = candidate;
+    privateKeyHex = QString::fromLatin1(secret.data() + start, static_cast<int>(hexLen));
     return true;
 }
 
@@ -581,17 +625,55 @@ bool getStyledText(QWidget* parent,
                    int echoMode,
                    const QString& initialValue)
 {
+    if (QCoreApplication::closingDown()) {
+        return false;
+    }
+    const bool sensitive = static_cast<QLineEdit::EchoMode>(echoMode) != QLineEdit::Normal;
     QInputDialog dialog(parent);
     dialog.setWindowTitle(title);
     dialog.setLabelText(label);
     dialog.setTextEchoMode(static_cast<QLineEdit::EchoMode>(echoMode));
     dialog.setTextValue(initialValue);
     applyDialogStyle(&dialog);
-    if (dialog.exec() != QDialog::Accepted) {
-        return false;
+    const bool accepted = dialog.exec() == QDialog::Accepted;
+    if (sensitive) {
+        QString dialogValue = dialog.textValue();
+        const QList<QLineEdit*> edits = dialog.findChildren<QLineEdit*>();
+        std::vector<QString> editValues;
+        editValues.reserve(static_cast<size_t>(edits.size()));
+        for (QLineEdit* edit : edits) {
+            if (edit) {
+                editValues.push_back(edit->text());
+            }
+        }
+        if (accepted) {
+            cleanseQString(text);
+            text = QString(dialogValue.constData(), dialogValue.size());
+        }
+        for (QLineEdit* edit : edits) {
+            if (!edit) {
+                continue;
+            }
+            const int len = edit->text().size();
+            if (len > 0) {
+                edit->setText(QString(len, QChar(0)));
+            }
+            edit->clear();
+            edit->setText(QString());
+        }
+        const int dialogLen = dialogValue.size();
+        if (dialogLen > 0) {
+            dialog.setTextValue(QString(dialogLen, QChar(0)));
+        }
+        dialog.setTextValue(QString());
+        cleanseQString(dialogValue);
+        for (QString& value : editValues) {
+            cleanseQString(value);
+        }
+    } else if (accepted) {
+        text = dialog.textValue();
     }
-    text = dialog.textValue();
-    return true;
+    return accepted;
 }
 
 QString messageBoxStyleSheet(const QString& theme)
@@ -936,6 +1018,9 @@ QMessageBox::StandardButton showStyledMessageBox(
     QMessageBox::StandardButtons buttons,
     QMessageBox::StandardButton defaultButton
 ) {
+    if (QCoreApplication::closingDown()) {
+        return QMessageBox::NoButton;
+    }
     QMessageBox msgBox(parent);
     msgBox.setWindowTitle(title);
     msgBox.setText(text);

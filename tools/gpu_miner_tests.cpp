@@ -238,6 +238,189 @@ void test_sessions()
         } catch (const gm::Cancelled&) {}
     }
 }
+
+void test_template_nonce_continuation()
+{
+    // Direct unit checks on TemplateNonceTracker (F-TOOLS-05).
+    gm::TemplateNonceTracker tracker;
+    std::vector<geocoin::byte> header_a(124, 0x22);
+    check(tracker.start_nonce_for(header_a, 0x207fffff) == 0, "initial GPU start_nonce is 0");
+    tracker.advance({100, 200}, 300);
+    // Changing nonce bytes [116..123] does not alter the template prefix.
+    header_a[116] = 0xff;
+    header_a[123] = 0x55;
+    check(tracker.start_nonce_for(header_a, 0x207fffff) == 400, "GPU unchanged refresh advances by max_lane * lanes");
+    tracker.advance({150, 50}, 200);
+    check(tracker.start_nonce_for(header_a, 0x207fffff) == 700, "GPU second unchanged refresh accumulates span");
+    // Changing any byte in header prefix [0..115] resets start_nonce to 0.
+    auto header_b = header_a;
+    header_b[4] ^= 0x01;
+    check(tracker.start_nonce_for(header_b, 0x207fffff) == 0, "GPU changed header prefix resets start_nonce");
+    tracker.advance({(std::numeric_limits<uint64_t>::max)() / 2 + 10, 1}, 0);
+    // Safe uint64_t wraparound without UB.
+    const uint64_t wrapped = tracker.start_nonce_for(header_b, 0x207fffff);
+    check(wrapped == 18, "GPU nonce span wraps cleanly modulo 2^64");
+    // Changing bits resets start_nonce to 0.
+    check(tracker.start_nonce_for(header_b, 0x207ffffe) == 0, "GPU changed bits resets start_nonce");
+
+    // End-to-end run_session check across refreshes & template change.
+    Options opts;
+    opts.blocks = 1;
+    gm::StdinControl control(false);
+    int rpc_templates = 0;
+    std::vector<uint64_t> observed_start_nonces;
+    const std::string prefix_a(232, '1'); // 116 bytes
+    const std::string prefix_b = "22" + std::string(230, '1');
+    Capture capture;
+    const int rc = run_session(opts, gm::Backend::Cuda, control,
+        [&](const std::string& method, const json&) -> json {
+            if (method == "submitblock") return nullptr;
+            ++rpc_templates;
+            if (rpc_templates == 1) {
+                return {{"bits", uint32_t{0x207fffff}}, {"blockhex", prefix_a + std::string(16, '0')}, {"height", 1}};
+            }
+            if (rpc_templates == 2) {
+                // Same prefix[0..115] and bits, different nonce bytes [116..123].
+                return {{"bits", uint32_t{0x207fffff}}, {"blockhex", prefix_a + std::string(16, 'f')}, {"height", 1}};
+            }
+            if (rpc_templates == 3) {
+                return {{"bits", uint32_t{0x207fffff}}, {"blockhex", prefix_a + std::string(16, '0')}, {"height", 1}};
+            }
+            // Template changed on refresh 4.
+            return {{"bits", uint32_t{0x207fffff}}, {"blockhex", prefix_b + std::string(16, '0')}, {"height", 2}};
+        },
+        [&](const gm::MiningJob& job) {
+            observed_start_nonces.push_back(job.start_nonce);
+            gm::MiningResult result;
+            result.backend = "cuda";
+            result.devices = {device(0), device(1)};
+            if (observed_start_nonces.size() == 1) {
+                result.device_hashes = {100, 200};
+                result.hashes = 300;
+                result.timed_out = true;
+                result.error = "cuda mining timeout";
+            } else if (observed_start_nonces.size() == 2) {
+                result.device_hashes = {150, 50};
+                result.hashes = 200;
+                result.timed_out = true;
+                result.error = "cuda mining timeout";
+            } else if (observed_start_nonces.size() == 3) {
+                result.device_hashes = {25, 25};
+                result.hashes = 50;
+                result.timed_out = true;
+                result.error = "cuda mining timeout";
+            } else {
+                result.device_hashes = {10, 10};
+                result.hashes = 20;
+                result.found = true;
+                result.nonce = 7;
+            }
+            return result;
+        });
+    check(rc == 0, "GPU nonce continuation session succeeded");
+    check(observed_start_nonces == std::vector<uint64_t>({0, 400, 700, 0}),
+          "GPU run_session advanced start_nonce on unchanged refreshes and reset on template change");
+}
+
+void test_multi_gpu_coordinator_and_found_priority()
+{
+    // F-TOOLS-13: MultiGpuCoordinator separates stop vs found, preserves first error,
+    // and accepts a winning solution even after a sibling GPU records an error.
+    {
+        gm::MultiGpuCoordinator coordinator;
+        gm::MiningResult result;
+        check(!coordinator.should_stop() && !coordinator.has_found(), "coordinator starts clean");
+
+        coordinator.record_error(result, "GPU 1 ECC error");
+        check(coordinator.should_stop() && !coordinator.has_found(), "error stops workers without setting found");
+        check(result.error == "GPU 1 ECC error" && !result.found, "first error recorded without setting found");
+
+        coordinator.record_error(result, "GPU 2 secondary cancellation error");
+        check(result.error == "GPU 1 ECC error", "secondary error must not overwrite first error");
+
+        geocoin::Hash256 win_hash{};
+        win_hash.fill(0x42);
+        check(coordinator.record_solution(result, 0, 987654321ull, win_hash),
+              "solution succeeds even after sibling GPU recorded an error");
+        check(coordinator.has_found() && result.found && result.device_id == 0 &&
+              result.nonce == 987654321ull && result.hash == win_hash,
+              "winning solution fields populated atomically with found");
+        check(result.error == "GPU 1 ECC error", "recording solution preserves sibling error note");
+
+        geocoin::Hash256 late_hash{};
+        late_hash.fill(0x99);
+        check(!coordinator.record_solution(result, 2, 111ull, late_hash),
+              "second solution must not overwrite first winner");
+        check(result.nonce == 987654321ull && result.device_id == 0 && result.hash == win_hash,
+              "first winner remains intact");
+    }
+
+    // Concurrent race between solution and error workers.
+    {
+        gm::MultiGpuCoordinator coordinator;
+        gm::MiningResult result;
+        std::vector<std::thread> threads;
+        for (int i = 0; i < 4; ++i) {
+            threads.emplace_back([&, i] {
+                if (i % 2 == 0) {
+                    coordinator.record_error(result, "err-" + std::to_string(i));
+                } else {
+                    geocoin::Hash256 h{};
+                    h.fill(static_cast<uint8_t>(i));
+                    (void)coordinator.record_solution(result, i, static_cast<uint64_t>(i) * 1000ull, h);
+                }
+            });
+        }
+        for (auto& t : threads) t.join();
+        check(result.found && (result.device_id == 1 || result.device_id == 3),
+              "concurrent race still records a valid winning solution");
+        check(result.nonce == static_cast<uint64_t>(result.device_id) * 1000ull &&
+              result.hash[0] == static_cast<uint8_t>(result.device_id),
+              "winning solution fields remain mutually consistent under concurrency");
+        check(result.error == "err-0" || result.error == "err-2",
+              "first error preserved cleanly under concurrency");
+    }
+
+    // F-TOOLS-13: run_session prioritizes submitting a valid mining.found solution
+    // over a secondary sibling GPU error.
+    {
+        Options opts;
+        opts.blocks = 1;
+        opts.stats_json = true;
+        gm::StdinControl control(false);
+        bool submitted = false;
+        uint64_t submitted_nonce = 0;
+        Capture capture;
+        const int rc = run_session(opts, gm::Backend::Cuda, control,
+            [&](const std::string& method, const json& params) -> json {
+                if (method == "submitblock") {
+                    submitted = true;
+                    const auto raw = parse_hex_bytes_or_throw(params.at(0).get<std::string>(), "submitblock");
+                    submitted_nonce = 0;
+                    for (int i = 0; i < 8; ++i) {
+                        submitted_nonce |= static_cast<uint64_t>(raw[116 + i]) << (8 * i);
+                    }
+                    return nullptr;
+                }
+                return {{"bits", uint32_t{0x207fffff}}, {"blockhex", std::string(248, '0')}, {"height", 42}};
+            },
+            [&](const gm::MiningJob&) {
+                gm::MiningResult r;
+                r.backend = "cuda";
+                r.devices = {device(0), device(1)};
+                r.device_hashes = {100, 50};
+                r.hashes = 150;
+                r.found = true;
+                r.device_id = 0;
+                r.nonce = 0x0102030405060708ull;
+                r.error = "sibling GPU 1 driver reset";
+                return r;
+            });
+        check(rc == 0, "run_session succeeds when valid block found despite sibling GPU error");
+        check(submitted && submitted_nonce == 0x0102030405060708ull,
+              "valid block nonce submitted despite sibling GPU error");
+    }
+}
 } // namespace
 
 // No real backend is linked into this test executable.
@@ -298,6 +481,8 @@ int main(int argc, char** argv)
         test_rpc_errors();
         test_control();
         test_sessions();
+        test_template_nonce_continuation();
+        test_multi_gpu_coordinator_and_found_priority();
         std::cout << "GPU offline stats/retry/reset/cancel/session/schema tests passed\n";
         return 0;
     } catch (const std::exception& error) {

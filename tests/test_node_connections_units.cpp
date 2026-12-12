@@ -43,6 +43,55 @@ struct NodeTestAccess {
         return node.outbound_reconnect_targets_.count(address) > 0;
     }
 
+    static size_t reconnect_target_count(Node& node)
+    {
+        std::lock_guard<std::mutex> lock(node.outbound_reconnect_targets_mutex_);
+        return node.outbound_reconnect_targets_.size();
+    }
+
+    static void record_reconnect_target(Node& node, const std::string& address, bool manual)
+    {
+        node.record_outbound_reconnect_target_(address, manual);
+    }
+
+    static void record_reconnect_failure(Node& node, const std::string& address, bool manual_target)
+    {
+        node.record_outbound_reconnect_failure_(address, manual_target);
+    }
+
+    static std::vector<std::string> snapshot_reconnect_targets(
+        const Node& node,
+        std::set<std::string>* manual_out = nullptr
+    ) {
+        return node.snapshot_outbound_reconnect_targets_(manual_out);
+    }
+
+    static std::shared_ptr<storage::BlockStorage> block_storage(Node& node)
+    {
+        return node.block_storage_;
+    }
+
+    static void force_lifecycle_starting(Node& node)
+    {
+        std::lock_guard<std::mutex> lock(node.lifecycle_control_mutex_);
+        node.lifecycle_state_ = Node::LifecycleState::STARTING;
+    }
+
+    static void finish_forced_starting_to_running(Node& node)
+    {
+        {
+            std::lock_guard<std::mutex> lock(node.lifecycle_control_mutex_);
+            node.lifecycle_state_ = Node::LifecycleState::RUNNING;
+        }
+        node.lifecycle_cv_.notify_all();
+    }
+
+    static bool is_lifecycle_stopped(const Node& node)
+    {
+        std::lock_guard<std::mutex> lock(node.lifecycle_control_mutex_);
+        return node.lifecycle_state_ == Node::LifecycleState::STOPPED;
+    }
+
     static void publish_block_side_effects(Node& node, const core::Block& block, Height height)
     {
         services::ChainMutationEvent event;
@@ -635,6 +684,403 @@ void test_submit_transaction_lookup_and_block_callbacks()
     }
 }
 
+void test_f_node_03_closed_storage_reads_and_concurrent_stop()
+{
+    const auto dir = make_temp_dir("geocoin-fnode03-closed-reads");
+    std::error_code ec;
+    try {
+        {
+            auto config = base_config(dir);
+            config.network = "degree-load";
+            geocoin::node::Node node(config);
+            expect(node.start(make_key(0x61)), "F-NODE-03 node starts");
+
+            geocoin::core::Block genesis;
+            expect(node.get_block_by_height(0, genesis), "F-NODE-03 genesis readable while running");
+            const auto genesis_hash = genesis.get_hash();
+            const auto genesis_tx = genesis.transactions.front().get_hash();
+
+            // 1. Direct storage close while node is running: reads must return false without throwing.
+            auto storage = geocoin::node::NodeTestAccess::block_storage(node);
+            expect(storage && storage->is_open(), "F-NODE-03 storage initially open");
+            storage->close();
+
+            geocoin::core::Block out_block;
+            geocoin::core::Transaction out_tx;
+            expect(!node.get_block(genesis_hash, out_block),
+                   "F-NODE-03 get_block returns false cleanly when storage is closed");
+            expect(!node.get_block_by_height(0, out_block),
+                   "F-NODE-03 get_block_by_height returns false cleanly when storage is closed");
+            expect(!node.get_transaction(genesis_tx, out_tx),
+                   "F-NODE-03 get_transaction returns false cleanly when storage is closed");
+            expect(!node.request_witness(genesis_hash),
+                   "F-NODE-03 request_witness returns false cleanly when storage is closed");
+            (void)node.is_initial_block_download();
+
+            node.stop();
+        }
+
+        // 2. Concurrent readers racing with node.stop(): zero uncaught exceptions.
+        const auto race_dir = make_temp_dir("geocoin-fnode03-concurrent-stop");
+        {
+            auto config = base_config(race_dir);
+            config.network = "degree-load";
+            geocoin::node::Node node(config);
+            expect(node.start(make_key(0x62)), "F-NODE-03 race node starts");
+
+            geocoin::core::Block genesis;
+            expect(node.get_block_by_height(0, genesis), "F-NODE-03 race genesis readable");
+            const auto genesis_hash = genesis.get_hash();
+            const auto genesis_tx = genesis.transactions.front().get_hash();
+
+            std::atomic<bool> stop_readers{false};
+            std::atomic<int> exceptions{0};
+            std::vector<std::thread> readers;
+            for (int t = 0; t < 4; ++t) {
+                readers.emplace_back([&]() {
+                    while (!stop_readers.load(std::memory_order_acquire)) {
+                        try {
+                            geocoin::core::Block blk;
+                            geocoin::core::Transaction tx;
+                            (void)node.get_block(genesis_hash, blk);
+                            (void)node.get_block_by_height(0, blk);
+                            (void)node.get_transaction(genesis_tx, tx);
+                            (void)node.request_witness(genesis_hash);
+                            (void)node.is_initial_block_download();
+                        } catch (...) {
+                            exceptions.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                });
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            node.stop();
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            stop_readers.store(true, std::memory_order_release);
+            for (auto& th : readers) {
+                th.join();
+            }
+            expect(exceptions.load() == 0,
+                   "F-NODE-03 concurrent reads during stop() never throw uncaught exceptions");
+
+            geocoin::core::Block blk;
+            geocoin::core::Transaction tx;
+            expect(!node.get_block(genesis_hash, blk), "F-NODE-03 get_block returns false after stop");
+            expect(!node.get_block_by_height(0, blk), "F-NODE-03 get_block_by_height returns false after stop");
+            expect(!node.get_transaction(genesis_tx, tx), "F-NODE-03 get_transaction returns false after stop");
+            expect(!node.request_witness(genesis_hash), "F-NODE-03 request_witness returns false after stop");
+            (void)node.is_initial_block_download();
+        }
+        std::filesystem::remove_all(race_dir, ec);
+        std::filesystem::remove_all(dir, ec);
+    } catch (...) {
+        std::filesystem::remove_all(dir, ec);
+        throw;
+    }
+}
+
+void test_f_node_04_concurrent_stop_during_start()
+{
+    // 1. Deterministic STARTING wait: stop() waits on lifecycle_cv_ while STARTING,
+    // while get_config() does NOT block because lifecycle_control_mutex_ is unlocked!
+    {
+        const auto dir = make_temp_dir("geocoin-fnode04-starting-wait");
+        std::error_code ec;
+        try {
+            auto config = base_config(dir);
+            config.network = "degree-load";
+            geocoin::node::Node node(config);
+            geocoin::node::NodeTestAccess::force_lifecycle_starting(node);
+
+            std::atomic<bool> stop_entered{false};
+            std::atomic<bool> stop_finished{false};
+            std::thread stopper([&]() {
+                stop_entered.store(true, std::memory_order_release);
+                node.stop();
+                stop_finished.store(true, std::memory_order_release);
+            });
+
+            for (int i = 0; i < 100 && !stop_entered.load(std::memory_order_acquire); ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            expect(!stop_finished.load(std::memory_order_acquire),
+                   "F-NODE-04 stop() waits on lifecycle_cv_ while node is STARTING");
+
+            // get_config() must NOT block while STARTING + stop() is waiting!
+            const auto cfg_start = std::chrono::steady_clock::now();
+            const auto snapshot = node.get_config();
+            const auto cfg_elapsed = std::chrono::steady_clock::now() - cfg_start;
+            expect(snapshot.network == "degree-load" &&
+                       cfg_elapsed < std::chrono::milliseconds(200),
+                   "F-NODE-04 get_config() does not block while STARTING with stop() waiting");
+
+            // Duplicate start while STARTING must reject immediately with INVALID_LIFECYCLE.
+            const auto dup = node.start_with_result(make_key(0x63));
+            expect(!dup.ok() && dup.failure == geocoin::node::NodeStartFailure::INVALID_LIFECYCLE,
+                   "F-NODE-04 concurrent start during STARTING returns INVALID_LIFECYCLE");
+
+            geocoin::node::NodeTestAccess::finish_forced_starting_to_running(node);
+            stopper.join();
+            expect(stop_finished.load(std::memory_order_acquire) &&
+                       geocoin::node::NodeTestAccess::is_lifecycle_stopped(node),
+                   "F-NODE-04 stop() completes cleanly once STARTING finishes");
+            std::filesystem::remove_all(dir, ec);
+        } catch (...) {
+            std::filesystem::remove_all(dir, ec);
+            throw;
+        }
+    }
+
+    // 2. Real start_with_result() vs stop() + get_config() multi-threaded race loop.
+    for (int iter = 0; iter < 6; ++iter) {
+        const auto dir = make_temp_dir("geocoin-fnode04-race-" + std::to_string(iter));
+        std::error_code ec;
+        try {
+            auto config = base_config(dir);
+            config.network = "degree-load";
+            geocoin::node::Node node(config);
+
+            std::atomic<bool> go{false};
+            geocoin::node::NodeStartResult start_res;
+            std::thread starter([&]() {
+                while (!go.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+                start_res = node.start_with_result(make_key(static_cast<uint8_t>(0x64 + iter)));
+            });
+            std::thread stopper([&]() {
+                while (!go.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+                if (iter % 2 == 1) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(iter));
+                }
+                node.stop();
+            });
+            std::thread observer([&]() {
+                while (!go.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+                for (int k = 0; k < 20; ++k) {
+                    (void)node.get_config();
+                }
+            });
+
+            go.store(true, std::memory_order_release);
+            starter.join();
+            stopper.join();
+            observer.join();
+
+            expect(start_res.ok() ||
+                       start_res.failure == geocoin::node::NodeStartFailure::INVALID_LIFECYCLE,
+                   "F-NODE-04 concurrent start/stop finishes with valid lifecycle outcome");
+            expect(!node.is_running() &&
+                       geocoin::node::NodeTestAccess::is_lifecycle_stopped(node),
+                   "F-NODE-04 node converges cleanly to STOPPED after concurrent start/stop");
+            std::filesystem::remove_all(dir, ec);
+        } catch (...) {
+            std::filesystem::remove_all(dir, ec);
+            throw;
+        }
+    }
+}
+
+void test_f_node_08_nonblocking_connect_and_stop_race()
+{
+    // 1. While connect_to_peer() is blocked on a stalled TCP backlog, get_config()
+    // must NOT stall on lifecycle_control_mutex_.
+    {
+        const auto dir = make_temp_dir("geocoin-fnode08-nonblocking-connect");
+        std::error_code ec;
+        try {
+            geocoin::test::BoundListener stalled_listener(1);
+            std::vector<geocoin::test::TcpStream> backlog_fillers;
+            bool backlog_full = false;
+            for (size_t i = 0; i < 16; ++i) {
+                geocoin::test::TcpStream sock;
+                bool timed_out = false;
+                if (!sock.connect_within("127.0.0.1", stalled_listener.port(), 100, timed_out)) {
+                    backlog_full = timed_out;
+                    break;
+                }
+                backlog_fillers.push_back(std::move(sock));
+            }
+            expect(backlog_full, "F-NODE-08 local listener backlog filled");
+
+            auto config = base_config(dir);
+            config.network = "degree-load";
+            config.outbound_connect_timeout_ms = 500;
+            geocoin::node::Node node(config);
+            expect(node.start(make_key(0x71)), "F-NODE-08 node starts");
+
+            const std::string stalled_target =
+                "127.0.0.1:" + std::to_string(stalled_listener.port());
+            std::atomic<bool> connect_done{false};
+            bool connect_ok = true;
+            std::thread connector([&]() {
+                connect_ok = node.connect_to_peer(stalled_target);
+                connect_done.store(true, std::memory_order_release);
+            });
+
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            expect(!connect_done.load(std::memory_order_acquire),
+                   "F-NODE-08 connect_to_peer is in flight on stalled socket");
+            const auto t0 = std::chrono::steady_clock::now();
+            const auto cfg = node.get_config();
+            const auto dt = std::chrono::steady_clock::now() - t0;
+            expect(cfg.network == "degree-load" && dt < std::chrono::milliseconds(150),
+                   "F-NODE-08 get_config() does not block while connect_to_peer() is in flight");
+
+            connector.join();
+            expect(!connect_ok, "F-NODE-08 stalled connect eventually times out");
+            node.stop();
+            std::filesystem::remove_all(dir, ec);
+        } catch (...) {
+            std::filesystem::remove_all(dir, ec);
+            throw;
+        }
+    }
+
+    // 2. If stop() runs while connect_to_peer() is in flight and completes a TCP
+    // connect just after running_ drops, connect_to_peer() disconnects the newly
+    // added peer and returns false.
+    {
+        const auto dir = make_temp_dir("geocoin-fnode08-stop-race");
+        std::error_code ec;
+        try {
+            geocoin::test::BoundListener listener(1);
+            std::vector<geocoin::test::TcpStream> backlog_fillers;
+            bool backlog_full = false;
+            for (size_t i = 0; i < 16; ++i) {
+                geocoin::test::TcpStream sock;
+                bool timed_out = false;
+                if (!sock.connect_within("127.0.0.1", listener.port(), 100, timed_out)) {
+                    backlog_full = timed_out;
+                    break;
+                }
+                backlog_fillers.push_back(std::move(sock));
+            }
+            expect(backlog_full, "F-NODE-08 stop-race listener backlog filled");
+
+            auto config = base_config(dir);
+            config.network = "degree-load";
+            config.outbound_connect_timeout_ms = 1000;
+            geocoin::node::Node node(config);
+            expect(node.start(make_key(0x72)), "F-NODE-08 stop-race node starts");
+
+            const std::string target = "127.0.0.1:" + std::to_string(listener.port());
+            bool connect_ok = true;
+            std::thread connector([&]() {
+                connect_ok = node.connect_to_peer(target);
+            });
+
+            // Wait for connect_to_peer to enter connect(), then call stop()
+            // and drain one listener slot so the in-flight TCP connect succeeds
+            // right after running_ becomes false!
+            std::this_thread::sleep_for(std::chrono::milliseconds(60));
+            node.stop();
+            geocoin::test::TcpStream accepted_peer;
+            (void)listener.accept_into(accepted_peer);
+            backlog_fillers.clear();
+
+            connector.join();
+            expect(!connect_ok,
+                   "F-NODE-08 connect_to_peer returns false when node stopped during connect");
+            expect(node.get_peer_manager()->get_peer_count() == 0,
+                   "F-NODE-08 peer added concurrently with stop() is disconnected cleanly");
+            std::filesystem::remove_all(dir, ec);
+        } catch (...) {
+            std::filesystem::remove_all(dir, ec);
+            throw;
+        }
+    }
+}
+
+void test_f_node_09_reconnect_targets_lru_cap_and_failure_eviction()
+{
+    const auto dir = make_temp_dir("geocoin-fnode09-reconnect-lru");
+    std::error_code ec;
+    try {
+        auto config = base_config(dir);
+        config.network = "degree-load";
+        geocoin::node::Node node(config);
+
+        using Access = geocoin::node::NodeTestAccess;
+
+        // 1. Insert 80 distinct non-manual targets -> strictly capped at 64 (LRU eviction).
+        for (int i = 0; i < 80; ++i) {
+            Access::record_reconnect_target(
+                node, "10.0.0." + std::to_string(i + 1) + ":3030", /*manual=*/false);
+        }
+        expect(Access::reconnect_target_count(node) == 64,
+               "F-NODE-09 outbound_reconnect_targets_ enforces hard LRU cap of 64");
+        expect(!Access::reconnect_target_contains(node, "10.0.0.1:3030") &&
+                   !Access::reconnect_target_contains(node, "10.0.0.16:3030"),
+               "F-NODE-09 oldest 16 targets were evicted");
+        expect(Access::reconnect_target_contains(node, "10.0.0.17:3030") &&
+                   Access::reconnect_target_contains(node, "10.0.0.80:3030"),
+               "F-NODE-09 newest 64 targets are retained");
+
+        // Touching oldest surviving entry (10.0.0.17) promotes it to MRU so next insert evicts 10.0.0.18.
+        Access::record_reconnect_target(node, "10.0.0.17:3030", /*manual=*/false);
+        Access::record_reconnect_target(node, "10.0.0.81:3030", /*manual=*/false);
+        expect(Access::reconnect_target_count(node) == 64,
+               "F-NODE-09 LRU touch preserves cap");
+        expect(Access::reconnect_target_contains(node, "10.0.0.17:3030"),
+               "F-NODE-09 touched entry survives LRU eviction");
+        expect(!Access::reconnect_target_contains(node, "10.0.0.18:3030"),
+               "F-NODE-09 least-recently-used entry is evicted");
+        const auto snap = Access::snapshot_reconnect_targets(node);
+        expect(!snap.empty() && snap.front() == "10.0.0.81:3030" && snap[1] == "10.0.0.17:3030",
+               "F-NODE-09 snapshot returns targets in MRU order");
+
+        // 2. Non-manual target is evicted after 3 consecutive failures.
+        const std::string flaky = "10.0.0.80:3030";
+        Access::record_reconnect_failure(node, flaky, /*manual_target=*/false);
+        expect(Access::reconnect_target_contains(node, flaky),
+               "F-NODE-09 non-manual target survives 1st failure");
+        Access::record_reconnect_failure(node, flaky, /*manual_target=*/false);
+        expect(Access::reconnect_target_contains(node, flaky),
+               "F-NODE-09 non-manual target survives 2nd failure");
+        // A success resets consecutive failure count!
+        Access::record_reconnect_target(node, flaky, /*manual=*/false);
+        Access::record_reconnect_failure(node, flaky, /*manual_target=*/false);
+        Access::record_reconnect_failure(node, flaky, /*manual_target=*/false);
+        expect(Access::reconnect_target_contains(node, flaky),
+               "F-NODE-09 reconnect success resets consecutive failure counter");
+        Access::record_reconnect_failure(node, flaky, /*manual_target=*/false);
+        expect(!Access::reconnect_target_contains(node, flaky),
+               "F-NODE-09 non-manual target evicted after 3rd consecutive failure");
+
+        // 3. Manual targets are preserved across 5 consecutive failures AND across 80 non-manual inserts.
+        const std::string manual_peer = "10.0.1.1:3030";
+        Access::record_reconnect_target(node, manual_peer, /*manual=*/true);
+        for (int f = 0; f < 5; ++f) {
+            Access::record_reconnect_failure(node, manual_peer, /*manual_target=*/false);
+            Access::record_reconnect_failure(node, manual_peer, /*manual_target=*/true);
+        }
+        expect(Access::reconnect_target_contains(node, manual_peer),
+               "F-NODE-09 manual target is never evicted by consecutive failures");
+        for (int i = 0; i < 80; ++i) {
+            Access::record_reconnect_target(
+                node, "10.0.2." + std::to_string(i + 1) + ":3030", /*manual=*/false);
+        }
+        expect(Access::reconnect_target_count(node) == 64 &&
+                   Access::reconnect_target_contains(node, manual_peer),
+               "F-NODE-09 manual target survives non-manual LRU churn while cap stays 64");
+        std::set<std::string> manual_set;
+        (void)Access::snapshot_reconnect_targets(node, &manual_set);
+        expect(manual_set.count(manual_peer) == 1,
+               "F-NODE-09 manual target retains manual flag in snapshot");
+
+        std::filesystem::remove_all(dir, ec);
+    } catch (...) {
+        std::filesystem::remove_all(dir, ec);
+        throw;
+    }
+}
+
 } // namespace
 
 int main()
@@ -647,6 +1093,10 @@ int main()
         test_seed_autoconnect_success_records_addrman();
         test_manual_connect_success_records_addrman();
         test_submit_transaction_lookup_and_block_callbacks();
+        test_f_node_03_closed_storage_reads_and_concurrent_stop();
+        test_f_node_04_concurrent_stop_during_start();
+        test_f_node_08_nonblocking_connect_and_stop_race();
+        test_f_node_09_reconnect_targets_lru_cap_and_failure_eviction();
         std::cout << "test_node_connections_units: ok\n";
         return 0;
     } catch (const std::exception& e) {

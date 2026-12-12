@@ -34,6 +34,22 @@ struct SyncManagerTestAccess {
         sync.target_height_.store(target_height, std::memory_order_relaxed);
     }
 
+    static void set_best_header_tip(
+        SyncManager& sync,
+        const Hash256& tip_hash,
+        Height tip_height,
+        uint64_t tip_work
+    )
+    {
+        {
+            std::lock_guard<std::mutex> lock(sync.queue_mutex_);
+            sync.best_header_tip_hash_ = tip_hash;
+            sync.best_header_tip_height_ = tip_height;
+            sync.best_header_tip_work_ = uint256(tip_work);
+        }
+        sync.refresh_sync_target();
+    }
+
     static void seed_download_queue(SyncManager& sync, Height height, const Hash256& hash)
     {
         std::lock_guard<std::mutex> lock(sync.queue_mutex_);
@@ -865,16 +881,29 @@ void test_handle_block_queue_cleanup_orphan_peer_and_pending_gap()
     geocoin::network::SyncManagerTestAccess::set_pending_limit(sync, 1);
     auto* genesis_index = fixture.blockchain->get_tip();
 
-    geocoin::core::Block detached_prev = make_child_candidate(
+    geocoin::core::Block step1_prev = make_child_candidate(
         fixture.genesis,
+        geocoin::consensus::Params().pow_limit_bits());
+    step1_prev.header.merkle_root = hash_from_seed(0x88);
+    auto* step1_index = geocoin::core::BlockchainTestAccess::add_index(
+        *fixture.blockchain,
+        step1_prev,
+        genesis_index,
+        1,
+        2,
+        geocoin::chain::BlockStatus::VALID_TREE
+    );
+
+    geocoin::core::Block detached_prev = make_child_candidate(
+        step1_prev,
         geocoin::consensus::Params().pow_limit_bits());
     detached_prev.header.merkle_root = hash_from_seed(0x89);
     auto* detached_index = geocoin::core::BlockchainTestAccess::add_index(
         *fixture.blockchain,
         detached_prev,
-        genesis_index,
+        step1_index,
         2,
-        2,
+        3,
         geocoin::chain::BlockStatus::VALID_TREE
     );
 
@@ -891,16 +920,29 @@ void test_handle_block_queue_cleanup_orphan_peer_and_pending_gap()
     expect(sockets.read_message(std::chrono::milliseconds(50)).empty(),
            "large height gap shares the outstanding headers refresh");
 
+    geocoin::core::Block step3_prev = make_child_candidate(
+        detached_prev,
+        geocoin::consensus::Params().pow_limit_bits());
+    step3_prev.header.merkle_root = hash_from_seed(0x8e);
+    auto* step3_index = geocoin::core::BlockchainTestAccess::add_index(
+        *fixture.blockchain,
+        step3_prev,
+        detached_index,
+        3,
+        4,
+        geocoin::chain::BlockStatus::VALID_TREE
+    );
+
     geocoin::core::Block farther_prev = make_child_candidate(
-        fixture.genesis,
+        step3_prev,
         geocoin::consensus::Params().pow_limit_bits());
     farther_prev.header.merkle_root = hash_from_seed(0x8b);
     auto* farther_index = geocoin::core::BlockchainTestAccess::add_index(
         *fixture.blockchain,
         farther_prev,
-        genesis_index,
+        step3_index,
         4,
-        3,
+        5,
         geocoin::chain::BlockStatus::VALID_TREE
     );
     geocoin::core::Block farther_gap = mine_structurally_valid_child_block(
@@ -1187,7 +1229,6 @@ void test_empty_headers_penalty_disconnects_ahead_peer()
     expect(last_reason == "sync-invalid-headers", "empty header penalty uses invalid-headers reason");
 }
 
-#ifdef GEOCOIN_MACOS_ARM64
 void test_empty_headers_after_validated_tip_keep_peer()
 {
     ChainFixture fixture;
@@ -1210,8 +1251,14 @@ void test_empty_headers_after_validated_tip_keep_peer()
         expect(sync.handle_headers(peer, {}), "valid empty page remains accepted");
     }
     expect(disconnects == 0, "normal header exhaustion does not drop the block-serving peer");
+
+    // F-NET-03: already-known headers up to known_anchor height also keep honest peers.
+    for (int i = 0; i < 8; ++i) {
+        expect(sync.handle_headers(peer, {fixture.genesis.header}),
+               "known-only headers after validated tip remain accepted");
+    }
+    expect(disconnects == 0, "known-only headers after validated tip do not drop honest peer");
 }
-#endif
 
 void test_download_queue_dispatch_and_inv_dedupes()
 {
@@ -2116,6 +2163,409 @@ void test_orphan_buffer_deduplicates_and_enforces_limit()
     expect(sync.get_stats().orphan_blocks == 0, "stop_sync clears saturated orphan buffer");
 }
 
+void test_reorg_overtaking_at_height_plus_two_does_not_deadlock()
+{
+    using Access = geocoin::network::SyncManagerTestAccess;
+
+    // Case A: Side-branch block at our_height + 2 (with parent has_data() == true) activates reorg
+    // directly and drains a buffered child at our_height + 3 onto the new active chain.
+    {
+        ChainFixture fixture;
+        auto* genesis_idx = fixture.blockchain->get_tip();
+
+        geocoin::core::Block active1 = mine_structurally_valid_child_block(
+            fixture.genesis, genesis_idx, fixture.genesis, 0x01);
+        auto* active1_idx = geocoin::core::BlockchainTestAccess::add_index(
+            *fixture.blockchain, active1, genesis_idx, 1, 1000,
+            geocoin::chain::BlockStatus::HAVE_DATA | geocoin::chain::BlockStatus::VALID_TREE);
+        geocoin::core::BlockchainTestAccess::set_active_tip(*fixture.blockchain, active1_idx);
+
+        geocoin::core::Block b1 = mine_structurally_valid_child_block(
+            fixture.genesis, genesis_idx, fixture.genesis, 0x11);
+        auto* b1_idx = geocoin::core::BlockchainTestAccess::add_index(
+            *fixture.blockchain, b1, genesis_idx, 1, 100,
+            geocoin::chain::BlockStatus::HAVE_DATA | geocoin::chain::BlockStatus::VALID_TREE);
+        geocoin::core::Block b2 = mine_structurally_valid_child_block(b1, b1_idx, fixture.genesis, 0x12);
+        auto* b2_idx = geocoin::core::BlockchainTestAccess::add_index(
+            *fixture.blockchain, b2, b1_idx, 2, 200,
+            geocoin::chain::BlockStatus::HAVE_DATA | geocoin::chain::BlockStatus::VALID_TREE);
+
+        geocoin::core::Block b3 = mine_structurally_valid_child_block(b2, b2_idx, fixture.genesis, 0x13);
+        auto* b3_idx = geocoin::core::BlockchainTestAccess::add_index(
+            *fixture.blockchain, b3, b2_idx, 3, 1200,
+            geocoin::chain::BlockStatus::VALID_TREE); // header-only until B3 arrives
+        geocoin::core::Block b4 = mine_structurally_valid_child_block(b3, b3_idx, fixture.genesis, 0x14);
+
+        geocoin::network::SyncManager sync(fixture.chain_state, fixture.blockchain);
+        std::vector<geocoin::Height> applied_heights;
+        sync.set_block_callback([&](const geocoin::core::Block&, geocoin::Height h) {
+            applied_heights.push_back(h);
+        });
+        sync.set_block_submitter([&](const geocoin::core::Block& blk) {
+            geocoin::services::BlockSubmissionResult res;
+            res.outcome = geocoin::services::SubmissionOutcome::ACCEPTED;
+            if (blk.get_hash() == b3.get_hash()) {
+                b3_idx->status = geocoin::chain::BlockStatus::HAVE_DATA | geocoin::chain::BlockStatus::VALID_TREE;
+                geocoin::core::BlockchainTestAccess::set_active_tip(*fixture.blockchain, b3_idx);
+            } else if (blk.get_hash() == b4.get_hash()) {
+                auto* b4_idx = geocoin::core::BlockchainTestAccess::add_index(
+                    *fixture.blockchain, b4, b3_idx, 4, 1500,
+                    geocoin::chain::BlockStatus::HAVE_DATA | geocoin::chain::BlockStatus::VALID_TREE);
+                geocoin::core::BlockchainTestAccess::set_active_tip(*fixture.blockchain, b4_idx);
+            }
+            return res;
+        });
+
+        SocketPair sockets;
+        auto peer = make_peer(sockets, 4, "127.0.0.151:3030");
+        // B4 arrives first while B3 has no data -> buffered in pending_blocks_[4].
+        expect(sync.handle_block(peer, b4), "B4 with header-only parent is buffered in pending_blocks_");
+        expect(Access::pending_count(sync) == 1, "B4 is buffered");
+
+        // B3 arrives at height 3 == our_height + 2 with B2->has_data() == true -> submits directly & reorgs.
+        expect(sync.handle_block(peer, b3), "B3 at our_height + 2 applies directly instead of deadlocking");
+        expect(fixture.blockchain->get_height() == 4, "reorg at our_height + 2 drains buffered child to height 4");
+        expect(Access::pending_count(sync) == 0, "pending child B4 drained after reorg");
+        expect(applied_heights.size() == 2 && applied_heights[0] == 3 && applied_heights[1] == 4,
+               "block callback invoked for B3 and drained child B4");
+    }
+
+    // Case B: Side-branch block at our_height + 2 still stays side branch, then drains buffered child B4
+    // which activates the reorg.
+    {
+        ChainFixture fixture;
+        auto* genesis_idx = fixture.blockchain->get_tip();
+
+        geocoin::core::Block active1 = mine_structurally_valid_child_block(
+            fixture.genesis, genesis_idx, fixture.genesis, 0x21);
+        auto* active1_idx = geocoin::core::BlockchainTestAccess::add_index(
+            *fixture.blockchain, active1, genesis_idx, 1, 1000,
+            geocoin::chain::BlockStatus::HAVE_DATA | geocoin::chain::BlockStatus::VALID_TREE);
+        geocoin::core::BlockchainTestAccess::set_active_tip(*fixture.blockchain, active1_idx);
+
+        geocoin::core::Block b1 = mine_structurally_valid_child_block(
+            fixture.genesis, genesis_idx, fixture.genesis, 0x31);
+        auto* b1_idx = geocoin::core::BlockchainTestAccess::add_index(
+            *fixture.blockchain, b1, genesis_idx, 1, 100,
+            geocoin::chain::BlockStatus::HAVE_DATA | geocoin::chain::BlockStatus::VALID_TREE);
+        geocoin::core::Block b2 = mine_structurally_valid_child_block(b1, b1_idx, fixture.genesis, 0x32);
+        auto* b2_idx = geocoin::core::BlockchainTestAccess::add_index(
+            *fixture.blockchain, b2, b1_idx, 2, 200,
+            geocoin::chain::BlockStatus::HAVE_DATA | geocoin::chain::BlockStatus::VALID_TREE);
+        geocoin::core::Block b3 = mine_structurally_valid_child_block(b2, b2_idx, fixture.genesis, 0x33);
+        auto* b3_idx = geocoin::core::BlockchainTestAccess::add_index(
+            *fixture.blockchain, b3, b2_idx, 3, 600,
+            geocoin::chain::BlockStatus::VALID_TREE);
+        geocoin::core::Block b4 = mine_structurally_valid_child_block(b3, b3_idx, fixture.genesis, 0x34);
+
+        geocoin::network::SyncManager sync(fixture.chain_state, fixture.blockchain);
+        sync.set_block_submitter([&](const geocoin::core::Block& blk) {
+            geocoin::services::BlockSubmissionResult res;
+            res.outcome = geocoin::services::SubmissionOutcome::ACCEPTED;
+            if (blk.get_hash() == b3.get_hash()) {
+                // Still weaker than active1 (600 < 1000): remains side branch.
+                b3_idx->status = geocoin::chain::BlockStatus::HAVE_DATA | geocoin::chain::BlockStatus::VALID_TREE;
+            } else if (blk.get_hash() == b4.get_hash()) {
+                auto* b4_idx = geocoin::core::BlockchainTestAccess::add_index(
+                    *fixture.blockchain, b4, b3_idx, 4, 1400,
+                    geocoin::chain::BlockStatus::HAVE_DATA | geocoin::chain::BlockStatus::VALID_TREE);
+                geocoin::core::BlockchainTestAccess::set_active_tip(*fixture.blockchain, b4_idx);
+            }
+            return res;
+        });
+
+        SocketPair sockets;
+        auto peer = make_peer(sockets, 4, "127.0.0.152:3030");
+        expect(sync.handle_block(peer, b4), "B4 buffered before B3 arrives");
+        expect(sync.handle_block(peer, b3), "side-branch B3 applies and drains buffered child B4");
+        expect(fixture.blockchain->get_height() == 4, "drained child B4 activates reorg to height 4");
+        expect(Access::pending_count(sync) == 0, "pending child B4 consumed during side-branch drain");
+    }
+
+    // Case C: Rejected block at our_height + 2 with parent has_data() == true returns false.
+    {
+        ChainFixture fixture;
+        auto* genesis_idx = fixture.blockchain->get_tip();
+        geocoin::core::Block active1 = mine_structurally_valid_child_block(
+            fixture.genesis, genesis_idx, fixture.genesis, 0x41);
+        auto* active1_idx = geocoin::core::BlockchainTestAccess::add_index(
+            *fixture.blockchain, active1, genesis_idx, 1, 1000,
+            geocoin::chain::BlockStatus::HAVE_DATA | geocoin::chain::BlockStatus::VALID_TREE);
+        geocoin::core::BlockchainTestAccess::set_active_tip(*fixture.blockchain, active1_idx);
+
+        geocoin::core::Block b1 = mine_structurally_valid_child_block(
+            fixture.genesis, genesis_idx, fixture.genesis, 0x42);
+        auto* b1_idx = geocoin::core::BlockchainTestAccess::add_index(
+            *fixture.blockchain, b1, genesis_idx, 1, 100,
+            geocoin::chain::BlockStatus::HAVE_DATA | geocoin::chain::BlockStatus::VALID_TREE);
+        geocoin::core::Block b2 = mine_structurally_valid_child_block(b1, b1_idx, fixture.genesis, 0x43);
+        auto* b2_idx = geocoin::core::BlockchainTestAccess::add_index(
+            *fixture.blockchain, b2, b1_idx, 2, 200,
+            geocoin::chain::BlockStatus::HAVE_DATA | geocoin::chain::BlockStatus::VALID_TREE);
+        geocoin::core::Block b3 = mine_structurally_valid_child_block(b2, b2_idx, fixture.genesis, 0x44);
+
+        geocoin::network::SyncManager sync(fixture.chain_state, fixture.blockchain);
+        sync.set_block_submitter([&](const geocoin::core::Block&) {
+            geocoin::services::BlockSubmissionResult res;
+            res.outcome = geocoin::services::SubmissionOutcome::REJECTED;
+            res.reject_reason = "bad-side-block";
+            return res;
+        });
+
+        SocketPair sockets;
+        auto peer = make_peer(sockets, 3, "127.0.0.153:3030");
+        expect(!sync.handle_block(peer, b3), "rejected side-branch block at our_height + 2 returns false");
+        expect(Access::pending_count(sync) == 0, "rejected side-branch block is not buffered");
+    }
+
+    // Case D: Headers indexed for A1 (h=1, higher work) and fork F1 -> F2 -> F3 (F3 overtakes A1);
+    // deliver F2 while our_height == 0 (buffered in pending_blocks_[2]), deliver A1 (our_height = 1),
+    // deliver F3 (buffered in pending_blocks_[3]), then deliver F1 (block_height = 1 <= our_height = 1).
+    // F1 must drain pending side-branch children F2 -> F3 and complete the reorg to height 3.
+    {
+        ChainFixture fixture;
+        auto* genesis_idx = fixture.blockchain->get_tip();
+        const uint64_t base_work = genesis_idx->chain_work.data[0];
+
+        geocoin::core::Block a1 = mine_structurally_valid_child_block(
+            fixture.genesis, genesis_idx, fixture.genesis, 0x51);
+        auto* a1_idx = geocoin::core::BlockchainTestAccess::add_index(
+            *fixture.blockchain, a1, genesis_idx, 1, base_work + 1000,
+            geocoin::chain::BlockStatus::VALID_TREE);
+
+        geocoin::core::Block f1 = mine_structurally_valid_child_block(
+            fixture.genesis, genesis_idx, fixture.genesis, 0x61);
+        auto* f1_idx = geocoin::core::BlockchainTestAccess::add_index(
+            *fixture.blockchain, f1, genesis_idx, 1, base_work + 100,
+            geocoin::chain::BlockStatus::VALID_TREE);
+        geocoin::core::Block f2 = mine_structurally_valid_child_block(f1, f1_idx, fixture.genesis, 0x62);
+        auto* f2_idx = geocoin::core::BlockchainTestAccess::add_index(
+            *fixture.blockchain, f2, f1_idx, 2, base_work + 200,
+            geocoin::chain::BlockStatus::VALID_TREE);
+        geocoin::core::Block f3 = mine_structurally_valid_child_block(f2, f2_idx, fixture.genesis, 0x63);
+        auto* f3_idx = geocoin::core::BlockchainTestAccess::add_index(
+            *fixture.blockchain, f3, f2_idx, 3, base_work + 1200,
+            geocoin::chain::BlockStatus::VALID_TREE);
+
+        geocoin::network::SyncManager sync(fixture.chain_state, fixture.blockchain);
+        Access::set_best_header_tip(sync, f3.get_hash(), 3, base_work + 1200);
+        std::vector<geocoin::Height> applied_heights;
+        sync.set_block_callback([&](const geocoin::core::Block&, geocoin::Height h) {
+            applied_heights.push_back(h);
+        });
+        sync.set_block_submitter([&](const geocoin::core::Block& blk) {
+            geocoin::services::BlockSubmissionResult res;
+            res.outcome = geocoin::services::SubmissionOutcome::ACCEPTED;
+            if (blk.get_hash() == a1.get_hash()) {
+                a1_idx->status = geocoin::chain::BlockStatus::HAVE_DATA | geocoin::chain::BlockStatus::VALID_TREE;
+                geocoin::core::BlockchainTestAccess::set_active_tip(*fixture.blockchain, a1_idx);
+            } else if (blk.get_hash() == f1.get_hash()) {
+                f1_idx->status = geocoin::chain::BlockStatus::HAVE_DATA | geocoin::chain::BlockStatus::VALID_TREE;
+            } else if (blk.get_hash() == f2.get_hash()) {
+                f2_idx->status = geocoin::chain::BlockStatus::HAVE_DATA | geocoin::chain::BlockStatus::VALID_TREE;
+            } else if (blk.get_hash() == f3.get_hash()) {
+                f3_idx->status = geocoin::chain::BlockStatus::HAVE_DATA | geocoin::chain::BlockStatus::VALID_TREE;
+                geocoin::core::BlockchainTestAccess::set_active_tip(*fixture.blockchain, f3_idx);
+            }
+            return res;
+        });
+
+        SocketPair sockets;
+        auto peer = make_peer(sockets, 3, "127.0.0.154:3030");
+
+        expect(sync.handle_block(peer, f2), "F2 delivered at our_height == 0 is buffered in pending_blocks_[2]");
+        expect(Access::pending_count(sync) == 1, "F2 is pending");
+        expect(sync.get_stats().status == geocoin::network::SyncStatus::SYNCING,
+               "sync stays SYNCING while F3 remains best header tip");
+
+        expect(sync.handle_block(peer, a1), "A1 advances active chain to height 1");
+        expect(fixture.blockchain->get_height() == 1, "active tip is at height 1 after A1");
+        expect(Access::pending_count(sync) == 1, "F2 remains buffered because its parent is F1, not A1");
+
+        expect(sync.handle_block(peer, f3), "F3 delivered while F2 lacks data is buffered in pending_blocks_[3]");
+        expect(Access::pending_count(sync) == 2, "F2 and F3 are both buffered");
+
+        expect(sync.handle_block(peer, f1), "F1 at block_height <= our_height applies and drains F2 -> F3");
+        expect(fixture.blockchain->get_height() == 3, "reorg completes to height 3 after F1 arrives");
+        expect(fixture.blockchain->get_tip() == f3_idx, "active tip switches to F3");
+        expect(Access::pending_count(sync) == 0, "all buffered fork children F2 and F3 drained");
+        expect(sync.get_stats().status == geocoin::network::SyncStatus::COMPLETED,
+               "sync reaches COMPLETED once overtaking fork F3 becomes active");
+        expect(applied_heights.size() == 2 && applied_heights[0] == 1 && applied_heights[1] == 3,
+               "block callback fires only for active-tip transitions A1 and F3");
+    }
+
+    // Case E: Side-branch block at block_height == our_height + 1 that does not overtake active tip
+    // must not fire on_block_applied, and must still drain its buffered child F3 to activate reorg.
+    {
+        ChainFixture fixture;
+        auto* genesis_idx = fixture.blockchain->get_tip();
+        const uint64_t base_work = genesis_idx->chain_work.data[0];
+
+        geocoin::core::Block a1 = mine_structurally_valid_child_block(
+            fixture.genesis, genesis_idx, fixture.genesis, 0x71);
+        auto* a1_idx = geocoin::core::BlockchainTestAccess::add_index(
+            *fixture.blockchain, a1, genesis_idx, 1, base_work + 1000,
+            geocoin::chain::BlockStatus::HAVE_DATA | geocoin::chain::BlockStatus::VALID_TREE);
+        geocoin::core::BlockchainTestAccess::set_active_tip(*fixture.blockchain, a1_idx);
+
+        geocoin::core::Block f1 = mine_structurally_valid_child_block(
+            fixture.genesis, genesis_idx, fixture.genesis, 0x81);
+        auto* f1_idx = geocoin::core::BlockchainTestAccess::add_index(
+            *fixture.blockchain, f1, genesis_idx, 1, base_work + 100,
+            geocoin::chain::BlockStatus::HAVE_DATA | geocoin::chain::BlockStatus::VALID_TREE);
+        geocoin::core::Block f2 = mine_structurally_valid_child_block(f1, f1_idx, fixture.genesis, 0x82);
+        auto* f2_idx = geocoin::core::BlockchainTestAccess::add_index(
+            *fixture.blockchain, f2, f1_idx, 2, base_work + 200,
+            geocoin::chain::BlockStatus::VALID_TREE);
+        geocoin::core::Block f3 = mine_structurally_valid_child_block(f2, f2_idx, fixture.genesis, 0x83);
+        auto* f3_idx = geocoin::core::BlockchainTestAccess::add_index(
+            *fixture.blockchain, f3, f2_idx, 3, base_work + 1200,
+            geocoin::chain::BlockStatus::VALID_TREE);
+
+        geocoin::network::SyncManager sync(fixture.chain_state, fixture.blockchain);
+        Access::set_best_header_tip(sync, f3.get_hash(), 3, base_work + 1200);
+        std::vector<geocoin::Height> applied_heights;
+        sync.set_block_callback([&](const geocoin::core::Block&, geocoin::Height h) {
+            applied_heights.push_back(h);
+        });
+        sync.set_block_submitter([&](const geocoin::core::Block& blk) {
+            geocoin::services::BlockSubmissionResult res;
+            res.outcome = geocoin::services::SubmissionOutcome::ACCEPTED;
+            if (blk.get_hash() == f2.get_hash()) {
+                f2_idx->status = geocoin::chain::BlockStatus::HAVE_DATA | geocoin::chain::BlockStatus::VALID_TREE;
+            } else if (blk.get_hash() == f3.get_hash()) {
+                f3_idx->status = geocoin::chain::BlockStatus::HAVE_DATA | geocoin::chain::BlockStatus::VALID_TREE;
+                geocoin::core::BlockchainTestAccess::set_active_tip(*fixture.blockchain, f3_idx);
+            }
+            return res;
+        });
+
+        SocketPair sockets;
+        auto peer = make_peer(sockets, 3, "127.0.0.155:3030");
+        expect(sync.handle_block(peer, f3), "F3 buffered before F2 arrives");
+        expect(sync.handle_block(peer, f2), "side-branch F2 at our_height + 1 applies and drains F3");
+        expect(fixture.blockchain->get_height() == 3, "drained child F3 activates reorg to height 3");
+        expect(Access::pending_count(sync) == 0, "pending child F3 drained");
+        expect(sync.get_stats().status == geocoin::network::SyncStatus::COMPLETED,
+               "sync reaches COMPLETED after side-branch drain at our_height + 1");
+        expect(applied_heights.size() == 1 && applied_heights[0] == 3,
+               "non-active side-branch block at our_height + 1 does not trigger on_block_applied");
+    }
+}
+
+void test_unregistered_peer_scoring_and_lock_free_disconnect_callback()
+{
+    ChainFixture fixture;
+    geocoin::network::SyncManager sync(fixture.chain_state, fixture.blockchain);
+
+    int disconnects = 0;
+    std::string last_reason;
+    sync.set_peer_disconnect_callback(
+        [&](std::shared_ptr<geocoin::network::Peer>, const std::string& reason) {
+            // F-NET-15: re-entering get_stats() acquires peers_mutex_; must not deadlock.
+            const auto stats = sync.get_stats();
+            expect(stats.active_peers >= 1, "disconnect callback can safely query SyncManager stats");
+            ++disconnects;
+            last_reason = reason;
+        }
+    );
+
+    // F-NET-04: peer with VERSION.height == 0 (never registered via start_sync) still gets scored & banned.
+    SocketPair header_sockets;
+    auto bad_header_peer = make_peer(header_sockets, 0, "127.0.0.161:3030");
+    geocoin::core::Block bad_diff = make_child_candidate(fixture.genesis, 0x2100ffff);
+    for (int i = 0; i < 4; ++i) {
+        expect(!sync.handle_headers(bad_header_peer, {bad_diff.header}),
+               "unregistered peer bad header rejected");
+    }
+    expect(disconnects == 1 && last_reason == "sync-invalid-headers",
+           "unregistered peer is disconnected after repeated invalid headers without deadlocking");
+
+    SocketPair block_sockets;
+    auto bad_block_peer = make_peer(block_sockets, 0, "127.0.0.162:3030");
+    const uint32_t expected_bits = geocoin::consensus::calculate_next_difficulty(
+        fixture.blockchain->get_tip(),
+        fixture.genesis.header.timestamp + 1
+    );
+    geocoin::core::Block bad_pow = make_child_candidate(fixture.genesis, expected_bits);
+    for (int i = 0; i < 4; ++i) {
+        expect(!sync.handle_block(bad_block_peer, bad_pow),
+               "unregistered peer invalid block rejected");
+    }
+    expect(disconnects == 2 && last_reason == "sync-invalid-blocks",
+           "unregistered peer is disconnected after repeated invalid blocks");
+}
+
+void test_prune_disconnected_peers_when_not_syncing()
+{
+    // F-NET-08: sync_peers_ must prune disconnected peers even when status_ != SYNCING.
+    ChainFixture fixture;
+    geocoin::network::SyncManager sync(fixture.chain_state, fixture.blockchain);
+    SocketPair sockets;
+    auto peer = make_peer(sockets, 0, "127.0.0.171:3030");
+    geocoin::network::SyncManagerTestAccess::register_sync_peer(sync, peer, 0, 0, 0);
+    expect(sync.get_stats().status == geocoin::network::SyncStatus::NOT_STARTED,
+           "sync status starts NOT_STARTED");
+    expect(sync.get_stats().active_peers == 1, "registered peer appears in sync_peers_");
+
+    peer->disconnect();
+    sync.update();
+    expect(sync.get_stats().active_peers == 0,
+           "update() prunes disconnected peer even when status_ != SYNCING");
+}
+
+void test_missing_pruned_difficulty_context_does_not_penalize_peer()
+{
+    // F-CONS-03 caller improvement: projected-work pre-check uses
+    // try_calculate_next_difficulty() so truncated pruned history returns
+    // cleanly without penalizing or disconnecting the peer.
+    ChainFixture fixture;
+    geocoin::core::Block truncated_anchor;
+    truncated_anchor.header.version = 1;
+    truncated_anchor.header.prev_block_hash = hash_from_seed(0x91);
+    truncated_anchor.header.timestamp = fixture.genesis.header.timestamp + 100 * 600;
+    truncated_anchor.header.bits = geocoin::consensus::Params().initial_bits();
+    truncated_anchor.header.merkle_root = hash_from_seed(0x92);
+    truncated_anchor.header.witness_commitment = hash_from_seed(0x93);
+    auto* anchor_idx = geocoin::core::BlockchainTestAccess::add_index(
+        *fixture.blockchain,
+        truncated_anchor,
+        nullptr,
+        100,
+        1000,
+        geocoin::chain::BlockStatus::HAVE_DATA | geocoin::chain::BlockStatus::VALID_TREE
+    );
+    geocoin::core::BlockchainTestAccess::set_active_tip(*fixture.blockchain, anchor_idx);
+
+    geocoin::core::BlockHeader child;
+    child.version = 1;
+    child.prev_block_hash = truncated_anchor.get_hash();
+    child.timestamp = truncated_anchor.header.timestamp + 600;
+    child.bits = geocoin::consensus::Params().initial_bits();
+    child.merkle_root = hash_from_seed(0x94);
+    child.witness_commitment = hash_from_seed(0x95);
+
+    geocoin::network::SyncManager sync(fixture.chain_state, fixture.blockchain);
+    int disconnects = 0;
+    sync.set_peer_disconnect_callback(
+        [&](std::shared_ptr<geocoin::network::Peer>, const std::string&) {
+            ++disconnects;
+        }
+    );
+
+    SocketPair sockets;
+    auto peer = make_peer(sockets, 105, "127.0.0.172:3030");
+    geocoin::network::SyncManagerTestAccess::register_sync_peer(sync, peer, 105, 100, 0);
+
+    for (int i = 0; i < 6; ++i) {
+        expect(!sync.handle_headers(peer, {child}),
+               "F-CONS-03 missing pruned DAA context cleanly rejects header batch");
+    }
+    expect(disconnects == 0,
+           "F-CONS-03 missing pruned DAA context does not penalize or disconnect peer");
+}
+
 } // namespace
 
 int main()
@@ -2133,9 +2583,7 @@ int main()
         test_valid_headers_index_and_download_queue_paths();
         test_header_state_pruning();
         test_empty_headers_penalty_disconnects_ahead_peer();
-#ifdef GEOCOIN_MACOS_ARM64
         test_empty_headers_after_validated_tip_keep_peer();
-#endif
         test_download_queue_dispatch_and_inv_dedupes();
         test_inv_known_headers_and_idle_watchdog();
         test_download_timeout_requeues_without_ready_peer();
@@ -2153,6 +2601,10 @@ int main()
         test_easy_diff_networks_tighten_header_limits();
         test_getheaders_skips_side_fork_locator();
         test_orphan_buffer_deduplicates_and_enforces_limit();
+        test_reorg_overtaking_at_height_plus_two_does_not_deadlock();
+        test_unregistered_peer_scoring_and_lock_free_disconnect_callback();
+        test_prune_disconnected_peers_when_not_syncing();
+        test_missing_pruned_difficulty_context_does_not_penalize_peer();
         std::cout << "test_sync_manager_units: ok\n";
         return 0;
     } catch (const std::exception& e) {

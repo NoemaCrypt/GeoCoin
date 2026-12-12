@@ -1,4 +1,5 @@
 #include "test_utils.hpp"
+#include "geocoin/consensus/chainparams.hpp"
 #include "geocoin/consensus/consensus.hpp"
 #include "geocoin/consensus/proof_of_work.hpp"
 #include "geocoin/consensus/sidechain_fee.hpp"
@@ -66,6 +67,24 @@ struct ChainStateTestAccess {
         Amount input_total = 0;
         return state.apply_standard_utxo_effects_(tx, height, false, nullptr, &input_total) &&
                state.apply_multisig_spend_effects_(tx, input_total);
+    }
+    static bool apply_multisig_spend_effects_only(
+        ChainState& state,
+        const core::Transaction& tx,
+        Amount input_total
+    ) {
+        return state.apply_multisig_spend_effects_(tx, input_total);
+    }
+    static void set_delegation_total_spent(
+        ChainState& state,
+        const Hash256& proof_txid,
+        Amount total_spent
+    ) {
+        state.delegations_.at(ChainState::hash256_to_hex(proof_txid)).total_spent = total_spent;
+    }
+    static bool state_transition_poisoned(const ChainState& state) {
+        std::lock_guard<std::recursive_mutex> lock(state.mutex_);
+        return state.state_transition_poisoned_;
     }
 
     static std::unique_lock<std::recursive_mutex> lock_state(ChainState& state)
@@ -306,6 +325,30 @@ public:
     bool last_batch_commit_was_durable() const override
     {
         return durable;
+    }
+};
+
+class PrefixPutFailureStorage final : public geocoin::state::MemoryStorage {
+public:
+    std::string fail_prefix;
+    size_t remaining_failures{0};
+    size_t injected_failures{0};
+
+    void arm(std::string prefix, size_t count = 1)
+    {
+        fail_prefix = std::move(prefix);
+        remaining_failures = count;
+    }
+
+    bool put_metadata(const std::string& key, const geocoin::bytes& value) override
+    {
+        if (!fail_prefix.empty() && remaining_failures > 0 &&
+            key.rfind(fail_prefix, 0) == 0) {
+            --remaining_failures;
+            ++injected_failures;
+            return false;
+        }
+        return MemoryStorage::put_metadata(key, value);
     }
 };
 
@@ -2304,6 +2347,7 @@ void test_card_apply_lifecycle_and_validation_guards()
 
     const auto funding = geocoin::core::Transaction::create_coinbase(1, issuer, 100 * geocoin::COIN);
     expect(state.apply_transaction(funding, 1, true), "card funding coinbase applies");
+    expect(state.set_height(mature_height - 1), "advance card lifecycle height to coinbase maturity");
     geocoin::Amount funding_value = 0;
     const uint32_t funding_vout = owner_output(funding, issuer, funding_value);
 
@@ -2369,6 +2413,7 @@ void test_card_apply_lifecycle_and_validation_guards()
 
     expect(state.validate_transaction(program), "CARD_PROGRAM_DEFINE validates");
     expect(state.apply_transaction(program, mature_height, false), "CARD_PROGRAM_DEFINE applies");
+    expect(state.set_height(mature_height), "advance card lifecycle height after program define");
     expect(storage_ptr->has_metadata("card:prog:" + hash_to_hex(program_id)),
            "CARD_PROGRAM_DEFINE persists program metadata");
     expect(!state.validate_transaction(program), "CARD_PROGRAM_DEFINE duplicate is rejected");
@@ -2414,6 +2459,7 @@ void test_card_apply_lifecycle_and_validation_guards()
     expect(!state.validate_transaction(issue_bad_scope), "CARD_ISSUE rejects policy/scope mismatch");
 
     expect(state.apply_transaction(issue, mature_height + 1, false), "CARD_ISSUE applies");
+    expect(state.set_height(mature_height + 1), "advance card lifecycle height after card issue");
     expect(storage_ptr->has_metadata("card:uid:" + hash_to_hex(uid_hash)),
            "CARD_ISSUE persists card metadata");
     expect(!state.validate_transaction(issue), "CARD_ISSUE duplicate uid is rejected");
@@ -2468,6 +2514,7 @@ void test_card_apply_lifecycle_and_validation_guards()
     expect(!state.validate_transaction(update_wrong_pubkey), "CARD_UPDATE_STATUS rejects an inactive pubkey field");
 
     expect(state.apply_transaction(update, mature_height + 2, false), "CARD_UPDATE_STATUS applies");
+    expect(state.set_height(mature_height + 2), "advance card lifecycle height after status update");
     expect(storage_ptr->has_metadata("card:uid:" + hash_to_hex(uid_hash)),
            "CARD_UPDATE_STATUS keeps card metadata");
 
@@ -2495,6 +2542,7 @@ void test_card_apply_lifecycle_and_validation_guards()
     sign_single_input(update_revoke);
     expect(state.validate_transaction(update_revoke), "CARD_UPDATE_STATUS revoke validates from suspended");
     expect(state.apply_transaction(update_revoke, mature_height + 3, false), "CARD_UPDATE_STATUS revoke applies");
+    expect(state.set_height(mature_height + 3), "advance card lifecycle height after status revoke");
 
     geocoin::Amount revoke_change = 0;
     const uint32_t revoke_change_vout = owner_output(update_revoke, issuer, revoke_change);
@@ -2512,6 +2560,7 @@ void test_card_corporate_policy_authorities_and_recovery()
 {
     geocoin::state::ChainState state(std::make_unique<geocoin::state::MemoryStorage>());
     const geocoin::Height spend_height = geocoin::consensus::params::COINBASE_MATURITY + 10;
+    expect(state.set_height(spend_height - 1), "advance corporate card fixture height to coinbase maturity");
 
     const geocoin::bytes key_a = private_key_from_seed(0xd1);
     const geocoin::bytes key_b = private_key_from_seed(0xd2);
@@ -6644,6 +6693,7 @@ void test_standard_transaction_witness_validation_guards()
     const geocoin::Address sender = address_from_seed(0x31);
     const geocoin::Address recipient = address_from_seed(0x33);
     const geocoin::Height mature_height = geocoin::consensus::params::COINBASE_MATURITY + 5;
+    expect(state.set_height(mature_height - 1), "advance standard validation fixture height to coinbase maturity");
 
     auto make_funding = [&](geocoin::Height height, geocoin::Amount amount) {
         geocoin::core::Transaction funding = geocoin::core::Transaction::create_coinbase(
@@ -7123,6 +7173,360 @@ void test_nft_delegation_and_multisig_validation_guards()
            "MULTISIG_SPEND rejects missing first angle commitment");
 }
 
+void test_f_state_06_post_utxo_failure_atomicity()
+{
+    using StateAccess = geocoin::state::ChainStateTestAccess;
+
+    // 1. Hierarchical MULTISIG_SPEND:
+    //    (a) With max_total_delegated == 0 (unlimited), validate_transaction() passes all
+    //        checks and preflight_multisig_spend_effects_() itself catches total_spent overflow
+    //        BEFORE mutating UTXOs, hs, or total_spent.
+    //    (b) Injecting a post-UTXO put_metadata("delegation:") failure:
+    //        - apply_block() rolls back UTXOs, hs, ac, and total_spent atomically without poisoning.
+    //        - standalone apply_transaction() poisons state (!derived_state_valid,
+    //          state_transition_poisoned == true, !has_derived_state_snapshot()).
+    {
+        auto storage = std::make_unique<PrefixPutFailureStorage>();
+        auto* storage_ptr = storage.get();
+        geocoin::state::ChainState state(std::move(storage));
+        state.set_activation_manifest(
+            geocoin::utils::ActivationManifest::fully_enabled_for_tests("degree")
+        );
+
+        const geocoin::bytes primary_key = private_key_from_seed(0xe1);
+        const geocoin::bytes delegate_key = private_key_from_seed(0xe2);
+        const geocoin::Address primary_member = address_from_seed(0xe1);
+        const geocoin::Address delegate_member = address_from_seed(0xe2);
+        const geocoin::Address recipient = address_from_seed(0xe3);
+        const geocoin::Address miner = address_from_seed(0xe4);
+        const auto primary_ms = geocoin::multisig::create_multisig_address(1, 1, {primary_member});
+        const auto delegate_ms = geocoin::multisig::create_multisig_address(1, 1, {delegate_member});
+        const geocoin::Address primary_addr(primary_ms.address);
+        const geocoin::Address delegate_addr(delegate_ms.address);
+
+        const geocoin::Height mature_height = geocoin::consensus::params::COINBASE_MATURITY + 5;
+        const auto dp_fee_cb = geocoin::core::Transaction::create_coinbase(1, primary_addr, 5 * geocoin::COIN);
+        const auto spend_cb = geocoin::core::Transaction::create_coinbase(2, primary_addr, 10 * geocoin::COIN);
+        const auto spend_cb_blk = geocoin::core::Transaction::create_coinbase(3, primary_addr, 10 * geocoin::COIN);
+        expect(state.apply_transaction(dp_fee_cb, 1, true), "seed dp fee funding");
+        expect(state.apply_transaction(spend_cb, 2, true), "seed standalone spend funding");
+        expect(state.apply_transaction(spend_cb_blk, 3, true), "seed block spend funding");
+        expect(state.set_height(mature_height - 1), "advance height to maturity");
+        expect(state.set_tip_hash(hash_from_seed(0xe5)), "seed non-zero tip hash");
+
+        // Publish a delegation proof with max_total_delegated = 0 (unlimited) so
+        // validate_multisig_spend_() skips the max_total_delegated > 0 branch and
+        // preflight_multisig_spend_effects_() is genuinely exercised on overflow.
+        geocoin::core::Transaction dp;
+        dp.version = 2;
+        dp.type = geocoin::core::TransactionType::DELEGATION_PROOF;
+        dp.timestamp = 1700000100;
+        dp.inputs = {{dp_fee_cb.get_hash(), 0}};
+        dp.outputs = {{dp_fee_cb.outputs[0].value - geocoin::consensus::params::MIN_TX_FEE, primary_addr, {}}};
+        dp.primary_multisig_address = primary_addr;
+        dp.primary_m = 1;
+        dp.primary_n = 1;
+        dp.primary_participants = {primary_member};
+        dp.delegated_multisig_address = delegate_addr;
+        dp.delegated_m = 1;
+        dp.delegated_n = 1;
+        dp.delegated_participants = {delegate_member};
+        dp.nonce = 77;
+        dp.max_per_transaction = 10 * geocoin::COIN;
+        dp.max_total_delegated = 0;
+        const auto dp_angle = geocoin::core::Transaction::create_angle_commitment(
+            primary_addr,
+            dp.get_delegation_proof_hash(),
+            primary_key,
+            primary_member,
+            geocoin::consensus::Params().network_id()
+        );
+        dp.angle_commitment_hashes = {dp_angle.get_hash()};
+        expect(state.apply_transaction(dp_angle, mature_height, false), "apply dp angle commitment");
+        expect(StateAccess::apply_delegation_effects(state, dp, mature_height),
+               "apply unlimited delegation proof fixture");
+        expect(state.set_height(mature_height), "advance height after delegation proof");
+
+        // Build a valid hierarchical MULTISIG_SPEND against dp (for preflight + standalone test).
+        geocoin::core::Transaction hspend = geocoin::core::Transaction::create_multisig_spend(
+            {{spend_cb.get_hash(), 0}},
+            {{4 * geocoin::COIN, recipient, {}},
+             {spend_cb.outputs[0].value - 4 * geocoin::COIN - geocoin::consensus::params::MIN_TX_FEE, primary_addr, {}}},
+            {},
+            1,
+            1
+        );
+        hspend.timestamp = 1700000200;
+        hspend.delegation_proof_txid = dp.get_hash();
+        const auto hs_angle = geocoin::core::Transaction::create_angle_commitment(
+            delegate_addr,
+            hspend.get_hierarchical_spend_hash(),
+            delegate_key,
+            delegate_member,
+            geocoin::consensus::Params().network_id()
+        );
+        hspend.angle_commitment_hashes = {hs_angle.get_hash()};
+        expect(state.apply_transaction(hs_angle, mature_height + 1, false), "apply hspend angle commitment");
+
+        // (a) Force near-INT64_MAX total_spent so checked_add_amount overflows ONLY in preflight/apply.
+        const geocoin::Amount near_max = (std::numeric_limits<geocoin::Amount>::max)() - 1;
+        StateAccess::set_delegation_total_spent(state, dp.get_hash(), near_max);
+
+        // Prove all earlier validation checks pass (non-tautological preflight test!).
+        expect(state.validate_transaction(hspend),
+               "F-STATE-06 validate_transaction passes with max_total_delegated == 0 before preflight");
+
+        // Direct apply_multisig_spend_effects_ must NOT insert hs key or mutate total_spent on overflow.
+        expect(!StateAccess::apply_multisig_spend_effects_only(state, hspend, spend_cb.outputs[0].value),
+               "F-STATE-06 apply_multisig_spend_effects_ rejects total_spent overflow");
+        expect(!state.has_hierarchical_spend_key(hspend.get_hierarchical_spend_hash()),
+               "F-STATE-06 failed apply_multisig_spend_effects_ leaves hierarchical_spend_keys_ untouched");
+        expect(state.get_delegation_total_spent(dp.get_hash()) == near_max,
+               "F-STATE-06 failed apply_multisig_spend_effects_ leaves total_spent untouched");
+
+        // Full apply_transaction() passes validation and rejects specifically in preflight BEFORE UTXO mutation.
+        const auto utxo_before_preflight = StateAccess::utxo_snapshot(state);
+        geocoin::consensus::ValidationState preflight_vs;
+        expect(!state.apply_transaction(hspend, mature_height + 1, false, &preflight_vs),
+               "F-STATE-06 apply_transaction rejects hierarchical spend on preflight total_spent overflow");
+        expect(preflight_vs.is_error() &&
+                   preflight_vs.get_reject_reason() == "transaction-state-transition-failed",
+               "F-STATE-06 rejection occurs in preflight_multisig_spend_effects_ (not earlier validation)");
+        expect(StateAccess::utxo_snapshot(state) == utxo_before_preflight,
+               "F-STATE-06 preflight prevents UTXO mutation when hierarchical spend overflows");
+        expect(!state.has_hierarchical_spend_key(hspend.get_hierarchical_spend_hash()),
+               "F-STATE-06 preflight rejection leaves hierarchical_spend_keys_ clean");
+        expect(state.get_delegation_total_spent(dp.get_hash()) == near_max,
+               "F-STATE-06 preflight rejection leaves delegation total_spent unchanged");
+        expect(StateAccess::derived_state_valid(state) && !StateAccess::state_transition_poisoned(state),
+               "F-STATE-06 clean preflight rejection does not poison state");
+
+        // (b) Inject a post-UTXO put_metadata("delegation:") failure during apply_block()
+        //     and verify atomic rollback of UTXOs, hs, ac, and total_spent.
+        StateAccess::set_delegation_total_spent(state, dp.get_hash(), 0);
+        const geocoin::Height blk_height = state.get_height() + 1;
+        geocoin::core::Transaction hspend_blk = geocoin::core::Transaction::create_multisig_spend(
+            {{spend_cb_blk.get_hash(), 0}},
+            {{4 * geocoin::COIN, recipient, {}},
+             {spend_cb_blk.outputs[0].value - 4 * geocoin::COIN - geocoin::consensus::params::MIN_TX_FEE, primary_addr, {}}},
+            {},
+            1,
+            1
+        );
+        hspend_blk.timestamp = static_cast<geocoin::Timestamp>(1000 + blk_height);
+        hspend_blk.delegation_proof_txid = dp.get_hash();
+        const auto hs_angle_blk = geocoin::core::Transaction::create_angle_commitment(
+            delegate_addr,
+            hspend_blk.get_hierarchical_spend_hash(),
+            delegate_key,
+            delegate_member,
+            geocoin::consensus::Params().network_id()
+        );
+        hspend_blk.angle_commitment_hashes = {hs_angle_blk.get_hash()};
+        const auto hspend_block = make_next_rewarded_block(state, miner, {hs_angle_blk, hspend_blk});
+
+        const auto utxo_before_blk = StateAccess::utxo_snapshot(state);
+        const geocoin::Height height_before_blk = state.get_height();
+        const geocoin::Hash256 tip_before_blk = state.get_tip_hash();
+        storage_ptr->arm("delegation:", 1);
+        expect(!state.apply_block(hspend_block, true),
+               "F-STATE-06 apply_block fails when post-UTXO delegation: put_metadata fails");
+        expect(storage_ptr->injected_failures == 1,
+               "F-STATE-06 apply_block actually hit injected delegation: put_metadata failure");
+        expect(StateAccess::utxo_snapshot(state) == utxo_before_blk,
+               "F-STATE-06 apply_block rolls back UTXOs atomically on delegation: persistence failure");
+        expect(!state.has_hierarchical_spend_key(hspend_blk.get_hierarchical_spend_hash()),
+               "F-STATE-06 apply_block rolls back hierarchical_spend_keys_ (hs) on delegation: failure");
+        expect(!state.has_angle_commitment_key(hs_angle_blk.inputs[0].prev_tx_hash),
+               "F-STATE-06 apply_block rolls back preceding ANGLE_COMMITMENT on delegation: failure");
+        expect(state.get_delegation_total_spent(dp.get_hash()) == 0,
+               "F-STATE-06 apply_block rolls back delegation total_spent on delegation: failure");
+        expect(state.get_height() == height_before_blk && state.get_tip_hash() == tip_before_blk,
+               "F-STATE-06 apply_block preserves height and tip on delegation: failure");
+        expect(StateAccess::derived_state_valid(state) &&
+                   !StateAccess::state_transition_poisoned(state) &&
+                   state.has_derived_state_snapshot(),
+               "F-STATE-06 clean apply_block rollback keeps state healthy");
+
+        // Retry unarmed: the exact same block applies cleanly.
+        expect(state.apply_block(hspend_block, true),
+               "F-STATE-06 apply_block succeeds after transient delegation: fault clears");
+        expect(state.has_hierarchical_spend_key(hspend_blk.get_hierarchical_spend_hash()),
+               "F-STATE-06 retried apply_block indexes hs key");
+        expect(state.get_delegation_total_spent(dp.get_hash()) ==
+                   4 * geocoin::COIN + geocoin::consensus::params::MIN_TX_FEE,
+               "F-STATE-06 retried apply_block updates delegation total_spent");
+
+        // (c) Inject the same post-UTXO delegation: failure on standalone apply_transaction()
+        //     and verify fail-closed state poisoning.
+        expect(state.validate_transaction(hspend),
+               "F-STATE-06 standalone hspend validates before fault injection");
+        storage_ptr->arm("delegation:", 1);
+        expect(!state.apply_transaction(hspend, state.get_height() + 1, false),
+               "F-STATE-06 standalone apply_transaction fails when delegation: put_metadata fails");
+        expect(storage_ptr->injected_failures == 2,
+               "F-STATE-06 standalone apply_transaction actually hit injected delegation: failure");
+        expect(!StateAccess::derived_state_valid(state),
+               "F-STATE-06 standalone delegation: failure invalidates derived_state_storage_valid_");
+        expect(StateAccess::state_transition_poisoned(state),
+               "F-STATE-06 standalone delegation: failure marks state_transition_poisoned_");
+        expect(!state.has_derived_state_snapshot(),
+               "F-STATE-06 standalone delegation: failure clears has_derived_state_snapshot()");
+        expect(!state.validate_transaction(hspend),
+               "F-STATE-06 poisoned state refuses subsequent validation");
+    }
+
+    // 2. Card post-UTXO persistence failures ("card:prog:" and "card:uid:"):
+    //    Verify apply_block() atomic rollback AND standalone apply_transaction() poisoning.
+    {
+        auto storage = std::make_unique<PrefixPutFailureStorage>();
+        auto* storage_ptr = storage.get();
+        geocoin::state::ChainState state(std::move(storage));
+        state.set_activation_manifest(
+            geocoin::utils::ActivationManifest::fully_enabled_for_tests("degree")
+        );
+
+        const geocoin::bytes issuer_key = private_key_from_seed(0xe6);
+        const geocoin::Address issuer = address_from_seed(0xe6);
+        const geocoin::Address miner = address_from_seed(0xe7);
+        const geocoin::Height mature_height = geocoin::consensus::params::COINBASE_MATURITY + 5;
+
+        const auto cb1 = geocoin::core::Transaction::create_coinbase(1, issuer, 50 * geocoin::COIN);
+        const auto cb2 = geocoin::core::Transaction::create_coinbase(2, issuer, 50 * geocoin::COIN);
+        expect(state.apply_transaction(cb1, 1, true), "seed card funding 1");
+        expect(state.apply_transaction(cb2, 2, true), "seed card funding 2");
+        expect(state.set_height(mature_height - 1), "advance card state height to maturity");
+        expect(state.set_tip_hash(hash_from_seed(0xe8)), "seed non-zero card tip hash");
+
+        const geocoin::Hash256 program_id = hash_from_seed(0xe9);
+        const geocoin::Hash256 scope_id = hash_from_seed(0xea);
+        const geocoin::Hash256 uid_hash = hash_from_seed(0xeb);
+        const geocoin::Hash256 pubkey_hash = hash_from_seed(0xec);
+
+        auto make_program_tx = [&](const geocoin::core::Transaction& prev_tx,
+                                   const geocoin::Hash256& pid,
+                                   const geocoin::Hash256& pkg_hash) {
+            geocoin::core::Transaction tx;
+            tx.version = 2;
+            tx.type = geocoin::core::TransactionType::CARD_PROGRAM_DEFINE;
+            tx.inputs = {{prev_tx.get_hash(), 0}};
+            tx.outputs = {{prev_tx.outputs[0].value - geocoin::consensus::params::MIN_TX_FEE, issuer, {}}};
+            tx.card_program_id = pid;
+            tx.card_issuer = issuer;
+            tx.card_chip_vendor = "NXP";
+            tx.card_chip_os = "JCOP4";
+            tx.card_applet_aid = "A000000001";
+            tx.card_applet_version = 1;
+            tx.card_applet_package_hash = pkg_hash;
+            tx.card_policy_id = 7;
+            tx.card_scope_id = scope_id;
+            tx.sign_input(0, issuer_key);
+            return tx;
+        };
+
+        auto make_issue_tx = [&](const geocoin::core::Transaction& prev_tx,
+                                 const geocoin::Hash256& uid,
+                                 const geocoin::Hash256& pubkey) {
+            geocoin::core::Transaction tx;
+            tx.version = 2;
+            tx.type = geocoin::core::TransactionType::CARD_ISSUE;
+            tx.inputs = {{prev_tx.get_hash(), 0}};
+            tx.outputs = {{prev_tx.outputs[0].value - geocoin::consensus::params::MIN_TX_FEE, issuer, {}}};
+            tx.card_program_id = program_id;
+            tx.card_issuer = issuer;
+            tx.card_policy_id = 7;
+            tx.card_scope_id = scope_id;
+            tx.card_uid_hash = uid;
+            tx.card_pubkey_hash = pubkey;
+            tx.card_valid_from = 100;
+            tx.card_status = 0;
+            tx.card_metadata_hash = hash_from_seed(0xed);
+            tx.sign_input(0, issuer_key);
+            return tx;
+        };
+
+        // (a) apply_block() rollback on "card:prog:" put_metadata failure.
+        const auto prog_tx = make_program_tx(cb1, program_id, hash_from_seed(0xee));
+        expect(state.validate_transaction(prog_tx), "F-STATE-06 CARD_PROGRAM_DEFINE validates");
+        const auto prog_block = make_next_rewarded_block(state, miner, {prog_tx});
+        const auto utxo_before_prog = StateAccess::utxo_snapshot(state);
+        storage_ptr->arm("card:prog:", 1);
+        expect(!state.apply_block(prog_block, true),
+               "F-STATE-06 apply_block fails when post-UTXO card:prog: put_metadata fails");
+        expect(storage_ptr->injected_failures == 1,
+               "F-STATE-06 apply_block actually hit injected card:prog: failure");
+        expect(StateAccess::utxo_snapshot(state) == utxo_before_prog,
+               "F-STATE-06 apply_block rolls back UTXOs atomically on card:prog: failure");
+        expect(!StateAccess::has_card_program(state, program_id) &&
+                   !storage_ptr->has_metadata("card:prog:" + hash_to_hex(program_id)),
+               "F-STATE-06 apply_block rolls back card program cache and metadata");
+        expect(StateAccess::derived_state_valid(state) &&
+                   !StateAccess::state_transition_poisoned(state) &&
+                   state.has_derived_state_snapshot(),
+               "F-STATE-06 clean apply_block rollback on card:prog: keeps state healthy");
+        expect(state.apply_block(prog_block, true) && StateAccess::has_card_program(state, program_id),
+               "F-STATE-06 retried CARD_PROGRAM_DEFINE block applies cleanly");
+
+        // (b) apply_block() rollback on "card:uid:" put_metadata failure.
+        const auto issue_tx = make_issue_tx(prog_tx, uid_hash, pubkey_hash);
+        expect(state.validate_transaction(issue_tx), "F-STATE-06 CARD_ISSUE validates");
+        const auto issue_block = make_next_rewarded_block(state, miner, {issue_tx});
+        const auto utxo_before_issue = StateAccess::utxo_snapshot(state);
+        storage_ptr->arm("card:uid:", 1);
+        expect(!state.apply_block(issue_block, true),
+               "F-STATE-06 apply_block fails when post-UTXO card:uid: put_metadata fails");
+        expect(storage_ptr->injected_failures == 2,
+               "F-STATE-06 apply_block actually hit injected card:uid: failure");
+        expect(StateAccess::utxo_snapshot(state) == utxo_before_issue,
+               "F-STATE-06 apply_block rolls back UTXOs atomically on card:uid: failure");
+        expect(!StateAccess::has_card_instance(state, uid_hash) &&
+                   !StateAccess::card_pubkey_maps_to(state, pubkey_hash, uid_hash) &&
+                   !storage_ptr->has_metadata("card:uid:" + hash_to_hex(uid_hash)),
+               "F-STATE-06 apply_block rolls back card instance, pubkey index, and metadata");
+        expect(StateAccess::derived_state_valid(state) &&
+                   !StateAccess::state_transition_poisoned(state) &&
+                   state.has_derived_state_snapshot(),
+               "F-STATE-06 clean apply_block rollback on card:uid: keeps state healthy");
+        expect(state.apply_block(issue_block, true) &&
+                   StateAccess::has_card_instance(state, uid_hash),
+               "F-STATE-06 retried CARD_ISSUE block applies cleanly");
+
+        // (c) Standalone apply_transaction() poisoning on "card:uid:" put_metadata failure.
+        const auto issue_tx2 = make_issue_tx(issue_tx, hash_from_seed(0xf0), hash_from_seed(0xf1));
+        expect(state.validate_transaction(issue_tx2), "F-STATE-06 second CARD_ISSUE validates");
+        storage_ptr->arm("card:uid:", 1);
+        expect(!state.apply_transaction(issue_tx2, state.get_height() + 1, false),
+               "F-STATE-06 standalone apply_transaction fails when card:uid: put_metadata fails");
+        expect(storage_ptr->injected_failures == 3,
+               "F-STATE-06 standalone apply_transaction actually hit injected card:uid: failure");
+        expect(!StateAccess::derived_state_valid(state) &&
+                   StateAccess::state_transition_poisoned(state) &&
+                   !state.has_derived_state_snapshot(),
+               "F-STATE-06 standalone card:uid: failure poisons state fail-closed");
+
+        // (d) Standalone apply_transaction() poisoning on "card:prog:" put_metadata failure.
+        auto prog_storage = std::make_unique<PrefixPutFailureStorage>();
+        auto* prog_storage_ptr = prog_storage.get();
+        geocoin::state::ChainState prog_state(std::move(prog_storage));
+        prog_state.set_activation_manifest(
+            geocoin::utils::ActivationManifest::fully_enabled_for_tests("degree")
+        );
+        expect(prog_state.apply_transaction(cb2, 2, true), "seed standalone card:prog: funding");
+        expect(prog_state.set_height(mature_height - 1), "advance standalone card:prog: height");
+        const auto prog_tx2 = make_program_tx(cb2, hash_from_seed(0xf2), hash_from_seed(0xf3));
+        expect(prog_state.validate_transaction(prog_tx2), "F-STATE-06 standalone CARD_PROGRAM_DEFINE validates");
+        prog_storage_ptr->arm("card:prog:", 1);
+        expect(!prog_state.apply_transaction(prog_tx2, mature_height, false),
+               "F-STATE-06 standalone apply_transaction fails when card:prog: put_metadata fails");
+        expect(prog_storage_ptr->injected_failures == 1,
+               "F-STATE-06 standalone apply_transaction actually hit injected card:prog: failure");
+        expect(!StateAccess::derived_state_valid(prog_state) &&
+                   StateAccess::state_transition_poisoned(prog_state) &&
+                   !prog_state.has_derived_state_snapshot(),
+               "F-STATE-06 standalone card:prog: failure poisons state fail-closed");
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -7177,6 +7581,7 @@ int main(int argc, char** argv)
         test_standard_transaction_witness_validation_guards();
         test_nft_standard_utxo_effect_guard_paths();
         test_nft_delegation_and_multisig_validation_guards();
+        test_f_state_06_post_utxo_failure_atomicity();
         std::cout << "ChainState revert unit tests passed\n";
         return 0;
     } catch (const std::exception& ex) {

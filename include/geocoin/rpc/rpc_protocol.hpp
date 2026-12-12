@@ -18,6 +18,13 @@
 
 namespace geocoin::rpc {
 
+inline constexpr size_t kDefaultMaxInFlightHttpBodyBytes = 64 * 1024 * 1024; // 64 MiB
+
+size_t max_http_body_bytes() noexcept;
+size_t max_http_body_bytes_for_role(RPCAuthRole role) noexcept;
+
+void cleanse_http_request_secrets(HTTPRequest& request) noexcept;
+
 using HTTPPreflightHandler =
     std::function<std::optional<HTTPResponse>(const HTTPRequest&)>;
 
@@ -28,6 +35,7 @@ public:
     bool try_acquire() noexcept;
     void release() noexcept;
     void close() noexcept;
+    size_t pending() const noexcept { return pending_.load(std::memory_order_acquire); }
 
 private:
     const size_t max_pending_;
@@ -35,14 +43,105 @@ private:
     std::atomic<size_t> pending_{0};
 };
 
+class GatePermitGuard {
+public:
+    GatePermitGuard() noexcept = default;
+    explicit GatePermitGuard(HTTPRequestGate* gate) noexcept : gate_(gate) {}
+    ~GatePermitGuard() { release(); }
+
+    GatePermitGuard(GatePermitGuard&& other) noexcept : gate_(other.gate_) {
+        other.gate_ = nullptr;
+    }
+    GatePermitGuard& operator=(GatePermitGuard&& other) noexcept {
+        if (this != &other) {
+            release();
+            gate_ = other.gate_;
+            other.gate_ = nullptr;
+        }
+        return *this;
+    }
+    GatePermitGuard(const GatePermitGuard&) = delete;
+    GatePermitGuard& operator=(const GatePermitGuard&) = delete;
+
+    void dismiss() noexcept { gate_ = nullptr; }
+    void release() noexcept {
+        if (gate_ != nullptr) {
+            gate_->release();
+            gate_ = nullptr;
+        }
+    }
+
+private:
+    HTTPRequestGate* gate_{nullptr};
+};
+
+class HTTPBodyBudget;
+
+/**
+ * Move-only RAII guard reserving in-flight HTTP body bytes against an
+ * HTTPBodyBudget. Releases automatically on destruction, move-overwrite,
+ * or explicit release().
+ */
+class HTTPBodyReservation {
+public:
+    HTTPBodyReservation() noexcept = default;
+    ~HTTPBodyReservation();
+
+    HTTPBodyReservation(HTTPBodyReservation&& other) noexcept;
+    HTTPBodyReservation& operator=(HTTPBodyReservation&& other) noexcept;
+    HTTPBodyReservation(const HTTPBodyReservation&) = delete;
+    HTTPBodyReservation& operator=(const HTTPBodyReservation&) = delete;
+
+    explicit operator bool() const noexcept { return valid_; }
+    size_t bytes() const noexcept { return bytes_; }
+    void release() noexcept;
+
+private:
+    friend class HTTPBodyBudget;
+    HTTPBodyReservation(
+        std::shared_ptr<HTTPBodyBudget> budget,
+        size_t bytes,
+        bool valid) noexcept
+        : budget_(std::move(budget)), bytes_(bytes), valid_(valid) {}
+
+    std::shared_ptr<HTTPBodyBudget> budget_;
+    size_t bytes_{0};
+    bool valid_{false};
+};
+
+class HTTPBodyBudget : public std::enable_shared_from_this<HTTPBodyBudget> {
+    struct PrivateTag {};
+
+public:
+    HTTPBodyBudget(PrivateTag, size_t max_bytes) noexcept : max_bytes_(max_bytes) {}
+
+    static std::shared_ptr<HTTPBodyBudget> create(
+        size_t max_bytes = kDefaultMaxInFlightHttpBodyBytes) {
+        return std::make_shared<HTTPBodyBudget>(PrivateTag{}, max_bytes);
+    }
+
+    [[nodiscard]] HTTPBodyReservation try_reserve(size_t bytes) noexcept;
+    size_t max_bytes() const noexcept { return max_bytes_; }
+    size_t reserved_bytes() const noexcept {
+        return reserved_bytes_.load(std::memory_order_acquire);
+    }
+
+private:
+    friend class HTTPBodyReservation;
+    void release_bytes(size_t bytes) noexcept;
+
+    const size_t max_bytes_;
+    std::atomic<size_t> reserved_bytes_{0};
+};
+
 /**
  * Called once headers and body are buffered and a handler slot is reserved.
  * Return false to refuse the handoff; the request is then answered with 503
  * and the socket stays with the caller. Return true to take ownership of the
- * socket and the gate slot.
+ * socket, the gate slot, and the body byte reservation.
  */
 using HTTPDispatchHandler =
-    std::function<bool(std::intptr_t socket_fd, HTTPRequest request)>;
+    std::function<bool(std::intptr_t socket_fd, HTTPRequest request, HTTPBodyReservation body_reservation)>;
 
 /**
  * Read one HTTP/1.1 request and run the header preflight before the body.
@@ -55,7 +154,8 @@ bool serve_http_client(
     std::function<HTTPResponse(const HTTPRequest&)> handler,
     const std::shared_ptr<HTTPRequestGate>& request_gate,
     HTTPPreflightHandler preflight_handler,
-    HTTPDispatchHandler dispatch = {});
+    HTTPDispatchHandler dispatch = {},
+    const std::shared_ptr<HTTPBodyBudget>& body_budget = nullptr);
 
 /** Write the response, then drop credentials from the request. */
 void finish_http_exchange(
@@ -89,7 +189,8 @@ public:
     HTTPReadStepResult advance(
         const std::shared_ptr<HTTPRequestGate>& request_gate,
         const HTTPPreflightHandler& preflight_handler,
-        const HTTPDispatchHandler& dispatch);
+        const HTTPDispatchHandler& dispatch,
+        const std::shared_ptr<HTTPBodyBudget>& body_budget = nullptr);
 
     void on_timeout();
 
@@ -105,6 +206,7 @@ private:
     bool has_length_{false};
     size_t content_length_{0};
     HTTPRequest request_;
+    HTTPBodyReservation body_reservation_;
     std::chrono::steady_clock::time_point deadline_{};
 };
 
@@ -144,6 +246,12 @@ public:
     /** 0 disables the corresponding cap. Must be set before start(). */
     void set_connection_limits(size_t max_connections, size_t max_connections_per_ip);
 
+    /** 0 uses kDefaultMaxInFlightHttpBodyBytes (64 MiB). Must be set before start(). */
+    void set_max_inflight_body_bytes(size_t max_bytes);
+
+    /** Current reserved in-flight HTTP body bytes across all connections/jobs. */
+    size_t reserved_body_bytes() const noexcept;
+
 private:
     struct QueuedClient {
         std::intptr_t fd = -1;
@@ -154,8 +262,29 @@ private:
     struct HandlerJob {
         std::intptr_t fd = -1;
         HTTPRequest request;
+        HTTPBodyReservation body_reservation;
         std::function<HTTPResponse(const HTTPRequest&)> handler;
         std::string group_key;
+
+        HandlerJob() = default;
+        HandlerJob(
+            std::intptr_t socket_fd,
+            HTTPRequest req,
+            HTTPBodyReservation reservation,
+            std::function<HTTPResponse(const HTTPRequest&)> fn,
+            std::string key)
+            : fd(socket_fd)
+            , request(std::move(req))
+            , body_reservation(std::move(reservation))
+            , handler(std::move(fn))
+            , group_key(std::move(key)) {}
+        ~HandlerJob() {
+            cleanse_http_request_secrets(request);
+        }
+        HandlerJob(HandlerJob&&) = default;
+        HandlerJob& operator=(HandlerJob&&) = default;
+        HandlerJob(const HandlerJob&) = delete;
+        HandlerJob& operator=(const HandlerJob&) = delete;
     };
 
     void accept_loop();
@@ -165,6 +294,8 @@ private:
     void handler_loop();
     bool enqueue_handler(HandlerJob job);
     void release_connection_for_ip(const std::string& remote_ip);
+    void wake_accept_loop() noexcept;
+    void close_accept_wake_pipe() noexcept;
     void wake_io_loop() noexcept;
     void close_wake_pipe() noexcept;
     void cleanup_locked();
@@ -173,6 +304,7 @@ private:
     uint16_t port_;
     std::atomic<bool> running_{false};
     std::atomic<std::intptr_t> listen_fd_{-1};
+    int accept_wake_pipe_[2]{-1, -1};
     int wake_pipe_[2]{-1, -1};
 
     std::thread accept_thread_;
@@ -186,11 +318,13 @@ private:
     std::deque<HandlerJob> handler_queue_;
     std::vector<std::intptr_t> active_fds_;
     std::shared_ptr<HTTPRequestGate> request_gate_;
-    std::mutex lifecycle_mutex_;
+    std::shared_ptr<HTTPBodyBudget> body_budget_;
+    mutable std::mutex lifecycle_mutex_;
     std::atomic<size_t> active_connections_{0};
     // 0 disables the cap. Production can set these from geocoin.conf.
     size_t max_connections_{0};
     size_t max_connections_per_ip_{0};
+    size_t max_inflight_body_bytes_{0};
     std::mutex connection_counts_mutex_;
     std::unordered_map<std::string, size_t> active_connections_by_ip_;
 

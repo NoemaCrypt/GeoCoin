@@ -146,11 +146,7 @@ Hash256 Block::calculate_witness_commitment() const {
     for (const auto& tx : transactions) {
         const Hash256 txid = tx.get_hash();
         payload.insert(payload.end(), txid.begin(), txid.end());
-        try {
-            tx.append_witness(payload);
-        } catch (const std::invalid_argument&) {
-            return Hash256{};
-        }
+        tx.append_witness(payload);
     }
 
     return crypto::double_sha256(payload);

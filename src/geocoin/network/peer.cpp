@@ -1,6 +1,7 @@
 #include "geocoin/utils/version.hpp"
 #include "geocoin/network/peer.hpp"
 #include "geocoin/network/messages.hpp"
+#include "geocoin/network/network_utils.hpp"
 
 #include <limits>
 #include <stdexcept>
@@ -85,6 +86,8 @@ bool Peer::connect(std::chrono::milliseconds timeout) {
         std::lock_guard<std::mutex> info_lock(info_mutex_);
         info_.connected_since = now;
         info_.last_seen = now;
+        info_.last_send = {};
+        info_.last_recv = {};
     }
     return true;
 }
@@ -157,9 +160,10 @@ ssize_t Peer::send(const bytes& data) {
     const size_t sent_size = sent > 0 ? static_cast<size_t>(sent) : 0;
 
     if (sent_size > 0) {
+        const auto now = std::chrono::steady_clock::now();
         std::lock_guard<std::mutex> info_lock(info_mutex_);
         info_.bytes_sent = saturating_add_u64(info_.bytes_sent, size_to_u64_saturated(sent_size));
-        info_.last_seen = std::chrono::steady_clock::now();
+        info_.last_send = now;
     }
 
     if (sent < 0 || sent_size != wire_data->size()) {
@@ -189,12 +193,14 @@ ssize_t Peer::receive(bytes& buffer, size_t max_size) {
             return -1;
         }
 
+        const auto now = std::chrono::steady_clock::now();
         std::lock_guard<std::mutex> info_lock(info_mutex_);
         info_.bytes_received = saturating_add_u64(
             info_.bytes_received,
             size_to_u64_saturated(received_size)
         );
-        info_.last_seen = std::chrono::steady_clock::now();
+        info_.last_recv = now;
+        info_.last_seen = now;
         return size_to_ssize_saturated(received_size);
     }
 
@@ -269,6 +275,29 @@ void Peer::update_info(const PeerInfo& info) {
 std::string Peer::get_address() const {
     std::lock_guard<std::mutex> info_lock(info_mutex_);
     return info_.address;
+}
+
+std::string Peer::get_remote_ip() const {
+    std::string ip;
+    {
+        std::lock_guard<std::mutex> transport_lock(transport_mutex_);
+        if (transport_) {
+            ip = transport_->remote_ip();
+        }
+    }
+    if (!ip.empty()) {
+        const std::string normalized = NetworkUtils::normalize_ip_address(ip);
+        if (!normalized.empty()) {
+            return normalized;
+        }
+    }
+    const std::string addr = get_address();
+    std::string host;
+    uint16_t port = 0;
+    if (NetworkUtils::split_host_port(addr, host, port)) {
+        return host;
+    }
+    return NetworkUtils::normalize_ip_address(addr);
 }
 
 void Peer::update_last_seen() {

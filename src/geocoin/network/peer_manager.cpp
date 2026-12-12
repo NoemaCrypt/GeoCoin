@@ -136,6 +136,32 @@ uint64_t steady_until_ms(
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(then - now).count());
 }
 
+uint64_t steady_to_unix_seconds(
+    std::chrono::system_clock::time_point now_sys,
+    std::chrono::steady_clock::time_point now_steady,
+    std::chrono::steady_clock::time_point tp
+) {
+    if (!has_steady_time(tp)) {
+        return 0;
+    }
+    const auto delta_secs = std::chrono::duration_cast<std::chrono::seconds>(now_steady - tp);
+    const auto now_secs = std::chrono::duration_cast<std::chrono::seconds>(now_sys.time_since_epoch());
+    constexpr auto kMaxSafeDelta = std::chrono::hours(24 * 365 * 100);
+    if (delta_secs > kMaxSafeDelta) {
+        return 0;
+    }
+    if (delta_secs < -kMaxSafeDelta) {
+        return now_secs.count() > 0 ? static_cast<uint64_t>(now_secs.count()) : 0;
+    }
+    const auto approx_sys = now_sys - std::chrono::duration_cast<std::chrono::system_clock::duration>(
+        now_steady - tp
+    );
+    const auto unix_secs = std::chrono::duration_cast<std::chrono::seconds>(
+        approx_sys.time_since_epoch()
+    ).count();
+    return unix_secs > 0 ? static_cast<uint64_t>(unix_secs) : 0;
+}
+
 const char* message_type_name(MessageType type) {
     switch (type) {
         case MessageType::VERSION: return "version";
@@ -349,7 +375,9 @@ bool PeerManager::add_outbound_peer(
 
     std::lock_guard<std::mutex> lock(mutex_);
 
-    if (is_peer_banned_unlocked(address)) {
+    const std::string resolved_ip = peer->get_remote_ip();
+    if (is_peer_banned_unlocked(address) ||
+        (!resolved_ip.empty() && is_peer_banned_unlocked(resolved_ip))) {
         GEO_LOG_WARN("peers", "Outbound peer became banned during connect: " << address);
         peer->disconnect();
         record_outbound_result_unlocked(address, false, manual_target, "banned-after-connect");
@@ -376,7 +404,16 @@ bool PeerManager::add_outbound_peer(
         return false;
     }
 
-    if (local_port_ > 0 && NetworkUtils::is_self_address(address, local_port_)) {
+    std::string target_host;
+    uint16_t target_port = 0;
+    const bool parsed_target = NetworkUtils::parse_peer_address(address, target_host, target_port, 3030);
+    const bool self_by_resolved =
+        local_port_ > 0 &&
+        parsed_target &&
+        !resolved_ip.empty() &&
+        NetworkUtils::is_self_address(NetworkUtils::make_endpoint(resolved_ip, target_port), local_port_);
+    if (local_port_ > 0 &&
+        (NetworkUtils::is_self_address(address, local_port_) || self_by_resolved)) {
         GEO_LOG_WARN("peers", "Skipping self-connection after connect: " << address
             << " (local port: " << local_port_ << ")");
         peer->disconnect();
@@ -449,7 +486,9 @@ bool PeerManager::add_inbound_peer(
 
     std::lock_guard<std::mutex> lock(mutex_);
 
-    if (is_peer_banned_unlocked(address)) {
+    const std::string resolved_ip = peer->get_remote_ip();
+    if (is_peer_banned_unlocked(address) ||
+        (!resolved_ip.empty() && is_peer_banned_unlocked(resolved_ip))) {
         GEO_LOG_WARN("peers", "Rejecting inbound from temporarily banned peer: " << address);
         GEO_METRIC_INC("peers.connect_inbound_fail_total", 1);
         return false;
@@ -945,8 +984,10 @@ void PeerManager::update() {
         const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
             ping_now - ctx.last_ping
         ).count();
+        const bool ping_outstanding =
+            has_steady_time(ctx.last_ping_sent_at) && ctx.last_pong_at < ctx.last_ping_sent_at;
 
-        if (elapsed > kPingIntervalSeconds && ctx.peer->get_state() == PeerState::READY) {
+        if (!ping_outstanding && elapsed > kPingIntervalSeconds && ctx.peer->get_state() == PeerState::READY) {
             auto ping_peer = ctx.peer;
             ctx.last_ping = ping_now;
             ctx.last_ping_sent_at = ping_now;
@@ -1436,7 +1477,7 @@ void PeerManager::handle_message(
             if (SyncDebugEnabled()) {
                 GEO_LOG_DEBUG("peers", "  -> handle_ping");
             }
-            handle_ping(ctx);
+            handle_ping(ctx, deferred_tasks);
             return;
 
         case MessageType::PONG:
@@ -1581,7 +1622,8 @@ bool PeerManager::disconnect_peer(const std::string& address_or_ip) {
     }
 
     for (auto jt = peers_.begin(); jt != peers_.end(); ++jt) {
-        if (extract_ip(jt->first) == key_ip) {
+        if (extract_ip(jt->first) == key_ip ||
+            (jt->second.peer && jt->second.peer->get_remote_ip() == key_ip)) {
             disconnect_peer_unlocked(jt->second, "rpc-disconnect");
             peers_.erase(jt);
             GEO_METRIC_INC("peers.disconnect_total", 1);
@@ -1664,12 +1706,22 @@ bool PeerManager::set_manual_ban(const std::string& address_or_ip, uint64_t ban_
     if (ban_seconds == 0) {
         ban_seconds = 24 * 60 * 60;
     }
-    const auto until = std::chrono::system_clock::now() + std::chrono::seconds(ban_seconds);
+    const auto now = std::chrono::system_clock::now();
+    constexpr uint64_t kMaxBanSeconds = 100ULL * 365ULL * 24ULL * 60ULL * 60ULL;
+    const auto epoch_zero = std::chrono::system_clock::time_point{};
+    const auto safe_now = now < epoch_zero ? epoch_zero : now;
+    const auto remaining_max = std::chrono::duration_cast<std::chrono::seconds>(
+        (std::chrono::system_clock::time_point::max)() - safe_now
+    ).count();
+    const uint64_t safe_remaining = remaining_max > 0 ? static_cast<uint64_t>(remaining_max) : 0ULL;
+    const uint64_t clamped_seconds = std::min(ban_seconds, std::min(kMaxBanSeconds, safe_remaining));
+    const auto until = now + std::chrono::seconds(static_cast<int64_t>(clamped_seconds));
     manual_banned_ips_[ip] = until;
 
     // Если пир уже подключен — сразу отключаем.
     for (auto it = peers_.begin(); it != peers_.end();) {
-        if (extract_ip(it->first) == ip) {
+        if (extract_ip(it->first) == ip ||
+            (it->second.peer && it->second.peer->get_remote_ip() == ip)) {
             disconnect_peer_unlocked(it->second, "manual-ban");
             it = peers_.erase(it);
             GEO_METRIC_INC("peers.disconnect_total", 1);
@@ -1746,6 +1798,7 @@ std::vector<PeerStats> PeerManager::get_peer_stats() const {
     std::lock_guard<std::mutex> lock(mutex_);
     std::vector<PeerStats> stats;
     const auto now = std::chrono::steady_clock::now();
+    const auto now_sys = std::chrono::system_clock::now();
 
     int peer_id = 0;
     for (const auto& [addr, ctx] : peers_) {
@@ -1772,11 +1825,8 @@ std::vector<PeerStats> PeerManager::get_peer_stats() const {
         peer_stat.secure_wire_version = info.secure_wire_version;
         peer_stat.secure_suite = info.secure_suite;
 
-        // Конвертируем connected_since в unix timestamp
-        auto connected_time = std::chrono::duration_cast<std::chrono::seconds>(
-            info.connected_since.time_since_epoch()
-        ).count();
-        peer_stat.conntime = connected_time;
+        // Конвертируем connected_since, last_send и last_recv в unix timestamp
+        peer_stat.conntime = steady_to_unix_seconds(now_sys, now, info.connected_since);
 
         peer_stat.bytes_sent = info.bytes_sent;
         peer_stat.bytes_recv = info.bytes_received;
@@ -1785,12 +1835,8 @@ std::vector<PeerStats> PeerManager::get_peer_stats() const {
         peer_stat.starting_height = info.height;
         peer_stat.auth_address = info.auth_address;
 
-        // Конвертируем last_seen в unix timestamp для обоих полей
-        auto last_seen_time = std::chrono::duration_cast<std::chrono::seconds>(
-            info.last_seen.time_since_epoch()
-        ).count();
-        peer_stat.last_send = last_seen_time;
-        peer_stat.last_recv = last_seen_time;
+        peer_stat.last_send = steady_to_unix_seconds(now_sys, now, info.last_send);
+        peer_stat.last_recv = steady_to_unix_seconds(now_sys, now, info.last_recv);
         peer_stat.policy_score = ctx.policy_score;
         peer_stat.last_message_type = ctx.last_message_type;
         peer_stat.last_message_age_ms = steady_age_ms(now, ctx.last_message_at);

@@ -72,14 +72,12 @@ void Node::update_loop() {
             }
         }
         if (!current_outbound_peers.empty() || !last_outbound_peers.empty()) {
-            std::lock_guard<std::mutex> lock(outbound_reconnect_targets_mutex_);
-            outbound_reconnect_targets_.insert(
-                current_outbound_peers.begin(),
-                current_outbound_peers.end()
-            );
+            for (const auto& address : current_outbound_peers) {
+                record_outbound_reconnect_target_(address, /*manual=*/false);
+            }
             for (const auto& address : last_outbound_peers) {
                 if (current_outbound_peers.count(address) == 0) {
-                    outbound_reconnect_targets_.insert(address);
+                    record_outbound_reconnect_target_(address, /*manual=*/false);
                 }
             }
         }
