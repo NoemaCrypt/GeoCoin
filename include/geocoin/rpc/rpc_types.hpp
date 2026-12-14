@@ -125,6 +125,10 @@ struct HTTPRequest {
     std::string auth_user;
     std::string auth_password;
 
+    // Set by header preflight upon authentication so downstream scheduling
+    // (such as submitblock priority queuing) enforces authenticated role gating.
+    mutable RPCAuthRole preflight_auth_role = RPCAuthRole::NONE;
+
     // Set by header preflight after it charges Content-Length against the
     // per-client budget so handle_http_request does not double-count.
     mutable bool rate_limit_charged = false;

@@ -11,6 +11,10 @@
 
 namespace geocoin::rpc {
 
+namespace {
+thread_local RPCServer* tl_profile_rebuild_owner = nullptr;
+}  // namespace
+
 RPCServer::RPCServer(RPCCommandProfile profile)
     : command_registry_(profile) {
     register_builtin_modules();
@@ -64,38 +68,59 @@ bool RPCServer::start(
         );
     }
 
-    const bool admin_configured = !rpc_user.empty() && !rpc_password.empty();
+    const bool admin_user_configured = !rpc_user.empty();
+    const bool admin_password_configured = !rpc_password.empty();
     const bool miner_user_configured = !miner_rpc_user.empty();
     const bool miner_password_configured = !miner_rpc_password.empty();
     const bool readonly_user_configured = !readonly_rpc_user.empty();
     const bool readonly_password_configured = !readonly_rpc_password.empty();
-    if (!admin_configured ||
+    if (admin_user_configured != admin_password_configured ||
         miner_user_configured != miner_password_configured ||
         readonly_user_configured != readonly_password_configured) {
         GEO_LOG_ERROR("rpc", "Invalid RPC credential configuration");
         return false;
     }
-    if (!is_valid_rpc_credential_pair(rpc_user, rpc_password) ||
-        (miner_user_configured &&
+
+    const bool admin_configured = admin_user_configured && admin_password_configured;
+    const bool miner_configured = miner_user_configured && miner_password_configured;
+    const bool readonly_configured = readonly_user_configured && readonly_password_configured;
+
+    const RPCCommandProfile profile = command_registry_.profile();
+    if (profile == RPCCommandProfile::FULL && !admin_configured) {
+        GEO_LOG_ERROR("rpc", "RPC full profile requires admin credentials");
+        return false;
+    }
+    if (profile == RPCCommandProfile::MINING_ONLY && !miner_configured) {
+        GEO_LOG_ERROR("rpc", "RPC mining-only profile requires miner credentials");
+        return false;
+    }
+    if (profile == RPCCommandProfile::READ_ONLY && !readonly_configured) {
+        GEO_LOG_ERROR("rpc", "RPC read-only profile requires read-only credentials");
+        return false;
+    }
+
+    if ((admin_configured &&
+         !is_valid_rpc_credential_pair(rpc_user, rpc_password)) ||
+        (miner_configured &&
          !is_valid_rpc_credential_pair(miner_rpc_user, miner_rpc_password)) ||
-        (readonly_user_configured &&
+        (readonly_configured &&
          !is_valid_rpc_credential_pair(readonly_rpc_user, readonly_rpc_password))) {
         GEO_LOG_ERROR("rpc", "RPC credentials contain invalid characters or exceed protocol limits");
         return false;
     }
-    if (miner_user_configured &&
+    if (admin_configured && miner_configured &&
         (secure_string_equals(rpc_user, miner_rpc_user) ||
          secure_string_equals(rpc_password, miner_rpc_password))) {
         GEO_LOG_ERROR("rpc", "Admin and miner RPC usernames and passwords must each be different");
         return false;
     }
-    if (readonly_user_configured &&
+    if (admin_configured && readonly_configured &&
         (secure_string_equals(rpc_user, readonly_rpc_user) ||
          secure_string_equals(rpc_password, readonly_rpc_password))) {
         GEO_LOG_ERROR("rpc", "Admin and read-only RPC usernames and passwords must each be different");
         return false;
     }
-    if (miner_user_configured && readonly_user_configured &&
+    if (miner_configured && readonly_configured &&
         (secure_string_equals(miner_rpc_user, readonly_rpc_user) ||
          secure_string_equals(miner_rpc_password, readonly_rpc_password))) {
         GEO_LOG_ERROR("rpc", "Miner and read-only RPC usernames and passwords must each be different");
@@ -117,9 +142,18 @@ bool RPCServer::start(
     http_server_->set_preflight_handler([this](const HTTPRequest& request) {
         return preflight_http_request(request);
     });
+    http_server_->set_priority_predicate([](const HTTPRequest& request) {
+        return (request.preflight_auth_role == RPCAuthRole::MINER ||
+                request.preflight_auth_role == RPCAuthRole::ADMIN) &&
+               RPCServer::is_priority_http_request(request);
+    });
     http_server_->set_handler([this](const HTTPRequest& request) {
         return handle_http_request(request);
     });
+    {
+        std::lock_guard<std::mutex> lp_lock(longpoll_mutex_);
+        longpoll_stopping_ = false;
+    }
 
     bool started = http_server_->start();
 
@@ -143,6 +177,14 @@ bool RPCServer::start(
 void RPCServer::stop() {
     {
         std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
+        // Wake any active getblocktemplate long-poll waiters BEFORE joining HTTP workers.
+        {
+            std::lock_guard<std::mutex> lp_lock(longpoll_mutex_);
+            longpoll_stopping_ = true;
+            ++longpoll_notify_epoch_;
+        }
+        longpoll_cv_.notify_all();
+
         std::unique_ptr<HTTPServer> server;
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -152,6 +194,7 @@ void RPCServer::stop() {
         if (server) {
             server->stop();
         }
+        clear_gbt_cache();
 
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -221,7 +264,25 @@ bool RPCServer::set_context(RPCServerContext context) {
     rpc_rate_limit_max_requests_per_window_ = context.rpc_rate_limit_max_requests_per_window;
     rpc_max_connections_ = context.rpc_max_connections;
     rpc_max_connections_per_ip_ = context.rpc_max_connections_per_ip;
+    clear_gbt_cache();
+    {
+        std::lock_guard<std::mutex> lp_lock(longpoll_mutex_);
+        longpoll_stopping_ = false;
+    }
     return true;
+}
+
+void RPCServer::clear_gbt_cache() {
+    std::lock_guard<std::mutex> lock(gbt_cache_mutex_);
+    gbt_cache_.clear();
+}
+
+void RPCServer::notify_gbt_longpoll_waiters() {
+    {
+        std::lock_guard<std::mutex> lock(longpoll_mutex_);
+        ++longpoll_notify_epoch_;
+    }
+    longpoll_cv_.notify_all();
 }
 
 void RPCServer::set_shutdown_callback(std::function<void()> callback) {
@@ -344,7 +405,46 @@ void RPCServer::reap_shutdown_thread() noexcept {
     }
 }
 
+bool RPCServer::set_command_profile(RPCCommandProfile profile) {
+    std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!can_update_context_unlocked()) {
+        GEO_LOG_WARN("rpc", "Ignoring command profile update while RPC server is running");
+        return false;
+    }
+    if (command_registry_.profile() == profile) {
+        return true;
+    }
+
+    RPCCommandRegistry rebuilt(profile);
+    struct ScopedProfileRebuild {
+        RPCServer* self;
+        RPCCommandRegistry* previous_target;
+        RPCServer* previous_owner;
+        ScopedProfileRebuild(RPCServer* server, RPCCommandRegistry* target)
+            : self(server)
+            , previous_target(server->registration_target_)
+            , previous_owner(tl_profile_rebuild_owner) {
+            server->registration_target_ = target;
+            tl_profile_rebuild_owner = server;
+        }
+        ~ScopedProfileRebuild() {
+            tl_profile_rebuild_owner = previous_owner;
+            self->registration_target_ = previous_target;
+        }
+    };
+
+    ScopedProfileRebuild rebuild_scope(this, &rebuilt);
+    register_builtin_modules();
+    command_registry_ = std::move(rebuilt);
+    return true;
+}
+
 void RPCServer::register_method(const RPCCommand& command) {
+    if (tl_profile_rebuild_owner == this && registration_target_ != nullptr) {
+        (void)registration_target_->add(command);
+        return;
+    }
     std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
     std::lock_guard<std::mutex> lock(mutex_);
     if (!can_update_context_unlocked()) {

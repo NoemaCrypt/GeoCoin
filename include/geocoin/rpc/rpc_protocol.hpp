@@ -27,6 +27,8 @@ void cleanse_http_request_secrets(HTTPRequest& request) noexcept;
 
 using HTTPPreflightHandler =
     std::function<std::optional<HTTPResponse>(const HTTPRequest&)>;
+using HTTPPriorityPredicate =
+    std::function<bool(const HTTPRequest&)>;
 
 class HTTPRequestGate {
 public:
@@ -243,6 +245,12 @@ public:
     /** Reject a request from headers alone, before its body is read. */
     void set_preflight_handler(HTTPPreflightHandler handler);
 
+    /** Classify requests that should be dequeued ahead of normal RPC work (e.g. submitblock). */
+    void set_priority_predicate(HTTPPriorityPredicate predicate);
+
+    /** Override worker count (0 = default 8). Must be set before start(). */
+    void set_worker_count(size_t worker_count);
+
     /** 0 disables the corresponding cap. Must be set before start(). */
     void set_connection_limits(size_t max_connections, size_t max_connections_per_ip);
 
@@ -290,9 +298,10 @@ private:
     void accept_loop();
     void io_loop(
         std::function<HTTPResponse(const HTTPRequest&)> handler,
-        HTTPPreflightHandler preflight_handler);
+        HTTPPreflightHandler preflight_handler,
+        HTTPPriorityPredicate priority_predicate);
     void handler_loop();
-    bool enqueue_handler(HandlerJob job);
+    bool enqueue_handler(HandlerJob job, bool high_priority);
     void release_connection_for_ip(const std::string& remote_ip);
     void wake_accept_loop() noexcept;
     void close_accept_wake_pipe() noexcept;
@@ -315,6 +324,7 @@ private:
     std::deque<QueuedClient> queue_;
     std::mutex handler_mutex_;
     std::condition_variable handler_cv_;
+    std::deque<HandlerJob> high_priority_jobs_;
     std::deque<HandlerJob> handler_queue_;
     std::vector<std::intptr_t> active_fds_;
     std::shared_ptr<HTTPRequestGate> request_gate_;
@@ -325,11 +335,13 @@ private:
     size_t max_connections_{0};
     size_t max_connections_per_ip_{0};
     size_t max_inflight_body_bytes_{0};
+    size_t worker_count_{0};
     std::mutex connection_counts_mutex_;
     std::unordered_map<std::string, size_t> active_connections_by_ip_;
 
     std::function<HTTPResponse(const HTTPRequest&)> request_handler_;
     HTTPPreflightHandler preflight_handler_;
+    HTTPPriorityPredicate priority_predicate_;
 };
 
 /**

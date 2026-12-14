@@ -268,6 +268,8 @@ void PeerManager::record_disconnect_unlocked(PeerContext& ctx, const std::string
 }
 
 void PeerManager::disconnect_peer_unlocked(PeerContext& ctx, const std::string& reason) {
+    std::deque<bytes>{}.swap(ctx.pending_tx_payloads);
+    ctx.pending_tx_bytes = 0;
     record_disconnect_unlocked(ctx, reason);
     if (ctx.peer) {
         ctx.peer->disconnect();

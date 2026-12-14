@@ -12,6 +12,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <limits>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -48,14 +50,24 @@ void require_height_available_for_mining_rpc(
 
 namespace {
 
-core::Block build_block_template_for_tip(
+bool is_null_hash256(const Hash256& hash) {
+    for (const byte b : hash) {
+        if (b != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+BuiltBlockTemplate build_block_template_for_tip(
     state::ChainState* chain_state,
     network::Mempool* mempool,
     const Address& mining_address,
     const core::ActiveTipSnapshot& tip_snapshot,
     std::optional<Timestamp> requested_timestamp
 ) {
-    core::Block block;
+    BuiltBlockTemplate built;
+    core::Block& block = built.block;
     const Height next_height = tip_snapshot.index ? tip_snapshot.height + 1 : 0;
 
     block.header.version = 1;
@@ -95,7 +107,8 @@ core::Block build_block_template_for_tip(
     const Amount reward = consensus::ProofOfWork::calculate_block_reward(next_height);
     Amount fees = 0;
     size_t accepted_count = 0;
-    for (const Amount fee : chain_state->project_block_transaction_fees(mempool_txs, 0, next_height)) {
+    const auto projected_fees = chain_state->project_block_transaction_fees(mempool_txs, 0, next_height);
+    for (const Amount fee : projected_fees) {
         Amount next_fees = 0;
         Amount coinbase_total = 0;
         if (fee < 0 ||
@@ -108,18 +121,23 @@ core::Block build_block_template_for_tip(
     }
     mempool_txs.resize(accepted_count);
 
+    const Address foundation_address = chain_state->get_foundation_address();
     block.transactions.push_back(core::Transaction::create_coinbase(
         next_height,
         mining_address,
         reward,
         fees,
-        chain_state->get_foundation_address()
+        foundation_address
     ));
+
+    built.tx_fees.reserve((has_interest_distribution ? 1u : 0u) + accepted_count);
     if (has_interest_distribution) {
         block.transactions.push_back(std::move(interest_distribution));
+        built.tx_fees.push_back(0);
     }
-    for (const auto& tx : mempool_txs) {
-        block.transactions.push_back(tx);
+    for (size_t i = 0; i < mempool_txs.size(); ++i) {
+        block.transactions.push_back(mempool_txs[i]);
+        built.tx_fees.push_back(i < projected_fees.size() ? projected_fees[i] : Amount{0});
     }
 
     std::vector<Hash256> tx_hashes;
@@ -130,33 +148,109 @@ core::Block build_block_template_for_tip(
     block.header.merkle_root = core::compute_merkle_root(tx_hashes);
     block.header.witness_commitment = block.calculate_witness_commitment();
 
-    return block;
+    const uint64_t curtime = static_cast<uint64_t>(block.header.timestamp);
+    const uint64_t max_header_time = static_cast<uint64_t>((std::numeric_limits<uint32_t>::max)());
+    uint64_t maxtime = curtime <= max_header_time - consensus::params::MAX_FUTURE_BLOCK_TIME
+        ? curtime + consensus::params::MAX_FUTURE_BLOCK_TIME
+        : max_header_time;
+    for (const auto& tx : mempool_txs) {
+        if (tx.type != core::TransactionType::MULTISIG_SPEND ||
+            is_null_hash256(tx.delegation_proof_txid)) {
+            continue;
+        }
+        const uint64_t spend_upper =
+            tx.timestamp <= (std::numeric_limits<uint64_t>::max)() - consensus::params::MAX_FUTURE_BLOCK_TIME
+                ? static_cast<uint64_t>(tx.timestamp) + consensus::params::MAX_FUTURE_BLOCK_TIME
+                : (std::numeric_limits<uint64_t>::max)();
+        maxtime = std::min(maxtime, spend_upper);
+        const auto proof = chain_state->get_transaction(tx.delegation_proof_txid);
+        if (proof && proof->type == core::TransactionType::DELEGATION_PROOF && proof->valid_until != 0) {
+            maxtime = std::min(maxtime, static_cast<uint64_t>(proof->valid_until));
+        }
+    }
+    maxtime = std::max(maxtime, curtime);
+
+    built.height = next_height;
+    built.interest_distribution_included = has_interest_distribution;
+    built.foundation_address = foundation_address;
+    built.maxtime = maxtime;
+    return built;
 }
 
 } // namespace
 
-core::Block build_block_template(
+BuiltBlockTemplate build_block_template_detailed(
     core::Blockchain* blockchain,
     state::ChainState* chain_state,
     network::Mempool* mempool,
     const Address& mining_address,
-    std::optional<Timestamp> requested_timestamp
+    std::optional<Timestamp> requested_timestamp,
+    const node::NodeInfoService* node_info
 ) {
-    core::Block last_template;
-    for (unsigned int attempt = 0; attempt < 3; ++attempt) {
+    constexpr unsigned int kMaxAttempts = 5;
+    constexpr auto kMempoolSyncWaitBudget = std::chrono::milliseconds(200);
+    constexpr auto kMempoolSyncPollInterval = std::chrono::milliseconds(2);
+    const auto wait_deadline = std::chrono::steady_clock::now() + kMempoolSyncWaitBudget;
+
+    bool mempool_sync_timed_out = false;
+    for (unsigned int attempt = 0; attempt < kMaxAttempts; ++attempt) {
         const auto tip_snapshot = blockchain->get_active_tip_snapshot();
-        last_template = build_block_template_for_tip(
+        if (node_info && !node_info->is_mempool_synced_to_tip(tip_snapshot.hash)) {
+            while (blockchain->is_active_tip(tip_snapshot.hash) &&
+                   !node_info->is_mempool_synced_to_tip(tip_snapshot.hash) &&
+                   std::chrono::steady_clock::now() < wait_deadline) {
+                std::this_thread::sleep_for(kMempoolSyncPollInterval);
+            }
+            if (!blockchain->is_active_tip(tip_snapshot.hash)) {
+                continue;
+            }
+            if (!node_info->is_mempool_synced_to_tip(tip_snapshot.hash)) {
+                mempool_sync_timed_out = true;
+                continue;
+            }
+        }
+        mempool_sync_timed_out = false;
+
+        auto built = build_block_template_for_tip(
             chain_state,
             mempool,
             mining_address,
             tip_snapshot,
             requested_timestamp
         );
-        if (blockchain->is_active_tip(tip_snapshot.hash)) {
-            return last_template;
+        if (blockchain->is_active_tip(tip_snapshot.hash) &&
+            (!node_info || node_info->is_mempool_synced_to_tip(tip_snapshot.hash))) {
+            return built;
         }
     }
-    return last_template;
+    if (mempool_sync_timed_out) {
+        throw RPCException(
+            RPC_MISC_ERROR,
+            "Mempool is still reconciling to the active chain tip; retry"
+        );
+    }
+    throw RPCException(
+        RPC_MISC_ERROR,
+        "Chain tip changed while building block template; retry"
+    );
+}
+
+core::Block build_block_template(
+    core::Blockchain* blockchain,
+    state::ChainState* chain_state,
+    network::Mempool* mempool,
+    const Address& mining_address,
+    std::optional<Timestamp> requested_timestamp,
+    const node::NodeInfoService* node_info
+) {
+    return build_block_template_detailed(
+        blockchain,
+        chain_state,
+        mempool,
+        mining_address,
+        requested_timestamp,
+        node_info
+    ).block;
 }
 
 } // namespace geocoin::rpc

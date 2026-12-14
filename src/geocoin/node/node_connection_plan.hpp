@@ -13,11 +13,26 @@ class AddrMan;
 
 namespace geocoin::node::detail {
 
+inline constexpr size_t kDefaultTargetOutboundPeers = 10;
+inline constexpr size_t kMaxAutomaticPriorityOutboundSlots = 4;
+
+struct OutboundSlotBudget {
+    size_t target_outbound = 0;
+    size_t automatic_priority_slot_limit = 0;
+};
+
 struct PeerBootstrapPlan {
     std::vector<std::string> default_seed_nodes;
     std::vector<std::string> local_seed_nodes;
     std::vector<std::string> base_priority_targets;
 };
+
+OutboundSlotBudget compute_outbound_slot_budget(
+    bool connect_only_mode,
+    size_t priority_target_count,
+    size_t max_outbound_peers,
+    bool addrman_has_candidates
+);
 
 bool is_self_endpoint(const std::string& endpoint, int self_check_port);
 

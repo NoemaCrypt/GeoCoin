@@ -71,6 +71,12 @@ bool ChainState::has_delegation_proof_key(const Hash256& key) const {
     return false;
 }
 
+bool ChainState::has_used_delegation_nonce(const Address& primary_address, uint32_t nonce) const {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const auto it = used_delegation_nonces_.find(primary_address.str());
+    return it != used_delegation_nonces_.end() && it->second.count(nonce) > 0;
+}
+
 bool ChainState::has_nft_id_key(const Hash256& nft_id) const {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     const std::string hex = hash256_to_hex(nft_id);

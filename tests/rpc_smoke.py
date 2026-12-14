@@ -66,7 +66,7 @@ ALL_REGISTERED = [
     'getwalletaddressinfo', 'getwitnesspubkeystats', 'help', 'importprivkey', 'listaddressbalances',
     'listbans', 'listblockgeography', 'listnftsbyowner', 'listtransactions', 'listunspent',
     'powdeterminism', 'prunenow', 'registermultisig', 'senddelegationpackage',
-    'sendmultisigpackage', 'sendrawtransaction', 'sendrevokepackage',
+    'sendmultisigpackage', 'sendmany', 'sendrawtransaction', 'sendrevokepackage',
     'sendtoaddress', 'setban', 'setgenerate', 'signanglecommitment', 'signmessage',
     'signrawtransactionwithwallet', 'stop', 'submitblock', 'switchtotip',
     'testmempoolaccept', 'transfernft', 'unprune', 'validateaddress',
@@ -657,6 +657,7 @@ class RpcSmoke:
         self.record('getaddressutxos', [chain_addr], 'ro', 'success')
         self.record('getfeerate', [], 'ro', 'success')
         self.record('sendtoaddress', [wallet_addr, 0.01], 'admin', 'success_or_error', allowed={-4, -6})
+        self.record('sendmany', [{wallet_addr: 0.01}], 'admin', 'success_or_error', allowed={-4, -6})
         self.record('sendrawtransaction', ['00'], 'admin', 'error', allowed={-8, -22, -25, -26})
         self.record('verifyrawtransaction', ['00'], 'ro', 'error', allowed={-8, -22, -25, -26})
         raw_created = self.result_of(self.record(

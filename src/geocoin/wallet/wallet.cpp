@@ -54,6 +54,7 @@ void Wallet::clear() {
     loaded_encrypted_ = false;
     last_load_result_ = {};
     ++wallet_revision_;
+    ++vault_generation_;
     vault_mode_ = false;
     vault_keys_dirty_ = true;
     vault_needs_primary_repair_ = false;

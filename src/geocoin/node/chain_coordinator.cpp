@@ -133,6 +133,7 @@ ChainCoordinator::ChainCoordinator(
     if (!blockchain_ || !mempool_) {
         throw std::invalid_argument("ChainCoordinator requires blockchain and mempool");
     }
+    mark_mempool_reconciled_(blockchain_->get_active_tip_snapshot().hash);
 }
 
 ChainCoordinator::~ChainCoordinator() {
@@ -147,6 +148,7 @@ bool ChainCoordinator::start() {
 
     stopping_ = false;
     accepting_ = true;
+    mark_mempool_reconciled_(blockchain_->get_active_tip_snapshot().hash);
     try {
         worker_ = std::thread(&ChainCoordinator::worker_loop_, this);
     } catch (...) {
@@ -171,7 +173,8 @@ void ChainCoordinator::stop() {
 
     std::lock_guard<std::mutex> lock(queue_mutex_);
     stopping_ = false;
-    queue_.clear();
+    block_queue_.clear();
+    tx_queue_.clear();
 }
 
 bool ChainCoordinator::is_running() const {
@@ -182,6 +185,16 @@ bool ChainCoordinator::is_running() const {
 uint64_t ChainCoordinator::latest_event_sequence() const {
     const uint64_t next = next_event_sequence_.load(std::memory_order_acquire);
     return next == 0 ? 0 : next - 1;
+}
+
+bool ChainCoordinator::is_mempool_synced_to_tip(const Hash256& tip_hash) const {
+    std::lock_guard<std::mutex> lock(reconciled_tip_mutex_);
+    return reconciled_tip_hash_ == tip_hash;
+}
+
+void ChainCoordinator::mark_mempool_reconciled_(const Hash256& tip_hash) {
+    std::lock_guard<std::mutex> lock(reconciled_tip_mutex_);
+    reconciled_tip_hash_ = tip_hash;
 }
 
 services::BlockSubmissionResult ChainCoordinator::process_block(const core::Block& block) {
@@ -195,7 +208,7 @@ services::BlockSubmissionResult ChainCoordinator::process_block(const core::Bloc
         if (!accepting_ || stopping_) {
             return unavailable_block_result();
         }
-        queue_.emplace_back([task]() { (*task)(); });
+        block_queue_.emplace_back([task]() { (*task)(); });
     }
     queue_cv_.notify_one();
 
@@ -238,7 +251,7 @@ services::ChainTipActivationResult ChainCoordinator::activate_tip(const Hash256&
         if (!accepting_ || stopping_) {
             return unavailable_tip_activation_result(tip_hash);
         }
-        queue_.emplace_back([task]() { (*task)(); });
+        block_queue_.emplace_back([task]() { (*task)(); });
     }
     queue_cv_.notify_one();
 
@@ -282,19 +295,38 @@ services::TransactionSubmissionResult ChainCoordinator::admit_transaction_from_p
     const core::Transaction& tx,
     std::string source_peer
 ) {
-    auto task = std::make_shared<std::packaged_task<services::TransactionSubmissionResult()>>(
-        [this, tx, source_peer = std::move(source_peer)]() {
-            return admit_transaction_unlocked_(tx, source_peer);
-        }
-    );
-    auto future = task->get_future();
+    bool unavailable = false;
+    bool queue_full = false;
+    std::future<services::TransactionSubmissionResult> future;
 
     {
         std::lock_guard<std::mutex> lock(queue_mutex_);
         if (!accepting_ || stopping_) {
-            return unavailable_transaction_result(tx);
+            unavailable = true;
+        } else if (tx_queue_.size() >= kMaxQueuedTxTasks) {
+            queue_full = true;
+        } else {
+            auto task = std::make_shared<std::packaged_task<services::TransactionSubmissionResult()>>(
+                [this, tx, source_peer = std::move(source_peer)]() {
+                    return admit_transaction_unlocked_(tx, source_peer);
+                }
+            );
+            future = task->get_future();
+            tx_queue_.emplace_back([task = std::move(task)]() { (*task)(); });
         }
-        queue_.emplace_back([task]() { (*task)(); });
+    }
+    if (unavailable) {
+        return unavailable_transaction_result(tx);
+    }
+    if (queue_full) {
+        services::TransactionSubmissionResult result;
+        result.outcome = services::SubmissionOutcome::REJECTED;
+        try {
+            result.txid = tx.get_hash();
+        } catch (...) {
+        }
+        result.reject_reason = "coordinator-tx-queue-full";
+        return result;
     }
     queue_cv_.notify_one();
 
@@ -320,6 +352,9 @@ services::BlockSubmissionResult ChainCoordinator::process_block_unlocked_(
     const core::Block& block
 ) {
     services::BlockSubmissionResult result;
+    const Hash256 block_hash = block.get_hash();
+    const auto pos = blockchain_->get_block_position(block_hash);
+    result.already_known = pos.has_data || pos.in_active_chain;
     const core::ActiveTipSnapshot before = blockchain_->get_active_tip_snapshot();
 
     consensus::ValidationState validation;
@@ -371,7 +406,6 @@ services::BlockSubmissionResult ChainCoordinator::process_block_unlocked_(
     result.outcome = services::SubmissionOutcome::ACCEPTED;
     result.validation_result = consensus::ValidationResult::VALID;
 
-    const Hash256 block_hash = block.get_hash();
     if (const auto* index = blockchain_->find_block_index(block_hash)) {
         result.block_height = index->height;
         Hash256 active_hash{};
@@ -542,6 +576,7 @@ uint64_t ChainCoordinator::publish_active_chain_transition_(
             if (bodies_available(transition.connected)) {
                 reconcile_mempool_(transition);
                 mempool_reconciled = true;
+                mark_mempool_reconciled_(after.hash);
                 if (bodies_available(transition.disconnected)) {
                     services::ChainMutationEvent event;
                     event.sequence = sequence;
@@ -567,7 +602,10 @@ uint64_t ChainCoordinator::publish_active_chain_transition_(
     // A partially checked mempool cannot describe the new active state. Clear
     // its entries and relay bookkeeping on the same writer before publishing
     // recovery. Valid pending transactions can be admitted again afterwards.
-    if (!mempool_reconciled) mempool_->clear();
+    if (!mempool_reconciled) {
+        mempool_->clear();
+        mark_mempool_reconciled_(after.hash);
+    }
     Height rescan_from = 0;
     if (state_available && before.index && after.index) {
         rescan_from = transition.fork_height < (std::numeric_limits<Height>::max)()
@@ -602,12 +640,19 @@ void ChainCoordinator::worker_loop_() {
         std::function<void()> task;
         {
             std::unique_lock<std::mutex> lock(queue_mutex_);
-            queue_cv_.wait(lock, [this]() { return stopping_ || !queue_.empty(); });
-            if (stopping_ && queue_.empty()) {
+            queue_cv_.wait(lock, [this]() {
+                return stopping_ || !block_queue_.empty() || !tx_queue_.empty();
+            });
+            if (stopping_ && block_queue_.empty() && tx_queue_.empty()) {
                 return;
             }
-            task = std::move(queue_.front());
-            queue_.pop_front();
+            if (!block_queue_.empty()) {
+                task = std::move(block_queue_.front());
+                block_queue_.pop_front();
+            } else {
+                task = std::move(tx_queue_.front());
+                tx_queue_.pop_front();
+            }
         }
 
         try {

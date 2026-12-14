@@ -307,6 +307,7 @@ private:
      * @brief Запросить блоки у пира
      */
     bool request_blocks(std::shared_ptr<Peer> peer, const std::vector<Hash256>& hashes);
+    void request_next_blocks(bool allow_local_retry = true);
 
     /**
      * @brief Отправить GETBLOCKS для запроса недостающих блоков

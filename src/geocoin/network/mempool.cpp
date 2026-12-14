@@ -571,6 +571,7 @@ bool Mempool::add_transaction(const core::Transaction& tx) {
     current_size_ += tx_size;
 
     transactions_updated_++;  // Увеличиваем счетчик обновлений
+    bump_mutation_sequence_();
 
     // Помечаем транзакцию для relay (как в Bitcoin)
     {
@@ -917,6 +918,7 @@ bool Mempool::remove_transaction_locked(const Hash256& tx_hash) {
     }
 
     transactions_.erase(it);
+    bump_mutation_sequence_();
     {
         std::lock_guard<std::mutex> relay_lock(relay_mutex_);
         new_transactions_.erase(tx_hash);
@@ -963,8 +965,19 @@ std::vector<core::Transaction> Mempool::get_transactions_for_mining(
 
     std::vector<core::Transaction> result;
     size_t total_size = 0;
+    constexpr size_t kReservedBlockTxSlots = 2; // coinbase + mandatory INTEREST_DISTRIBUTION
+    const size_t max_mempool_txs =
+        consensus::params::MAX_BLOCK_TRANSACTIONS > kReservedBlockTxSlots + 1
+            ? (consensus::params::MAX_BLOCK_TRANSACTIONS - kReservedBlockTxSlots - 1)
+            : 0;
     std::set<Hash256> included;
     std::set<Hash256> consumed_commitments;
+    std::set<std::pair<Hash256, uint32_t>> selected_spent_outpoints;
+    std::set<Hash256> selected_protocol_authorizations;
+    std::set<Hash256> selected_angle_commitment_keys;
+    std::set<Hash256> selected_multisig_spend_keys;
+    std::set<Hash256> selected_hierarchical_spend_keys;
+    std::set<Hash256> selected_delegation_proof_keys;
     std::unordered_map<std::string, Amount> selected_delegation_spent;
     std::unordered_map<std::string, Amount> balance_deltas;
     std::unordered_map<std::string, Amount> initial_balances;
@@ -997,6 +1010,10 @@ std::vector<core::Transaction> Mempool::get_transactions_for_mining(
         }
     }
 
+    auto can_add_tx_count = [max_mempool_txs, &result](size_t count) -> bool {
+        return count <= max_mempool_txs && result.size() <= max_mempool_txs - count;
+    };
+
     auto can_add_size = [max_size, &total_size](size_t size) -> bool {
         return size <= max_size && total_size <= max_size - size;
     };
@@ -1012,7 +1029,7 @@ std::vector<core::Transaction> Mempool::get_transactions_for_mining(
         }
 
         const auto& entry = it->second;
-        if (!can_add_size(entry.size)) {
+        if (!can_add_tx_count(1) || !can_add_size(entry.size)) {
             return false;
         }
 
@@ -1023,17 +1040,39 @@ std::vector<core::Transaction> Mempool::get_transactions_for_mining(
     };
 
     auto angle_package_fits = [&](const MempoolEntry& root) -> bool {
+        if (!can_add_tx_count(root.tx.angle_commitment_hashes.size() + 1)) {
+            return false;
+        }
         size_t required_size = root.size;
+        std::set<Hash256> package_commitments;
+        std::set<Hash256> package_angle_keys;
 
         for (const auto& commitment_hash : root.tx.angle_commitment_hashes) {
             if (included.count(commitment_hash) > 0 ||
-                consumed_commitments.count(commitment_hash) > 0) {
+                consumed_commitments.count(commitment_hash) > 0 ||
+                !package_commitments.insert(commitment_hash).second) {
                 return false;
             }
 
             auto dep_it = transactions_.find(commitment_hash);
             if (dep_it == transactions_.end() ||
                 dep_it->second.tx.type != core::TransactionType::ANGLE_COMMITMENT) {
+                return false;
+            }
+            if (chain_state_ && chain_state_->has_active_transaction(commitment_hash)) {
+                return false;
+            }
+            const auto& dep_tx = dep_it->second.tx;
+            if (!dep_tx.inputs.empty()) {
+                const Hash256& ac_key = dep_tx.inputs[0].prev_tx_hash;
+                if ((chain_state_ && chain_state_->has_angle_commitment_key(ac_key)) ||
+                    selected_angle_commitment_keys.count(ac_key) > 0 ||
+                    !package_angle_keys.insert(ac_key).second) {
+                    return false;
+                }
+            }
+            if ((chain_state_ && chain_state_->has_multisig_spend_key(dep_tx.spending_tx_hash)) ||
+                selected_multisig_spend_keys.count(dep_tx.spending_tx_hash) > 0) {
                 return false;
             }
 
@@ -1055,6 +1094,16 @@ std::vector<core::Transaction> Mempool::get_transactions_for_mining(
             if (selected_revocations.count(tx.delegation_proof_txid) > 0) return false;
             proof = find_proof(tx.delegation_proof_txid);
             if (!proof || !consensus::is_delegated_spend_valid_at(tx, *proof, evaluation_time)) return false;
+            if (delegation_safety_margin_sec_ > 0) {
+                if (evaluation_time >
+                    (std::numeric_limits<Timestamp>::max)() - delegation_safety_margin_sec_) {
+                    return false;
+                }
+                const Timestamp margin_time = evaluation_time + delegation_safety_margin_sec_;
+                if (!consensus::is_delegated_spend_valid_at(tx, *proof, margin_time)) {
+                    return false;
+                }
+            }
             if (proof->max_percent_of_balance > 0) {
                 const auto& owner = proof->primary_multisig_address;
                 auto initial = initial_balances.find(owner.str());
@@ -1139,6 +1188,9 @@ std::vector<core::Transaction> Mempool::get_transactions_for_mining(
         if (included.count(tx_hash) > 0) {
             continue;
         }
+        if (!can_add_tx_count(1)) {
+            break;
+        }
 
         auto it = transactions_.find(tx_hash);
         if (it == transactions_.end()) {
@@ -1154,21 +1206,109 @@ std::vector<core::Transaction> Mempool::get_transactions_for_mining(
             entry.tx.type == core::TransactionType::INTEREST_DISTRIBUTION) {
             continue;
         }
+        if (chain_state_ && chain_state_->has_active_transaction(tx_hash)) {
+            continue;
+        }
         if (chain_state_ && !MempoolPolicy::check(
                 entry.tx, *chain_state_, entry.fee, policy_config_, nullptr, evaluation_time)) {
             continue;
         }
 
-        if (consumes_angle_commitments(entry.tx)) {
-            // Block application records each (primary address, nonce) once, so
-            // a second proof with the same nonce would invalidate the block.
-            const bool is_delegation_proof =
-                entry.tx.type == core::TransactionType::DELEGATION_PROOF;
-            const std::pair<std::string, uint32_t> proof_nonce{
-                entry.tx.primary_multisig_address.str(), entry.tx.nonce};
-            if (is_delegation_proof && selected_delegation_nonces.count(proof_nonce) > 0) {
+        std::optional<Hash256> protocol_auth;
+        try {
+            protocol_auth = entry.tx.get_protocol_authorization_hash();
+        } catch (...) {
+            continue;
+        }
+        if (protocol_auth &&
+            ((chain_state_ && chain_state_->has_protocol_authorization_key(*protocol_auth)) ||
+             selected_protocol_authorizations.count(*protocol_auth) > 0)) {
+            continue;
+        }
+
+        std::vector<std::pair<Hash256, uint32_t>> tx_outpoints;
+        if (has_real_utxo_inputs(entry.tx)) {
+            std::set<std::pair<Hash256, uint32_t>> seen_in_tx;
+            bool input_conflict = false;
+            tx_outpoints.reserve(entry.tx.inputs.size());
+            for (const auto& input : entry.tx.inputs) {
+                const auto outpoint = std::make_pair(input.prev_tx_hash, input.vout);
+                if (!seen_in_tx.insert(outpoint).second ||
+                    selected_spent_outpoints.count(outpoint) > 0 ||
+                    (chain_state_ && !chain_state_->has_utxo(input.prev_tx_hash, input.vout))) {
+                    input_conflict = true;
+                    break;
+                }
+                tx_outpoints.push_back(outpoint);
+            }
+            if (input_conflict) {
                 continue;
             }
+        }
+
+        if (consumes_angle_commitments(entry.tx)) {
+            std::optional<Hash256> multisig_spend_key;
+            std::optional<Hash256> hierarchical_spend_key;
+            std::optional<Hash256> delegation_proof_key;
+            std::optional<std::pair<std::string, uint32_t>> proof_nonce;
+            std::optional<Hash256> revoke_target;
+
+            if (entry.tx.type == core::TransactionType::MULTISIG_SPEND) {
+                try {
+                    if (!is_null_hash256(entry.tx.delegation_proof_txid)) {
+                        hierarchical_spend_key = entry.tx.get_hierarchical_spend_hash();
+                        if ((chain_state_ &&
+                             chain_state_->has_hierarchical_spend_key(*hierarchical_spend_key)) ||
+                            selected_hierarchical_spend_keys.count(*hierarchical_spend_key) > 0) {
+                            continue;
+                        }
+                    } else {
+                        multisig_spend_key = entry.tx.get_hash_without_commitments();
+                        if ((chain_state_ &&
+                             chain_state_->has_multisig_spend_key(*multisig_spend_key)) ||
+                            selected_multisig_spend_keys.count(*multisig_spend_key) > 0) {
+                            continue;
+                        }
+                    }
+                } catch (...) {
+                    continue;
+                }
+            } else if (entry.tx.type == core::TransactionType::DELEGATION_PROOF) {
+                // Block application records each (primary address, nonce) once, so
+                // a second proof with the same nonce would invalidate the block.
+                proof_nonce = std::make_pair(
+                    entry.tx.primary_multisig_address.str(),
+                    entry.tx.nonce
+                );
+                if ((chain_state_ &&
+                     chain_state_->has_used_delegation_nonce(
+                         entry.tx.primary_multisig_address,
+                         entry.tx.nonce
+                     )) ||
+                    selected_delegation_nonces.count(*proof_nonce) > 0) {
+                    continue;
+                }
+                try {
+                    delegation_proof_key = entry.tx.get_delegation_proof_hash();
+                    if ((chain_state_ &&
+                         chain_state_->has_delegation_proof_key(*delegation_proof_key)) ||
+                        selected_delegation_proof_keys.count(*delegation_proof_key) > 0) {
+                        continue;
+                    }
+                } catch (...) {
+                    continue;
+                }
+            } else if (entry.tx.type == core::TransactionType::REVOKE_DELEGATION) {
+                revoke_target = entry.tx.revoked_delegation_proof_txid;
+                if ((chain_state_ &&
+                     (chain_state_->has_revoke_delegation_key(*revoke_target) ||
+                      chain_state_->is_delegation_revoked(*revoke_target) ||
+                      !find_proof(*revoke_target))) ||
+                    selected_revocations.count(*revoke_target) > 0) {
+                    continue;
+                }
+            }
+
             if (!angle_package_fits(entry) || !reserve_transaction_effects(entry)) {
                 continue;
             }
@@ -1177,7 +1317,9 @@ std::vector<core::Transaction> Mempool::get_transactions_for_mining(
                 auto dep_it = transactions_.find(commitment_hash);
                 if (dep_it != transactions_.end() &&
                     dep_it->second.tx.type == core::TransactionType::ANGLE_COMMITMENT) {
-                    append_transaction(commitment_hash);
+                    if (append_transaction(commitment_hash) && !dep_it->second.tx.inputs.empty()) {
+                        selected_angle_commitment_keys.insert(dep_it->second.tx.inputs[0].prev_tx_hash);
+                    }
                 }
             }
             if (!append_transaction(tx_hash)) {
@@ -1187,14 +1329,39 @@ std::vector<core::Transaction> Mempool::get_transactions_for_mining(
                 entry.tx.angle_commitment_hashes.begin(),
                 entry.tx.angle_commitment_hashes.end()
             );
-            if (is_delegation_proof) {
-                selected_delegation_nonces.insert(proof_nonce);
+            if (protocol_auth) {
+                selected_protocol_authorizations.insert(*protocol_auth);
+            }
+            for (const auto& outpoint : tx_outpoints) {
+                selected_spent_outpoints.insert(outpoint);
+            }
+            if (multisig_spend_key) {
+                selected_multisig_spend_keys.insert(*multisig_spend_key);
+            }
+            if (hierarchical_spend_key) {
+                selected_hierarchical_spend_keys.insert(*hierarchical_spend_key);
+            }
+            if (delegation_proof_key) {
+                selected_delegation_proof_keys.insert(*delegation_proof_key);
+            }
+            if (proof_nonce) {
+                selected_delegation_nonces.insert(*proof_nonce);
+            }
+            if (revoke_target) {
+                selected_revocations.insert(*revoke_target);
             }
             continue;
         }
 
-        if (can_add_size(entry.size) && reserve_transaction_effects(entry)) {
-            append_transaction(tx_hash);
+        if (can_add_tx_count(1) && can_add_size(entry.size) && reserve_transaction_effects(entry)) {
+            if (append_transaction(tx_hash)) {
+                if (protocol_auth) {
+                    selected_protocol_authorizations.insert(*protocol_auth);
+                }
+                for (const auto& outpoint : tx_outpoints) {
+                    selected_spent_outpoints.insert(outpoint);
+                }
+            }
         }
     }
 
@@ -1589,6 +1756,7 @@ void Mempool::clear() {
     pending_sidechain_fees_by_id_.clear();
     pending_batch_checkpoint_keys_.clear();
     current_size_ = 0;
+    bump_mutation_sequence_();
     {
         std::lock_guard<std::mutex> relay_lock(relay_mutex_);
         new_transactions_.clear();
@@ -1739,6 +1907,18 @@ void Mempool::set_max_size(size_t max_size) {
 void Mempool::set_policy_config(const MempoolPolicyConfig& config) {
     std::lock_guard<std::mutex> lock(mutex_);
     policy_config_ = config;
+    bump_mutation_sequence_();
+}
+
+void Mempool::set_delegation_safety_margin_sec(uint64_t seconds) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    delegation_safety_margin_sec_ = seconds;
+    bump_mutation_sequence_();
+}
+
+uint64_t Mempool::delegation_safety_margin_sec() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return delegation_safety_margin_sec_;
 }
 
 size_t Mempool::max_size_limit() const {

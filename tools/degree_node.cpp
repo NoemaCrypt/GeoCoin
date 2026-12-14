@@ -27,6 +27,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -168,7 +169,24 @@ void warn_secret_from_cli(bool secret_from_cli, const char* flag, const char* pr
               << preferred << ".\n";
 }
 
+std::string trim_and_lower_option(std::string value) {
+    size_t begin = 0;
+    while (begin < value.size() && std::isspace(static_cast<unsigned char>(value[begin])) != 0) {
+        ++begin;
+    }
+    size_t end = value.size();
+    while (end > begin && std::isspace(static_cast<unsigned char>(value[end - 1])) != 0) {
+        --end;
+    }
+    std::string out = value.substr(begin, end - begin);
+    std::transform(out.begin(), out.end(), out.begin(), [](unsigned char ch) {
+        return static_cast<char>(std::tolower(ch));
+    });
+    return out;
+}
+
 bool validate_rpc_credentials(
+    geocoin::rpc::RPCCommandProfile profile,
     const std::string& rpc_user,
     const std::string& rpc_pass,
     const std::string& rpc_miner_user,
@@ -177,38 +195,64 @@ bool validate_rpc_credentials(
     const std::string& rpc_readonly_pass,
     std::string& error
 ) {
-    if (rpc_user.empty() || rpc_pass.empty()) {
-        error = "RPC enabled but --rpc-user and RPC password were not provided";
+    const bool admin_user_set = !rpc_user.empty();
+    const bool admin_pass_set = !rpc_pass.empty();
+    const bool miner_user_set = !rpc_miner_user.empty();
+    const bool miner_pass_set = !rpc_miner_pass.empty();
+    const bool readonly_user_set = !rpc_readonly_user.empty();
+    const bool readonly_pass_set = !rpc_readonly_pass.empty();
+
+    if (admin_user_set != admin_pass_set) {
+        error = "Admin RPC requires both --rpc-user and --rpc-pass";
         return false;
     }
-    if (rpc_miner_user.empty() != rpc_miner_pass.empty()) {
+    if (miner_user_set != miner_pass_set) {
         error = "External miner RPC requires both --rpc-miner-user and --rpc-miner-pass";
         return false;
     }
-    if (rpc_readonly_user.empty() != rpc_readonly_pass.empty()) {
+    if (readonly_user_set != readonly_pass_set) {
         error = "Read-only RPC requires both --rpc-readonly-user and --rpc-readonly-pass";
         return false;
     }
-    if (!geocoin::rpc::is_valid_rpc_credential_pair(rpc_user, rpc_pass) ||
-        (!rpc_miner_user.empty() &&
+
+    const bool admin_configured = admin_user_set && admin_pass_set;
+    const bool miner_configured = miner_user_set && miner_pass_set;
+    const bool readonly_configured = readonly_user_set && readonly_pass_set;
+
+    if (profile == geocoin::rpc::RPCCommandProfile::FULL && !admin_configured) {
+        error = "RPC enabled with profile 'full' but --rpc-user and RPC password were not provided";
+        return false;
+    }
+    if (profile == geocoin::rpc::RPCCommandProfile::MINING_ONLY && !miner_configured) {
+        error = "RPC enabled with profile 'mining-only' but --rpc-miner-user and miner RPC password were not provided";
+        return false;
+    }
+    if (profile == geocoin::rpc::RPCCommandProfile::READ_ONLY && !readonly_configured) {
+        error = "RPC enabled with profile 'read-only' but --rpc-readonly-user and read-only RPC password were not provided";
+        return false;
+    }
+
+    if ((admin_configured &&
+         !geocoin::rpc::is_valid_rpc_credential_pair(rpc_user, rpc_pass)) ||
+        (miner_configured &&
          !geocoin::rpc::is_valid_rpc_credential_pair(rpc_miner_user, rpc_miner_pass)) ||
-        (!rpc_readonly_user.empty() &&
+        (readonly_configured &&
          !geocoin::rpc::is_valid_rpc_credential_pair(
              rpc_readonly_user, rpc_readonly_pass))) {
         error = "RPC credentials contain control characters or exceed Basic Auth protocol limits";
         return false;
     }
-    if (!rpc_miner_user.empty() &&
+    if (admin_configured && miner_configured &&
         (rpc_miner_user == rpc_user || rpc_miner_pass == rpc_pass)) {
         error = "External miner RPC username and password must each differ from admin RPC credentials";
         return false;
     }
-    if (!rpc_readonly_user.empty() &&
+    if (admin_configured && readonly_configured &&
         (rpc_readonly_user == rpc_user || rpc_readonly_pass == rpc_pass)) {
         error = "Read-only RPC username and password must each differ from admin RPC credentials";
         return false;
     }
-    if (!rpc_miner_user.empty() && !rpc_readonly_user.empty() &&
+    if (miner_configured && readonly_configured &&
         (rpc_miner_user == rpc_readonly_user || rpc_miner_pass == rpc_readonly_pass)) {
         error = "Read-only RPC username and password must each differ from external miner RPC credentials";
         return false;
@@ -225,7 +269,8 @@ void print_usage(const char* argv0) {
         << "  --p2p-port <port>      P2P port override\n"
         << "  --no-p2p               Disable P2P listener (RPC-only mode)\n"
         << "  --rpc-port <port>      RPC port override\n"
-        << "  --rpc                 Enable RPC server (requires --rpc-user and a password)\n"
+        << "  --rpc                 Enable RPC server (requires credentials for selected --rpc-profile)\n"
+        << "  --rpc-profile <name>  RPC command profile: full|read-only|mining-only (default: full)\n"
         << "  --rpc-bind <ip>        RPC bind host (default: 127.0.0.1)\n"
         << "                         Non-loopback binds require GEOCOIN_ALLOW_PUBLIC_RPC_BIND=1\n"
         << "  --rpc-user <user>      RPC username\n"
@@ -265,8 +310,10 @@ void print_usage(const char* argv0) {
         << "  --connect <ip:port>    Connect-only persistent peer (repeatable)\n"
         << "  --status-interval <s>  Status print interval in seconds (default: 30)\n"
         << "  --activation-manifest <path>  Activation manifest path (default: <data-dir>/activation-manifest.json)\n"
+        << "  --blocknotify <path>   Executable path invoked with <blockhash> on new active tip (no shell)\n"
         << "  --wallet-password <password>  Wallet password for loading encrypted wallet.dat\n"
         << "  --wallet-password-file <path> Read wallet password from file (first line)\n"
+        << "  --disable-wallet       Disable wallet creation/loading and background wallet worker\n"
         << "  --audit-log <path>     Write operational/audit logs to file\n"
         << "  --mining-sha256 <mode> Mining SHA256 backend: auto|native|legacy|openssl (default: auto)\n"
         << "  --debug                Enable verbose DEBUG logging\n"
@@ -275,6 +322,7 @@ void print_usage(const char* argv0) {
         << "  --smoke-test           Headless smoke: resolve mining-sha256 backend and exit\n"
 #endif
         << "  --no-auto-connect      Disable seed auto-connect\n"
+        << "  --allow-offline-mining Allow getblocktemplate without peers or live tip\n"
         << "  --help                 Show this help\n";
 }
 }  // namespace
@@ -354,6 +402,39 @@ int main(int argc, char** argv) {
             }
             if (arg == "--rpc") {
                 enable_rpc = true;
+                continue;
+            }
+            if (arg == "--rpc-profile" && i + 1 < argc) {
+                const std::string raw_value = argv[++i];
+                const std::string normalized = trim_and_lower_option(raw_value);
+                geocoin::rpc::RPCCommandProfile parsed_profile{};
+                if (!geocoin::rpc::parse_rpc_command_profile(normalized, parsed_profile)) {
+                    throw std::runtime_error(
+                        "Invalid value for --rpc-profile: " + raw_value +
+                        " (valid: full|read-only|mining-only)"
+                    );
+                }
+                config.rpc_profile = normalized;
+                config.rpc_profile_explicit = true;
+                continue;
+            }
+            if (arg.rfind("--rpc-profile=", 0) == 0) {
+                const std::string raw_value = arg.substr(std::string("--rpc-profile=").size());
+                const std::string normalized = trim_and_lower_option(raw_value);
+                geocoin::rpc::RPCCommandProfile parsed_profile{};
+                if (!geocoin::rpc::parse_rpc_command_profile(normalized, parsed_profile)) {
+                    throw std::runtime_error(
+                        "Invalid value for --rpc-profile: " + raw_value +
+                        " (valid: full|read-only|mining-only)"
+                    );
+                }
+                config.rpc_profile = normalized;
+                config.rpc_profile_explicit = true;
+                continue;
+            }
+            if (arg == "--disable-wallet") {
+                config.disable_wallet = true;
+                config.disable_wallet_explicit = true;
                 continue;
             }
             if (arg == "--rpc-bind" && i + 1 < argc) {
@@ -547,6 +628,14 @@ int main(int argc, char** argv) {
                 config.activation_manifest_path = argv[++i];
                 continue;
             }
+            if (arg == "--blocknotify" && i + 1 < argc) {
+                config.block_notify_cmd = argv[++i];
+                continue;
+            }
+            if (arg.rfind("--blocknotify=", 0) == 0) {
+                config.block_notify_cmd = arg.substr(std::string("--blocknotify=").size());
+                continue;
+            }
             if (arg == "--wallet-password" && i + 1 < argc) {
                 wallet_password = argv[++i];
                 wallet_pass_from_cli = true;
@@ -570,6 +659,10 @@ int main(int argc, char** argv) {
             }
             if (arg == "--no-auto-connect") {
                 config.enable_auto_connect = false;
+                continue;
+            }
+            if (arg == "--allow-offline-mining") {
+                config.allow_offline_mining = true;
                 continue;
             }
             if (arg == "--archive") {
@@ -733,18 +826,26 @@ int main(int argc, char** argv) {
             rpc_port = geocoin::consensus::Params().rpc_port();
         }
         if (enable_rpc) {
-            std::string rpc_credentials_error;
-            if (!validate_rpc_credentials(
-                    rpc_user,
-                    rpc_pass,
-                    rpc_miner_user,
-                    rpc_miner_pass,
-                    rpc_readonly_user,
-                    rpc_readonly_pass,
-                    rpc_credentials_error
-                )) {
-                std::cerr << rpc_credentials_error << "\n";
-                return 1;
+            if (config.rpc_profile_explicit) {
+                geocoin::rpc::RPCCommandProfile cli_profile{};
+                if (!geocoin::rpc::parse_rpc_command_profile(config.rpc_profile, cli_profile)) {
+                    std::cerr << "Invalid --rpc-profile: " << config.rpc_profile << "\n";
+                    return 1;
+                }
+                std::string rpc_credentials_error;
+                if (!validate_rpc_credentials(
+                        cli_profile,
+                        rpc_user,
+                        rpc_pass,
+                        rpc_miner_user,
+                        rpc_miner_pass,
+                        rpc_readonly_user,
+                        rpc_readonly_pass,
+                        rpc_credentials_error
+                    )) {
+                    std::cerr << rpc_credentials_error << "\n";
+                    return 1;
+                }
             }
             if (!geocoin::utils::is_loopback_rpc_bind_host(rpc_bind)) {
                 if (!geocoin::utils::allow_public_rpc_bind_from_env()) {
@@ -765,25 +866,12 @@ int main(int argc, char** argv) {
 
         geocoin::bytes node_key = geocoin::node::load_or_create_node_key(config.data_dir);
         geocoin::utils::ScopedContainerCleanser<geocoin::bytes> nodeKeyCleanser(node_key);
-        auto wallet = std::make_shared<geocoin::wallet::Wallet>();
-
-        const std::string wallet_path = geocoin::wallet::Wallet::get_default_wallet_path();
-        if (std::filesystem::exists(wallet_path)) {
-            const bool wallet_loaded = wallet->load_from_file(wallet_path, wallet_password);
-            geocoin::utils::secure_clear_and_shrink(wallet_password);
-            if (!wallet_loaded) {
-                std::cerr << "Failed to load wallet from " << wallet_path << "\n";
-                return 1;
-            }
-            std::cout << "Wallet loaded: " << wallet_path << "\n";
-        } else {
-            geocoin::utils::secure_clear_and_shrink(wallet_password);
-            std::cout << "Wallet file not found, wallet RPC is ready for createwallet at " << wallet_path << "\n";
-        }
 
         const auto start_result = node->start_with_result(node_key);
         geocoin::utils::secure_clear_and_shrink(node_key);
         if (!start_result.ok()) {
+            clear_rpc_passwords();
+            geocoin::utils::secure_clear_and_shrink(wallet_password);
             std::cerr
                 << "Failed to start node ["
                 << geocoin::node::node_start_failure_name(start_result.failure)
@@ -795,11 +883,60 @@ int main(int argc, char** argv) {
             return 1;
         }
 
-        geocoin::rpc::RPCServer rpc_server;
+        const auto runtime_cfg = node->get_config();
+        std::shared_ptr<geocoin::wallet::Wallet> wallet;
+        if (runtime_cfg.disable_wallet) {
+            geocoin::utils::secure_clear_and_shrink(wallet_password);
+            std::cout << "Wallet disabled\n";
+        } else {
+            wallet = std::make_shared<geocoin::wallet::Wallet>();
+            const std::string wallet_path = geocoin::wallet::Wallet::get_default_wallet_path();
+            if (std::filesystem::exists(wallet_path)) {
+                const bool wallet_loaded = wallet->load_from_file(wallet_path, wallet_password);
+                geocoin::utils::secure_clear_and_shrink(wallet_password);
+                if (!wallet_loaded) {
+                    clear_rpc_passwords();
+                    std::cerr << "Failed to load wallet from " << wallet_path << "\n";
+                    node->stop();
+                    return 1;
+                }
+                std::cout << "Wallet loaded: " << wallet_path << "\n";
+            } else {
+                geocoin::utils::secure_clear_and_shrink(wallet_password);
+                std::cout << "Wallet file not found, wallet RPC is ready for createwallet at " << wallet_path << "\n";
+            }
+        }
+
+        geocoin::rpc::RPCCommandProfile rpc_profile = geocoin::rpc::RPCCommandProfile::FULL;
+        if (!geocoin::rpc::parse_rpc_command_profile(runtime_cfg.rpc_profile, rpc_profile)) {
+            clear_rpc_passwords();
+            std::cerr << "Invalid rpc-profile: " << runtime_cfg.rpc_profile
+                      << " (valid: full|read-only|mining-only)\n";
+            node->stop();
+            return 1;
+        }
+
+        geocoin::rpc::RPCServer rpc_server(rpc_profile);
         if (enable_rpc) {
-            std::cout << "RPC enabled: bind=" << rpc_bind << ":" << rpc_port << "\n";
+            std::string rpc_credentials_error;
+            if (!validate_rpc_credentials(
+                    rpc_profile,
+                    rpc_user,
+                    rpc_pass,
+                    rpc_miner_user,
+                    rpc_miner_pass,
+                    rpc_readonly_user,
+                    rpc_readonly_pass,
+                    rpc_credentials_error
+                )) {
+                clear_rpc_passwords();
+                std::cerr << rpc_credentials_error << "\n";
+                node->stop();
+                return 1;
+            }
+            std::cout << "RPC enabled: bind=" << rpc_bind << ":" << rpc_port
+                      << " profile=" << geocoin::rpc::rpc_command_profile_name(rpc_profile) << "\n";
             const auto components = node->component_handle();
-            const auto runtime_cfg = node->get_config();
             geocoin::rpc::RPCServerContext rpc_context;
             rpc_context.blockchain = components.blockchain;
             rpc_context.wallet = wallet;
@@ -847,37 +984,45 @@ int main(int argc, char** argv) {
         std::condition_variable wallet_worker_cv;
         std::mutex wallet_worker_mutex;
         const auto wallet_components = node->component_handle();
-        std::jthread wallet_worker([&](std::stop_token stop) {
-            std::stop_callback on_stop(stop, [&] {
-                wallet_worker_stop.store(true);
-                wallet->stop_scans();
-                wallet_worker_cv.notify_all();
-            });
-            auto next_rebroadcast = std::chrono::steady_clock::now();
-            std::unique_lock<std::mutex> lock(wallet_worker_mutex);
-            while (!wallet_worker_stop.load()) {
-                lock.unlock();
-                try {
-                    const auto pending = wallet_components.mempool->get_all_transactions();
-                    const auto result = wallet->synchronize(wallet_components.chain_state, pending);
-                    if (!result.complete() && !wallet_worker_stop.load())
-                        GEO_LOG_WARN("wallet", "Headless wallet scan incomplete: " << result.error);
-                    if (result.complete() && std::chrono::steady_clock::now() >= next_rebroadcast) {
-                        next_rebroadcast = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-                        for (const auto& tx : wallet->get_transactions()) {
-                            if (wallet_worker_stop.load()) break;
-                            if (tx.broadcast && !tx.is_coinbase && tx.block_hash == geocoin::Hash256{} &&
-                                !wallet_components.mempool->has_transaction(tx.tx_hash))
-                                (void)wallet_components.services.mutations->admit_transaction(tx.tx);
-                        }
+        std::optional<std::jthread> wallet_worker;
+        if (wallet) {
+            wallet_worker.emplace([&](std::stop_token stop) {
+                std::stop_callback on_stop(stop, [&] {
+                    wallet_worker_stop.store(true);
+                    wallet->stop_scans();
+                    wallet_worker_cv.notify_all();
+                });
+                auto next_rebroadcast = std::chrono::steady_clock::now();
+                std::unique_lock<std::mutex> lock(wallet_worker_mutex);
+                while (!wallet_worker_stop.load()) {
+                    lock.unlock();
+                    if (!wallet || wallet->get_key_count() == 0) {
+                        lock.lock();
+                        wallet_worker_cv.wait_for(lock, std::chrono::seconds(1), [&] { return wallet_worker_stop.load(); });
+                        continue;
                     }
-                } catch (const std::exception& error) {
-                    GEO_LOG_ERROR("wallet", "Headless wallet update failed: " << error.what());
+                    try {
+                        const auto pending = wallet_components.mempool->get_all_transactions();
+                        const auto result = wallet->synchronize(wallet_components.chain_state, pending);
+                        if (!result.complete() && !wallet_worker_stop.load())
+                            GEO_LOG_WARN("wallet", "Headless wallet scan incomplete: " << result.error);
+                        if (result.complete() && std::chrono::steady_clock::now() >= next_rebroadcast) {
+                            next_rebroadcast = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+                            for (const auto& tx : wallet->get_transactions()) {
+                                if (wallet_worker_stop.load()) break;
+                                if (tx.broadcast && !tx.is_coinbase && tx.block_hash == geocoin::Hash256{} &&
+                                    !wallet_components.mempool->has_transaction(tx.tx_hash))
+                                    (void)wallet_components.services.mutations->admit_transaction(tx.tx);
+                            }
+                        }
+                    } catch (const std::exception& error) {
+                        GEO_LOG_ERROR("wallet", "Headless wallet update failed: " << error.what());
+                    }
+                    lock.lock();
+                    wallet_worker_cv.wait_for(lock, std::chrono::seconds(1), [&] { return wallet_worker_stop.load(); });
                 }
-                lock.lock();
-                wallet_worker_cv.wait_for(lock, std::chrono::seconds(1), [&] { return wallet_worker_stop.load(); });
-            }
-        });
+            });
+        }
         auto next_status_at = std::chrono::steady_clock::now() + std::chrono::seconds(status_interval_sec);
         bool runtime_failed = false;
         while (g_running.load()) {
@@ -912,10 +1057,14 @@ int main(int argc, char** argv) {
 
         rpc_server.stop();
         wallet_worker_stop.store(true);
-        wallet->stop_scans();
-        wallet_worker.request_stop();
-        wallet_worker_cv.notify_all();
-        wallet_worker.join();
+        if (wallet) {
+            wallet->stop_scans();
+        }
+        if (wallet_worker.has_value()) {
+            wallet_worker->request_stop();
+            wallet_worker_cv.notify_all();
+            wallet_worker->join();
+        }
         node->stop();
         std::cout << program_name << " stopped\n";
         return runtime_failed ? 1 : 0;

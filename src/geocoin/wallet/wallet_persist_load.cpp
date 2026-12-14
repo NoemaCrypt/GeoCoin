@@ -524,6 +524,7 @@ WalletLoadResult Wallet::load_from_file_result(const std::string& filename,
         keys_.swap(loaded.keys);
         clear_expanded_key_cache_locked();
         ++wallet_revision_;
+        ++vault_generation_;
         vault_mode_ = false;
         vault_needs_primary_repair_ = false;
         vault_saved_checksum_ = {};

@@ -17,6 +17,7 @@ enum class RPCCommandProfile {
 };
 
 const char* rpc_command_profile_name(RPCCommandProfile profile) noexcept;
+bool parse_rpc_command_profile(std::string_view value, RPCCommandProfile& out) noexcept;
 
 /**
  * Immutable-at-runtime command catalog used by the request dispatcher.

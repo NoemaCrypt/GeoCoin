@@ -743,6 +743,7 @@ public:
     bool has_protocol_authorization_key(const Hash256& key) const;
     bool has_hierarchical_spend_key(const Hash256& key) const;
     bool has_delegation_proof_key(const Hash256& key) const;
+    bool has_used_delegation_nonce(const Address& primary_address, uint32_t nonce) const;
     bool has_revoke_delegation_key(const Hash256& delegation_proof_txid) const;
     bool has_nft_id_key(const Hash256& nft_id) const;
 

@@ -194,6 +194,7 @@ void Node::create_runtime_components() {
         std::chrono::milliseconds(config_.outbound_connect_timeout_ms)
     );
     mempool_->set_max_size(config_.mempool_max_size);
+    mempool_->set_delegation_safety_margin_sec(config_.mempool_delegation_safety_margin_sec);
     sync_manager_->set_max_parallel_downloads(config_.max_parallel_downloads);
 }
 
@@ -361,6 +362,7 @@ bool Node::start_background_threads() {
                 running_.store(false, std::memory_order_release);
                 connection_thread_running_.store(false, std::memory_order_release);
                 mining_.store(false, std::memory_order_release);
+                wake_update_loop(false);
                 GEO_METRIC_SET("node.running", 0);
                 GEO_METRIC_SET("node.mining", 0);
                 GEO_METRIC_INC("node.runtime_failure_total", 1);
@@ -392,6 +394,23 @@ bool Node::start_background_threads() {
                 LogPrintf("Auto-connect enabled\n");
             }
         }
+
+        if (!config_.block_notify_cmd.empty()) {
+            {
+                std::lock_guard<std::mutex> lock(block_notify_mutex_);
+                block_notify_stopping_ = false;
+                pending_block_notify_hash_.reset();
+            }
+            block_notify_thread_ = std::thread([this]() {
+                try {
+                    block_notify_loop_();
+                } catch (const std::exception& error) {
+                    GEO_LOG_ERROR("node", "Block notify loop terminated: " << error.what());
+                } catch (...) {
+                    GEO_LOG_ERROR("node", "Block notify loop terminated with a non-standard exception");
+                }
+            });
+        }
     } catch (const std::exception& error) {
         GEO_LOG_ERROR("node", "Failed to start background thread: " << error.what());
         running_.store(false, std::memory_order_release);
@@ -413,12 +432,25 @@ bool Node::start_background_threads() {
 
 void Node::stop_background_threads() {
     connection_thread_running_.store(false, std::memory_order_release);
+    wake_update_loop(false);
     if (connection_thread_.joinable()) {
         connection_thread_.join();
     }
 
     if (update_thread_.joinable()) {
         update_thread_.join();
+    }
+}
+
+void Node::stop_block_notify_thread_() {
+    {
+        std::lock_guard<std::mutex> lock(block_notify_mutex_);
+        block_notify_stopping_ = true;
+        pending_block_notify_hash_.reset();
+    }
+    block_notify_cv_.notify_all();
+    if (block_notify_thread_.joinable()) {
+        block_notify_thread_.join();
     }
 }
 
@@ -459,12 +491,17 @@ void Node::shutdown_runtime_components() {
     if (chain_event_dispatcher_) {
         chain_event_dispatcher_->stop();
     }
+    stop_block_notify_thread_();
 
     clear_runtime_callbacks();
     disconnect_all_peers();
     {
         std::lock_guard<std::mutex> lock(relay_mutex_);
         pending_block_inventory_ = {};
+    }
+    {
+        std::lock_guard<std::mutex> lock(update_loop_wake_mutex_);
+        pending_block_relay_ = false;
     }
     {
         std::lock_guard<std::mutex> lock(witness_request_mutex_);

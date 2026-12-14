@@ -93,9 +93,11 @@ struct NodeConfig {
     bool enable_p2p_listen = true;
 
     size_t mempool_max_size = 300 * 1024 * 1024;
+    uint64_t mempool_delegation_safety_margin_sec = 0;
     size_t max_parallel_downloads = 16;
 
     bool enable_mining = false;
+    bool allow_offline_mining = false;
     Address mining_address;
     size_t mining_threads = 1;
     uint32_t mining_cooperative_pause_us = 1000;
@@ -128,6 +130,7 @@ struct NodeConfig {
     bool pruned_delete_old_indexes_explicit = false;
 
     std::string activation_manifest_path;
+    std::string block_notify_cmd;
 
     Height policy_checkpoint_interval = 100;
     Height policy_checkpoint_confirmations = 144;
@@ -140,6 +143,11 @@ struct NodeConfig {
     bool rpc_rate_limit_explicit = false;
     bool rpc_max_connections_explicit = false;
     bool rpc_max_connections_per_ip_explicit = false;
+
+    std::string rpc_profile = "full";
+    bool disable_wallet = false;
+    bool rpc_profile_explicit = false;
+    bool disable_wallet_explicit = false;
 };
 
 struct NodeStatus {

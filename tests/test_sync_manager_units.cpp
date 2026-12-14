@@ -211,6 +211,26 @@ struct SyncManagerTestAccess {
         return sync.download_queue_set_.find(hash) != sync.download_queue_set_.end();
     }
 
+    static bool is_downloading(SyncManager& sync, const Hash256& hash)
+    {
+        std::lock_guard<std::mutex> lock(sync.queue_mutex_);
+        return sync.downloading_blocks_.find(hash) != sync.downloading_blocks_.end();
+    }
+
+    static bool is_scheduled_for_download(SyncManager& sync, const Hash256& hash)
+    {
+        std::lock_guard<std::mutex> lock(sync.queue_mutex_);
+        return sync.download_queue_set_.find(hash) != sync.download_queue_set_.end() ||
+               sync.downloading_blocks_.find(hash) != sync.downloading_blocks_.end();
+    }
+
+    static Hash256 best_header_at(SyncManager& sync, Height height)
+    {
+        std::lock_guard<std::mutex> lock(sync.queue_mutex_);
+        auto it = sync.best_header_by_height_.find(height);
+        return it == sync.best_header_by_height_.end() ? Hash256{} : it->second;
+    }
+
     static size_t best_header_count(SyncManager& sync)
     {
         std::lock_guard<std::mutex> lock(sync.queue_mutex_);
@@ -1125,26 +1145,38 @@ void test_valid_headers_index_and_download_queue_paths()
     expect(sync.handle_headers(peer, {child.header}), "valid child header is accepted");
     expect(geocoin::network::SyncManagerTestAccess::has_header(sync, child.get_hash()),
            "valid child header is indexed");
-    expect(geocoin::network::SyncManagerTestAccess::queue_contains(sync, child.get_hash()),
-           "valid child header is queued for block download");
+    expect(geocoin::network::SyncManagerTestAccess::is_scheduled_for_download(sync, child.get_hash()),
+           "valid child header is queued or immediately requested for block download");
+    expect(geocoin::network::SyncManagerTestAccess::is_downloading(sync, child.get_hash()),
+           "POOL-03: valid child header is immediately requested without waiting for update()");
 
     auto stats = sync.get_stats();
     expect(stats.target_height >= 2, "valid child header raises sync target");
     expect(!parent_index->has_data() &&
-               geocoin::network::SyncManagerTestAccess::queue_contains(sync, parent.get_hash()),
+               geocoin::network::SyncManagerTestAccess::is_scheduled_for_download(sync, parent.get_hash()),
            "indexed parent without a body is restored to the download path");
-    expect(stats.download_queue_size == 2, "valid child and its unsaved parent are queued");
+    expect(stats.download_queue_size + stats.downloading_blocks == 2,
+           "valid child and its unsaved parent are scheduled for download");
+    expect_message_type(sockets.read_message(std::chrono::milliseconds(100)),
+                        geocoin::network::MessageType::GETDATA,
+                        "POOL-03: accepted child header immediately sends GETDATA");
 
     expect(sync.handle_headers(peer, {grandchild.header}),
            "valid grandchild header restores parent context from header index");
     expect(geocoin::network::SyncManagerTestAccess::has_header(sync, grandchild.get_hash()),
            "valid grandchild header is indexed");
-    expect(geocoin::network::SyncManagerTestAccess::queue_contains(sync, grandchild.get_hash()),
-           "valid grandchild header is queued for block download");
+    expect(geocoin::network::SyncManagerTestAccess::is_scheduled_for_download(sync, grandchild.get_hash()),
+           "valid grandchild header is queued or immediately requested for block download");
+    expect(geocoin::network::SyncManagerTestAccess::is_downloading(sync, grandchild.get_hash()),
+           "POOL-03: valid grandchild header is immediately requested without waiting for update()");
 
     stats = sync.get_stats();
     expect(stats.target_height >= 3, "valid grandchild header raises sync target");
-    expect(stats.download_queue_size == 3, "two accepted headers and their unsaved anchor remain queued");
+    expect(stats.download_queue_size + stats.downloading_blocks == 3,
+           "two accepted headers and their unsaved anchor remain scheduled for download");
+    expect_message_type(sockets.read_message(std::chrono::milliseconds(100)),
+                        geocoin::network::MessageType::GETDATA,
+                        "POOL-03: accepted grandchild header immediately sends GETDATA");
     expect(sockets.read_message(std::chrono::milliseconds(50)).empty(),
            "short accepted header batches do not request another headers page");
 }
@@ -2048,23 +2080,27 @@ void test_global_best_header_path_queues_crossing_fork_ancestors()
            "future header is not retained in the header index");
 
     expect(sync.handle_headers(peer, {a2.header}), "first fork header is accepted");
-    expect(geocoin::network::SyncManagerTestAccess::queue_contains(sync, a2.get_hash()),
-           "first globally best fork is queued");
+    expect(geocoin::network::SyncManagerTestAccess::is_scheduled_for_download(sync, a2.get_hash()),
+           "first globally best fork is scheduled for download");
+    expect(geocoin::network::SyncManagerTestAccess::best_header_at(sync, 2) == a2.get_hash(),
+           "first globally best fork is selected at height 2");
 
     expect(sync.handle_headers(peer, {b2.header}), "weaker fork parent header is retained");
-    expect(!geocoin::network::SyncManagerTestAccess::queue_contains(sync, b2.get_hash()),
+    expect(!geocoin::network::SyncManagerTestAccess::is_scheduled_for_download(sync, b2.get_hash()),
            "weaker fork is not downloaded before it wins globally");
     expect(sync.handle_headers(peer, {b3.header}), "weaker fork continuation is retained");
     expect(sync.handle_headers(peer, {b4.header}), "crossing-work fork tip is accepted");
 
     expect(!geocoin::network::SyncManagerTestAccess::queue_contains(sync, a2.get_hash()),
-           "stale best-fork request is removed after a global work crossing");
-    expect(geocoin::network::SyncManagerTestAccess::queue_contains(sync, b2.get_hash()),
-           "winning fork queues its previously non-best parent");
-    expect(geocoin::network::SyncManagerTestAccess::queue_contains(sync, b3.get_hash()),
-           "winning fork queues its intermediate ancestor");
-    expect(geocoin::network::SyncManagerTestAccess::queue_contains(sync, b4.get_hash()),
-           "winning fork queues its tip");
+           "stale best-fork request is removed from queue after a global work crossing");
+    expect(geocoin::network::SyncManagerTestAccess::best_header_at(sync, 2) == b2.get_hash(),
+           "winning fork replaces stale best header at height 2");
+    expect(geocoin::network::SyncManagerTestAccess::is_scheduled_for_download(sync, b2.get_hash()),
+           "winning fork schedules its previously non-best parent");
+    expect(geocoin::network::SyncManagerTestAccess::is_scheduled_for_download(sync, b3.get_hash()),
+           "winning fork schedules its intermediate ancestor");
+    expect(geocoin::network::SyncManagerTestAccess::is_scheduled_for_download(sync, b4.get_hash()),
+           "winning fork schedules its tip");
 }
 
 void test_getheaders_skips_side_fork_locator()
@@ -2566,6 +2602,44 @@ void test_missing_pruned_difficulty_context_does_not_penalize_peer()
            "F-CONS-03 missing pruned DAA context does not penalize or disconnect peer");
 }
 
+void test_pool03_handle_headers_immediately_dispatches_getdata()
+{
+    ChainFixture fixture;
+    geocoin::network::SyncManager sync(fixture.chain_state, fixture.blockchain);
+
+    const auto child = mine_easy_child_block(
+        fixture.genesis,
+        fixture.blockchain->get_tip(),
+        0x77
+    );
+
+    SocketPair sockets;
+    auto peer = make_peer(sockets, 1, "127.0.0.177:3030");
+    geocoin::network::SyncManagerTestAccess::register_sync_peer(sync, peer, 1, 0, 0);
+
+    // Call handle_headers() WITHOUT ever calling sync.update() and verify GETDATA(BLOCK)
+    // is dispatched immediately over the wire for the exact new block hash.
+    expect(sync.handle_headers(peer, {child.header}),
+           "POOL-03: single valid child header is accepted");
+    expect(geocoin::network::SyncManagerTestAccess::is_downloading(sync, child.get_hash()),
+           "POOL-03: child block immediately enters downloading_blocks_ during handle_headers");
+
+    const geocoin::bytes wire = sockets.read_message(std::chrono::milliseconds(100));
+    const geocoin::bytes payload = expect_message_type(
+        wire,
+        geocoin::network::MessageType::GETDATA,
+        "POOL-03: handle_headers immediately sends GETDATA without update()"
+    );
+    const auto inv = geocoin::network::InvMessage::deserialize(payload);
+    bool found_child = false;
+    for (const auto& item : inv.items) {
+        if (item.type == geocoin::network::InvMessage::InvType::BLOCK && item.hash == child.get_hash()) {
+            found_child = true;
+        }
+    }
+    expect(found_child, "POOL-03: immediate GETDATA requests the accepted child block hash");
+}
+
 } // namespace
 
 int main()
@@ -2605,6 +2679,7 @@ int main()
         test_unregistered_peer_scoring_and_lock_free_disconnect_callback();
         test_prune_disconnected_peers_when_not_syncing();
         test_missing_pruned_difficulty_context_does_not_penalize_peer();
+        test_pool03_handle_headers_immediately_dispatches_getdata();
         std::cout << "test_sync_manager_units: ok\n";
         return 0;
     } catch (const std::exception& e) {

@@ -15,6 +15,7 @@
 #include <chrono>
 #include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 #include <condition_variable>
 #include <thread>
@@ -346,6 +347,26 @@ public:
         std::shared_ptr<state::ChainState> chain_state,
         core::Transaction& tx,
         std::span<const core::Transaction> pending = {}
+    );
+
+    /**
+     * @brief Sign each transaction input independently with the wallet key for input_addresses[i].
+     */
+    bool sign_transaction_with_inputs(
+        core::Transaction& tx,
+        const std::vector<Address>& input_addresses
+    );
+
+    /**
+     * @brief Build and sign a multi-output STANDARD payout transaction across all wallet addresses.
+     */
+    bool create_multi_output_transaction(
+        const std::vector<std::pair<Address, Amount>>& recipients,
+        Amount fee_rate,
+        const state::ChainState& chain_state,
+        core::Transaction& tx,
+        const std::vector<core::Transaction>& pending = {},
+        const std::optional<Address>& change_address = std::nullopt
     );
 
     /**
@@ -720,6 +741,7 @@ private:
     mutable bool vault_needs_primary_repair_ = false;
     mutable Hash256 vault_saved_checksum_{};
     uint64_t wallet_revision_ = 0;
+    uint64_t vault_generation_{0};
     mutable uint64_t vault_saved_revision_ = (std::numeric_limits<uint64_t>::max)();
     bytes wrapped_master_key_;
     bytes encrypted_keys_;

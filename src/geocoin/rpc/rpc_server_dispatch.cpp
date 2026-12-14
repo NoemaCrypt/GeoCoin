@@ -10,6 +10,7 @@
 #include <cctype>
 #include <cstdlib>
 #include <limits>
+#include <string_view>
 #include <utility>
 
 namespace geocoin::rpc {
@@ -92,7 +93,45 @@ HTTPResponse make_plain_http_error(
     return response;
 }
 
+bool contains_submitblock_method_window(std::string_view window) noexcept {
+    static constexpr std::string_view kKey = "\"method\"";
+    static constexpr std::string_view kTarget = "\"submitblock\"";
+    size_t pos = 0;
+    while ((pos = window.find(kKey, pos)) != std::string_view::npos) {
+        size_t i = pos + kKey.size();
+        while (i < window.size() &&
+               (window[i] == ' ' || window[i] == '\t' || window[i] == '\r' || window[i] == '\n')) {
+            ++i;
+        }
+        if (i < window.size() && window[i] == ':') {
+            ++i;
+            while (i < window.size() &&
+                   (window[i] == ' ' || window[i] == '\t' || window[i] == '\r' || window[i] == '\n')) {
+                ++i;
+            }
+            if (window.substr(i, kTarget.size()) == kTarget) {
+                return true;
+            }
+        }
+        pos += kKey.size();
+    }
+    return false;
+}
+
 }  // namespace
+
+bool RPCServer::is_priority_http_request(const HTTPRequest& request) noexcept {
+    if (request.method != "POST" || request.uri != "/") {
+        return false;
+    }
+    constexpr size_t kEdgeWindowBytes = 4096;
+    const std::string_view body(request.body);
+    if (body.size() <= kEdgeWindowBytes * 2) {
+        return contains_submitblock_method_window(body);
+    }
+    return contains_submitblock_method_window(body.substr(0, kEdgeWindowBytes)) ||
+           contains_submitblock_method_window(body.substr(body.size() - kEdgeWindowBytes));
+}
 
 std::optional<HTTPResponse> RPCServer::preflight_http_request(
     const HTTPRequest& request
@@ -137,6 +176,7 @@ std::optional<HTTPResponse> RPCServer::preflight_http_request(
 
     const RPCAuthRole auth_role = authenticate(request);
     if (auth_role == RPCAuthRole::NONE) {
+        request.preflight_auth_role = RPCAuthRole::NONE;
         record_auth_failure(auth_key);
         record_auth_failure_rate(client_key);
         GEO_LOG_WARN(
@@ -146,6 +186,7 @@ std::optional<HTTPResponse> RPCServer::preflight_http_request(
         );
         return create_unauthorized_response();
     }
+    request.preflight_auth_role = auth_role;
 
     size_t content_length = 0;
     const auto content_length_header = request.headers.find("content-length");

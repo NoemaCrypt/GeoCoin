@@ -75,6 +75,7 @@ struct ChainMutationEvent {
 
 struct BlockSubmissionResult {
     SubmissionOutcome outcome{SubmissionOutcome::UNAVAILABLE};
+    bool already_known{false};
     bool active_tip_changed{false};
     bool block_is_active{false};
     Height block_height{0};

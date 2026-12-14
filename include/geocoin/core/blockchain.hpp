@@ -283,6 +283,12 @@ public:
      */
     bool get_active_block_hash_by_height(Height height, Hash256& out_hash) const;
 
+    /**
+     * Потокобезопасно получить заголовок активного блока по высоте из оперативной памяти
+     * (без чтения тела блока с диска; работает также для body-pruned блоков).
+     */
+    bool get_active_header_at_height(Height height, BlockHeader& out_header) const;
+
     // Capture branch membership and confirmations under the same chain lock.
     BlockPositionSnapshot get_block_position(const Hash256& hash) const;
     std::optional<Height> get_active_fork_height(const Hash256& hash) const {

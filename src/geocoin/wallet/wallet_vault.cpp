@@ -425,17 +425,7 @@ void Wallet::lock() {
 }
 
 Wallet::ScopedVaultAccess Wallet::acquire_vault_access(const std::string& password) {
-    std::lock_guard<std::mutex> guard(mutex_);
-    if (!vault_mode_) {
-        return ScopedVaultAccess(nullptr, true);
-    }
-
-    const Address primary = resolve_primary_address(keys_, primary_address_);
-    if (primary.empty()) {
-        return ScopedVaultAccess(nullptr, false);
-    }
-
-    const auto verify_meta_mac = [&](const byte* master_data, size_t master_len) -> bool {
+    const auto verify_meta_mac = [&](const Address& primary, const byte* master_data, size_t master_len) -> bool {
         if (vault_meta_mac_.size() != 32) {
             return false;
         }
@@ -452,31 +442,71 @@ Wallet::ScopedVaultAccess Wallet::acquire_vault_access(const std::string& passwo
                CRYPTO_memcmp(expected_mac.data(), vault_meta_mac_.data(), 32) == 0;
     };
 
-    if (!vault_locked_locked()) {
-        // Already unlocked (explicitly or via an outer ScopedVaultAccess).
-        if (!password.empty()) {
-            secure_bytes master;
-            if (!crypto::decrypt_aes256(wrapped_master_key_, password, master) ||
-                master.size() != 32 ||
-                vault_master_key_.size() != 32 ||
-                CRYPTO_memcmp(master.data(), vault_master_key_.data(), 32) != 0) {
-                return ScopedVaultAccess(nullptr, false);
-            }
+    bytes wrapped_copy;
+    utils::ScopedContainerCleanser<bytes> wrapped_copy_guard(wrapped_copy);
+    uint64_t gen = 0;
+
+    std::unique_lock<std::mutex> guard(mutex_);
+    if (!vault_mode_) {
+        return ScopedVaultAccess(nullptr, true);
+    }
+
+    const Address initial_primary = resolve_primary_address(keys_, primary_address_);
+    if (initial_primary.empty()) {
+        return ScopedVaultAccess(nullptr, false);
+    }
+
+    if (password.empty()) {
+        if (vault_locked_locked()) {
+            return ScopedVaultAccess(nullptr, false);
         }
-        if (!vault_keys_dirty_ && !verify_meta_mac(vault_master_key_.data(), vault_master_key_.size())) {
+        if (vault_master_key_.size() != 32) {
+            return ScopedVaultAccess(nullptr, false);
+        }
+        if (!vault_keys_dirty_ &&
+            !verify_meta_mac(initial_primary, vault_master_key_.data(), vault_master_key_.size())) {
             return ScopedVaultAccess(nullptr, false);
         }
         ++temp_unlock_refs_;
         return ScopedVaultAccess(this, true);
     }
 
-    // Locked (or explicit unlock deadline already expired).
-    if (password.empty()) {
+    if (wrapped_master_key_.empty() || vault_meta_mac_.size() != 32) {
         return ScopedVaultAccess(nullptr, false);
     }
+    wrapped_copy = wrapped_master_key_;
+    gen = vault_generation_;
+    guard.unlock();
+
+    // Run 600,000-iteration PBKDF2-HMAC-SHA256 outside mutex_ so read-only
+    // wallet accessors remain responsive under concurrent unlock calls.
     secure_bytes master;
-    if (!crypto::decrypt_aes256(wrapped_master_key_, password, master) || master.size() != 32) {
+    if (!crypto::decrypt_aes256(wrapped_copy, password, master) || master.size() != 32) {
         return ScopedVaultAccess(nullptr, false);
+    }
+
+    guard.lock();
+    if (!vault_mode_ || vault_generation_ != gen) {
+        return ScopedVaultAccess(nullptr, false);
+    }
+
+    const Address primary = resolve_primary_address(keys_, primary_address_);
+    if (primary.empty()) {
+        return ScopedVaultAccess(nullptr, false);
+    }
+
+    if (!vault_locked_locked()) {
+        // Already unlocked (explicitly or via an outer ScopedVaultAccess).
+        if (vault_master_key_.size() != 32 ||
+            CRYPTO_memcmp(master.data(), vault_master_key_.data(), 32) != 0) {
+            return ScopedVaultAccess(nullptr, false);
+        }
+        if (!vault_keys_dirty_ &&
+            !verify_meta_mac(primary, vault_master_key_.data(), vault_master_key_.size())) {
+            return ScopedVaultAccess(nullptr, false);
+        }
+        ++temp_unlock_refs_;
+        return ScopedVaultAccess(this, true);
     }
 
     if (!vault_master_key_.empty()) {
@@ -488,7 +518,7 @@ Wallet::ScopedVaultAccess Wallet::acquire_vault_access(const std::string& passwo
         if (vault_keys_dirty_ && !refresh_vault_keys_locked()) {
             return ScopedVaultAccess(nullptr, false);
         }
-        if (!verify_meta_mac(vault_master_key_.data(), vault_master_key_.size())) {
+        if (!verify_meta_mac(primary, vault_master_key_.data(), vault_master_key_.size())) {
             return ScopedVaultAccess(nullptr, false);
         }
         unlock_deadline_ = {};
@@ -497,7 +527,7 @@ Wallet::ScopedVaultAccess Wallet::acquire_vault_access(const std::string& passwo
         return ScopedVaultAccess(this, true);
     }
 
-    if (!verify_meta_mac(master.data(), master.size())) {
+    if (!verify_meta_mac(primary, master.data(), master.size())) {
         return ScopedVaultAccess(nullptr, false);
     }
     if (!decrypt_vault_keys_into_memory_locked(master)) {
@@ -513,12 +543,28 @@ Wallet::ScopedVaultAccess Wallet::acquire_vault_access(const std::string& passwo
 
 bool Wallet::unlock(const std::string& password, uint32_t timeout_seconds) {
     if (timeout_seconds == 0 || timeout_seconds > 86400 || password.empty()) return false;
+
+    bytes wrapped_copy;
+    utils::ScopedContainerCleanser<bytes> wrapped_copy_guard(wrapped_copy);
+    uint64_t gen = 0;
+
     std::unique_lock<std::mutex> guard(mutex_);
     if (!vault_mode_) return false;
+    if (resolve_primary_address(keys_, primary_address_).empty()) return false;
+    if (wrapped_master_key_.empty() || vault_meta_mac_.size() != 32) return false;
+    wrapped_copy = wrapped_master_key_;
+    gen = vault_generation_;
+    guard.unlock();
+
+    // Run 600,000-iteration PBKDF2-HMAC-SHA256 outside mutex_ so concurrent
+    // read-only wallet queries do not stall during vault unlock.
+    secure_bytes master;
+    if (!crypto::decrypt_aes256(wrapped_copy, password, master) || master.size() != 32) return false;
+
+    guard.lock();
+    if (!vault_mode_ || vault_generation_ != gen) return false;
     const Address primary = resolve_primary_address(keys_, primary_address_);
     if (primary.empty()) return false;
-    secure_bytes master;
-    if (!crypto::decrypt_aes256(wrapped_master_key_, password, master) || master.size() != 32) return false;
 
     const auto verify_meta_mac = [&](const byte* master_data, size_t master_len) -> bool {
         if (vault_meta_mac_.size() != 32) {
@@ -672,6 +718,7 @@ bool Wallet::enable_vault(const std::string& password) {
     loaded_format_ = WalletFileFormat::VAULT_GEOV;
     loaded_encrypted_ = true;
     has_password_hash_ = true;
+    ++vault_generation_;
     OPENSSL_cleanse(password_hash_.data(), password_hash_.size());
     utils::cleanse_container(password_salt_);
     password_kdf_iterations_ = 0;
@@ -855,6 +902,7 @@ bool Wallet::change_vault_password_locked(
     vault_meta_mac_.swap(new_meta_mac);
     vault_keys_dirty_ = false;
     ++wallet_revision_;
+    ++vault_generation_;
     if (was_unlocked) {
         utils::cleanse_container(vault_master_key_);
         vault_master_key_.swap(new_master);
@@ -1069,7 +1117,7 @@ bool Wallet::load_vault_locked(const std::string& filename, const std::string& p
         utils::cleanse_container(vault_master_key_);
         vault_mode_ = true; vault_keys_dirty_ = false; vault_needs_primary_repair_ = false;
         vault_saved_checksum_ = checksum;
-        ++wallet_revision_; vault_saved_revision_ = wallet_revision_;
+        ++wallet_revision_; ++vault_generation_; vault_saved_revision_ = wallet_revision_;
         has_password_hash_ = true; unlock_until_ = 0; unlock_deadline_ = {};
         OPENSSL_cleanse(password_hash_.data(), password_hash_.size());
         utils::cleanse_container(password_salt_); password_kdf_iterations_ = 0;

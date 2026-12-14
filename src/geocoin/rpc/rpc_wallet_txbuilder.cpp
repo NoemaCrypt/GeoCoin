@@ -127,9 +127,7 @@ json sign_raw_transaction_with_wallet(
         errors.push_back(std::move(error));
     }
 
-    std::optional<Address> signing_address;
-    bytes signing_key;
-    utils::ScopedContainerCleanser<bytes> signing_key_cleanser(signing_key);
+    std::vector<Address> input_addresses(tx.inputs.size());
     std::set<std::string> missing_inputs;
 
     for (size_t i = 0; i < tx.inputs.size(); ++i) {
@@ -157,26 +155,22 @@ json sign_raw_transaction_with_wallet(
             continue;
         }
 
-        if (!signing_address.has_value()) {
-            signing_address = utxo.address;
-            signing_key = std::move(private_key);
-        } else if (signing_address.value() != utxo.address) {
+        input_addresses[i] = utxo.address;
+    }
+
+    const bool can_sign = errors.empty() && !tx.inputs.empty();
+    bool signed_ok = false;
+    if (can_sign) {
+        signed_ok = wallet.sign_transaction_with_inputs(tx, input_addresses);
+        if (!signed_ok) {
             json error;
-            error["txid"] = hash256_to_hex_string(input.prev_tx_hash);
-            error["vout"] = input.vout;
-            error["address"] = utxo.address.str();
-            error["error"] = "multi-key signing is not supported by this transaction format";
+            error["error"] = "failed to sign one or more transaction inputs";
             errors.push_back(std::move(error));
         }
     }
 
-    const bool can_sign = errors.empty() && signing_address.has_value() && !signing_key.empty();
-    if (can_sign) {
-        tx.sign(signing_key);
-    }
-
     const bytes serialized = tx.serialize();
-    bool complete = can_sign && tx.verify();
+    bool complete = can_sign && signed_ok && tx.verify();
     if (serialized.size() > consensus::params::MAX_TX_SIZE) {
         json error;
         error["error"] = "signed transaction exceeds consensus size limit";
@@ -278,7 +272,7 @@ void RPCServer::register_wallet_txbuilder_methods() {
             return sign_raw_transaction_with_wallet(tx, wallet, chain_state);
         },
         .category = "txbuilder",
-        .help = "signrawtransactionwithwallet \"hexstring\" ( \"password\" )\n\nSigns a raw STANDARD transaction with wallet keys when all inputs belong to one local address.\n",
+        .help = "signrawtransactionwithwallet \"hexstring\" ( \"password\" )\n\nSigns a raw STANDARD transaction with wallet keys for all inputs owned by the local wallet.\n",
         .requires_wallet = true,
         .required_role = RPCAuthRole::ADMIN,
         .param_names = {"hexstring", "password"},

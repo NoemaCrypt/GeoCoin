@@ -3,6 +3,7 @@
 #include "geocoin/node/chain_coordinator.hpp"
 #include "geocoin/node/chain_event_dispatcher.hpp"
 #include "geocoin/node/node.hpp"
+#include "geocoin/node/node_connection_plan.hpp"
 #include "geocoin/network/addrman.hpp"
 #include "rpc_test_utils.hpp"
 #include "tcp_test_client.hpp"
@@ -1081,6 +1082,52 @@ void test_f_node_09_reconnect_targets_lru_cap_and_failure_eviction()
     }
 }
 
+void test_pool09_outbound_slot_budget_and_addrman_reservation()
+{
+    using geocoin::node::detail::compute_outbound_slot_budget;
+    using geocoin::node::detail::kDefaultTargetOutboundPeers;
+    using geocoin::node::detail::kMaxAutomaticPriorityOutboundSlots;
+
+    expect(kDefaultTargetOutboundPeers == 10, "POOL-09: default target_outbound is 10");
+    expect(kMaxAutomaticPriorityOutboundSlots == 4, "POOL-09: automatic seed/priority cap is 4");
+
+    // Automatic mode with AddrMan candidates: target 10, cap automatic priority/seed slots at 4
+    // so 6 slots are reserved for diverse AddrMan peers.
+    const auto with_addrman = compute_outbound_slot_budget(
+        /*connect_only_mode=*/false,
+        /*priority_target_count=*/12,
+        /*max_outbound_peers=*/16,
+        /*addrman_has_candidates=*/true
+    );
+    expect(with_addrman.target_outbound == 10,
+           "POOL-09: automatic target_outbound is 10 when max_outbound_peers >= 10");
+    expect(with_addrman.automatic_priority_slot_limit == 4,
+           "POOL-09: automatic priority/seed slots are capped at 4 when AddrMan has candidates");
+    expect(with_addrman.target_outbound - with_addrman.automatic_priority_slot_limit == 6,
+           "POOL-09: 6 outbound slots are reserved for diverse AddrMan peers");
+
+    // Respect lower max_outbound_peers cap.
+    const auto clamped = compute_outbound_slot_budget(false, 12, 6, true);
+    expect(clamped.target_outbound == 6,
+           "POOL-09: target_outbound respects smaller max_outbound_peers");
+    expect(clamped.automatic_priority_slot_limit == 4,
+           "POOL-09: automatic priority cap stays 4 when max_outbound_peers is 6");
+
+    const auto tiny = compute_outbound_slot_budget(false, 12, 3, true);
+    expect(tiny.target_outbound == 3 && tiny.automatic_priority_slot_limit == 3,
+           "POOL-09: automatic priority cap never exceeds target_outbound");
+
+    // Without AddrMan candidates (initial cold bootstrap), allow seeds/priority targets up to target_outbound.
+    const auto cold_bootstrap = compute_outbound_slot_budget(false, 8, 16, false);
+    expect(cold_bootstrap.target_outbound == 10 && cold_bootstrap.automatic_priority_slot_limit == 10,
+           "POOL-09: cold bootstrap without AddrMan candidates is not starved by seed cap");
+
+    // Connect-only mode (explicit connect_nodes): no seed cap, target equals priority_target_count (clamped).
+    const auto connect_only = compute_outbound_slot_budget(true, 8, 16, true);
+    expect(connect_only.target_outbound == 8 && connect_only.automatic_priority_slot_limit == 8,
+           "POOL-09: connect_only mode targets all explicit connect_nodes without automatic cap");
+}
+
 } // namespace
 
 int main()
@@ -1097,6 +1144,7 @@ int main()
         test_f_node_04_concurrent_stop_during_start();
         test_f_node_08_nonblocking_connect_and_stop_race();
         test_f_node_09_reconnect_targets_lru_cap_and_failure_eviction();
+        test_pool09_outbound_slot_budget_and_addrman_reservation();
         std::cout << "test_node_connections_units: ok\n";
         return 0;
     } catch (const std::exception& e) {

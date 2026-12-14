@@ -666,6 +666,31 @@ void Node::handle_peer_authenticated(
     }
 }
 
+void Node::relay_block_inventory(std::shared_ptr<network::Peer> exclude_peer) {
+    Hash256 block_hash{};
+    {
+        std::lock_guard<std::mutex> lock(relay_mutex_);
+        block_hash = pending_block_inventory_;
+        pending_block_inventory_ = {};
+    }
+    if (block_hash == Hash256{}) {
+        return;
+    }
+
+    if (detail::sync_debug_enabled()) {
+        GEO_LOG_DEBUG("node", "Relaying block inventory immediately");
+    }
+
+    const size_t sent = peer_manager_->relay_inventory(
+        network::InvMessage::InvType::BLOCK,
+        {block_hash},
+        std::move(exclude_peer)
+    );
+    if (detail::sync_debug_enabled()) {
+        GEO_LOG_DEBUG("node", "Relayed block inventory to " << sent << " peers");
+    }
+}
+
 void Node::relay_inventory(std::shared_ptr<network::Peer> exclude_peer) {
     Hash256 block_hash{};
     std::vector<Hash256> tx_hashes;

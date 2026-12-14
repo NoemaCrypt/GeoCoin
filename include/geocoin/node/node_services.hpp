@@ -31,6 +31,10 @@ public:
     virtual NodeStatus get_status() const = 0;
     virtual NodeConfig get_config() const = 0;
     virtual bool is_initial_block_download() const = 0;
+    virtual bool is_mempool_synced_to_tip(const Hash256& tip_hash) const {
+        (void)tip_hash;
+        return true;
+    }
     virtual bool is_pruned_mode() const = 0;
     virtual Height get_pruned_block_retention() const = 0;
     virtual PrunedDataInfo get_pruned_data_info() const = 0;

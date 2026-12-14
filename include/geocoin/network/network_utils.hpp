@@ -45,6 +45,20 @@ public:
     static bool is_global_unicast_ip(const std::string& ip);
 
     /**
+     * @brief True for loopback, RFC1918, link-local, or unique-local addresses.
+     *
+     * Accepts either a host/IP literal or host:port endpoint. Exempted from
+     * public outbound subnet-diversity limits so local clusters connect freely.
+     */
+    static bool is_local_or_private_ip(const std::string& host_or_endpoint);
+
+    /**
+     * @brief Coarse outbound eclipse-resistance netgroup: IPv4 /16 ("v4:a.b")
+     * or IPv6 /32 ("v6:xxxx:yyyy"). Returns empty for non-numeric hostnames.
+     */
+    static std::string outbound_netgroup(const std::string& host_or_endpoint);
+
+    /**
      * @brief Stable diversity key: IPv4 /24, IPv6 /64, canonical DNS name.
      */
     static std::string network_group(const std::string& host);

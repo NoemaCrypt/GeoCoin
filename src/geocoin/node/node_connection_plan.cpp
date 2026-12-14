@@ -7,6 +7,7 @@
 #include "geocoin/node/node_runtime.hpp"
 #include "geocoin/utils/logging.hpp"
 
+#include <algorithm>
 #include <set>
 
 using geocoin::utils::LogPrintf;
@@ -75,6 +76,37 @@ std::vector<std::string> build_base_priority_targets(
 bool is_self_endpoint(const std::string& endpoint, int self_check_port) {
     return self_check_port > 0 &&
            network::NetworkUtils::is_self_address(endpoint, self_check_port);
+}
+
+OutboundSlotBudget compute_outbound_slot_budget(
+    bool connect_only_mode,
+    size_t priority_target_count,
+    size_t max_outbound_peers,
+    bool addrman_has_candidates
+) {
+    OutboundSlotBudget budget{};
+    if (max_outbound_peers == 0) {
+        return budget;
+    }
+    if (connect_only_mode) {
+        budget.target_outbound = std::min(
+            max_outbound_peers,
+            std::max<size_t>(1, priority_target_count)
+        );
+        budget.automatic_priority_slot_limit = budget.target_outbound;
+        return budget;
+    }
+
+    budget.target_outbound = std::min<size_t>(kDefaultTargetOutboundPeers, max_outbound_peers);
+    if (addrman_has_candidates) {
+        budget.automatic_priority_slot_limit = std::min<size_t>(
+            kMaxAutomaticPriorityOutboundSlots,
+            budget.target_outbound
+        );
+    } else {
+        budget.automatic_priority_slot_limit = budget.target_outbound;
+    }
+    return budget;
 }
 
 #ifdef GEOCOIN_MACOS_ARM64

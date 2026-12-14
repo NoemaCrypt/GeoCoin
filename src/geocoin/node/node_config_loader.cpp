@@ -39,13 +39,18 @@ const std::set<std::string> kSupportedConfigKeys = {
     "addnode",
     "archive",
     "no-auto-connect",
+    "allow-offline-mining",
+    "mempool-delegation-safety-margin-sec",
     "activation-manifest",
+    "blocknotify",
     "policy-checkpoint-interval",
     "policy-checkpoint-confirmations",
     "allow-deep-reorg",
     "rpc-rate-limit",
     "rpc-max-connections",
     "rpc-max-connections-per-ip",
+    "rpc-profile",
+    "disable-wallet",
 };
 
 // Published v1 examples historically contained these runtime-only keys even
@@ -220,6 +225,27 @@ bool parse_config_u32(const std::string& value, uint32_t& out) {
     return true;
 }
 
+bool parse_config_u64(const std::string& value, uint64_t& out) {
+    const std::string normalized = trim_config_value(value);
+    if (normalized.empty()) {
+        return false;
+    }
+
+    uint64_t parsed = 0;
+    for (unsigned char c : normalized) {
+        if (!std::isdigit(c)) {
+            return false;
+        }
+        const uint64_t digit = static_cast<uint64_t>(c - '0');
+        if (parsed > (std::numeric_limits<uint64_t>::max() - digit) / 10) {
+            return false;
+        }
+        parsed = parsed * 10 + digit;
+    }
+    out = parsed;
+    return true;
+}
+
 std::string normalize_config_token(const std::string& value) {
     std::string normalized;
     normalized.reserve(value.size());
@@ -239,6 +265,18 @@ bool parse_node_type_value(const std::string& value, NodeType& out) {
     }
     if (normalized == "pruned") {
         out = NodeType::PRUNED;
+        return true;
+    }
+    return false;
+}
+
+bool parse_rpc_profile_value(const std::string& value, std::string& out) {
+    std::string trimmed = trim_config_value(value);
+    std::transform(trimmed.begin(), trimmed.end(), trimmed.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    if (trimmed == "full" || trimmed == "read-only" || trimmed == "mining-only") {
+        out = trimmed;
         return true;
     }
     return false;
@@ -378,6 +416,14 @@ void validate_runtime_config_values(const ConfigMap& config_map)
     Height height_value = 0;
     (void)apply_config_value(config_map, "archive", bool_value, parse_config_bool);
     (void)apply_config_value(config_map, "no-auto-connect", bool_value, parse_config_bool);
+    (void)apply_config_value(config_map, "allow-offline-mining", bool_value, parse_config_bool);
+    uint64_t u64_value = 0;
+    (void)apply_config_value(
+        config_map,
+        "mempool-delegation-safety-margin-sec",
+        u64_value,
+        parse_config_u64
+    );
     (void)apply_config_value(config_map, "allow-deep-reorg", bool_value, parse_config_bool);
     (void)apply_config_value(
         config_map,
@@ -401,9 +447,21 @@ void validate_runtime_config_values(const ConfigMap& config_map)
         size_value,
         parse_config_size
     );
+    std::string rpc_profile_value;
+    (void)apply_config_value(config_map, "rpc-profile", rpc_profile_value, parse_rpc_profile_value);
+    (void)apply_config_value(config_map, "disable-wallet", bool_value, parse_config_bool);
     if (const auto* values = find_config_values(config_map, "activation-manifest")) {
         if (trim_config_value(values->front()).empty()) {
             throw std::runtime_error("Empty value for activation-manifest");
+        }
+    }
+    if (const auto* values = find_config_values(config_map, "blocknotify")) {
+        const std::string& raw = values->front();
+        if (trim_config_value(raw).empty() ||
+            raw.find('\0') != std::string::npos ||
+            raw.find('\r') != std::string::npos ||
+            raw.find('\n') != std::string::npos) {
+            throw std::runtime_error("Invalid value for blocknotify");
         }
     }
     if (const auto* values = find_config_values(config_map, "addnode")) {
@@ -551,11 +609,32 @@ void apply_runtime_config_from_file(NodeConfig& config, const std::string& confi
         }
     }
 
+    if (!config.allow_offline_mining) {
+        bool allow_offline_mining = false;
+        apply_bool_config_value(config_map, "allow-offline-mining", allow_offline_mining);
+        config.allow_offline_mining = allow_offline_mining;
+    }
+
+    (void)apply_config_value(
+        config_map,
+        "mempool-delegation-safety-margin-sec",
+        config.mempool_delegation_safety_margin_sec,
+        parse_config_u64
+    );
+
     if (config.activation_manifest_path.empty()) {
         (void)apply_first_non_empty_config_value(
             config_map,
             "activation-manifest",
             config.activation_manifest_path
+        );
+    }
+
+    if (config.block_notify_cmd.empty()) {
+        (void)apply_first_non_empty_config_value(
+            config_map,
+            "blocknotify",
+            config.block_notify_cmd
         );
     }
 
@@ -590,6 +669,17 @@ void apply_runtime_config_from_file(NodeConfig& config, const std::string& confi
             config.rpc_max_connections_per_ip,
             parse_config_size
         );
+    }
+    if (!config.rpc_profile_explicit) {
+        (void)apply_config_value(
+            config_map,
+            "rpc-profile",
+            config.rpc_profile,
+            parse_rpc_profile_value
+        );
+    }
+    if (!config.disable_wallet_explicit && !config.disable_wallet) {
+        apply_bool_config_value(config_map, "disable-wallet", config.disable_wallet);
     }
 }
 

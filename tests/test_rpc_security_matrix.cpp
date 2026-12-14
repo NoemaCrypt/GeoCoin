@@ -130,10 +130,11 @@ void test_complete_catalog_role_and_profile_matrix() {
     const auto& mining_registry = RPCServerTestAccess::registry(mining);
     const auto& commands = full_registry.commands();
 
-    expect(commands.size() == 153,
+    expect(commands.size() == 154,
            "full RPC catalog changed without updating the audited role matrix");
     for (const auto* name : {"gettransaction", "listsinceblock", "getwalletinfo", "encryptwallet",
-             "walletpassphrase", "walletlock", "walletpassphrasechange", "backupwallet", "restorewallet", "rescanblockchain"}) {
+             "walletpassphrase", "walletlock", "walletpassphrasechange", "backupwallet", "restorewallet",
+             "rescanblockchain", "sendmany"}) {
         const auto& command = commands.at(name);
         expect(command.required_role == RPCAuthRole::ADMIN && command.requires_wallet &&
                    readonly_registry.find(name) == nullptr && mining_registry.find(name) == nullptr,

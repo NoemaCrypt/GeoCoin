@@ -22,6 +22,7 @@
 #include <functional>
 #include <vector>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <thread>
@@ -223,6 +224,7 @@ public:
      * @return true если идет IBD
      */
     bool is_initial_block_download() const override;
+    bool is_mempool_synced_to_tip(const Hash256& tip_hash) const override;
 
     /** Owning narrow service view for adapters and asynchronous consumers. */
     NodeServiceHandle service_handle();
@@ -325,6 +327,16 @@ private:
     std::atomic<bool> connection_thread_running_;
     mutable std::mutex relay_mutex_;
     Hash256 pending_block_inventory_{};
+    mutable std::mutex update_loop_wake_mutex_;
+    std::condition_variable update_loop_wake_cv_;
+    bool pending_block_relay_{false};
+    static constexpr auto kBlockNotifyTimeout = std::chrono::seconds(15);
+    std::thread block_notify_thread_;
+    std::mutex block_notify_mutex_;
+    std::condition_variable block_notify_cv_;
+    std::optional<Hash256> pending_block_notify_hash_;
+    bool block_notify_stopping_{false};
+    std::chrono::milliseconds block_notify_timeout_{kBlockNotifyTimeout};
     std::shared_ptr<network::AddrMan> addrman_;
     mutable std::mutex addrman_mutex_;
     static constexpr size_t kMaxOutboundReconnectTargets = 64;
@@ -363,6 +375,15 @@ private:
      * @brief Announce the latest committed tip and queued transactions in one INV batch.
      */
     void relay_inventory(std::shared_ptr<network::Peer> exclude_peer = nullptr);
+    void relay_block_inventory(std::shared_ptr<network::Peer> exclude_peer = nullptr);
+    void wake_update_loop(bool block_relay_pending = false);
+    void enqueue_block_notify_(const Hash256& block_hash);
+    void block_notify_loop_();
+    void stop_block_notify_thread_();
+    void invoke_block_notify_command_(
+        const std::string& command_path,
+        const std::string& block_hash_hex
+    );
 
     void handle_chain_mutation_event(const services::ChainMutationEvent& event);
     void handle_active_chain_transition(const services::ChainTransition& transition);

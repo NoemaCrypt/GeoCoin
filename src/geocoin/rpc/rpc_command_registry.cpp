@@ -24,6 +24,22 @@ const char* rpc_command_profile_name(RPCCommandProfile profile) noexcept {
     return "unknown";
 }
 
+bool parse_rpc_command_profile(std::string_view value, RPCCommandProfile& out) noexcept {
+    if (value == "full") {
+        out = RPCCommandProfile::FULL;
+        return true;
+    }
+    if (value == "read-only") {
+        out = RPCCommandProfile::READ_ONLY;
+        return true;
+    }
+    if (value == "mining-only") {
+        out = RPCCommandProfile::MINING_ONLY;
+        return true;
+    }
+    return false;
+}
+
 bool RPCCommandRegistry::accepts(const RPCCommand& command) const {
     switch (profile_) {
         case RPCCommandProfile::FULL:

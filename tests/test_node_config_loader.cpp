@@ -313,6 +313,8 @@ void test_runtime_config_file_values() {
         "addnode=127.0.0.1:19001\n"
         "archive=1\n"
         "no-auto-connect=1\n"
+        "allow-offline-mining=1\n"
+        "mempool-delegation-safety-margin-sec=90\n"
         "activation-manifest=custom-activation.json\n"
         "policy-checkpoint-interval=55\n"
         "policy-checkpoint-confirmations=12\n"
@@ -328,6 +330,9 @@ void test_runtime_config_file_values() {
     check(config.seed_nodes.size() == 2, "addnode values are loaded from file");
     check(config.archive, "archive is loaded from runtime config");
     check(!config.enable_auto_connect, "no-auto-connect disables auto-connect");
+    check(config.allow_offline_mining, "allow-offline-mining is loaded from runtime config");
+    check(config.mempool_delegation_safety_margin_sec == 90,
+          "mempool-delegation-safety-margin-sec is loaded from runtime config");
     check(config.activation_manifest_path == "custom-activation.json", "activation manifest path is loaded");
     check(config.policy_checkpoint_interval == 55, "policy checkpoint interval is loaded");
     check(config.policy_checkpoint_confirmations == 12, "policy checkpoint confirmations are loaded");
@@ -359,6 +364,8 @@ void test_runtime_config_preserves_explicit_and_absolute_paths() {
     const auto path = write_temp_config(
         "archive=1\n"
         "no-auto-connect=0\n"
+        "allow-offline-mining=0\n"
+        "mempool-delegation-safety-margin-sec=0\n"
         "activation-manifest=/tmp/geocoin-activation.json\n"
         "policy-checkpoint-interval=64\n"
         "policy-checkpoint-confirmations=12\n"
@@ -371,6 +378,8 @@ void test_runtime_config_preserves_explicit_and_absolute_paths() {
     node::NodeConfig config;
     config.archive = true;
     config.enable_auto_connect = true;
+    config.allow_offline_mining = true;
+    config.mempool_delegation_safety_margin_sec = 45;
     config.activation_manifest_path = "already-set.json";
     config.policy_checkpoint_interval = 10;
     config.policy_checkpoint_confirmations = 11;
@@ -382,6 +391,9 @@ void test_runtime_config_preserves_explicit_and_absolute_paths() {
 
     check(config.archive, "archive stays enabled when already explicit true");
     check(config.enable_auto_connect, "no-auto-connect=0 keeps auto-connect enabled");
+    check(config.allow_offline_mining, "explicit allow_offline_mining is preserved when config sets 0");
+    check(config.mempool_delegation_safety_margin_sec == 0,
+          "mempool-delegation-safety-margin-sec=0 disables margin");
     check(config.activation_manifest_path == "already-set.json",
           "existing activation manifest path is preserved");
     check(config.policy_checkpoint_interval == 64,
@@ -480,6 +492,8 @@ void test_strict_numeric_config_values() {
              {"policy-checkpoint-confirmations=-1\n", "negative checkpoint confirmations"},
              {"rpc-rate-limit=12x\n", "rpc-rate-limit trailing junk"},
              {"rpc-max-connections=1 2\n", "rpc-max-connections whitespace"},
+             {"allow-offline-mining=maybe\n", "allow-offline-mining invalid bool"},
+             {"mempool-delegation-safety-margin-sec=-5\n", "negative delegation safety margin"},
          }) {
         const auto runtime_path = write_temp_config(body);
         node::NodeConfig runtime_config;
@@ -741,6 +755,144 @@ void test_secret_file_security() {
     std::filesystem::remove_all(root, ec);
 }
 
+void test_blocknotify_config_loading_and_validation() {
+    const auto path = write_temp_config("blocknotify=/usr/local/bin/geocoin-notify\n");
+    {
+        node::NodeConfig config;
+        node::apply_runtime_config_from_file(config, path.string());
+        check(config.block_notify_cmd == "/usr/local/bin/geocoin-notify",
+              "POOL-07: blocknotify path loads from runtime config");
+        std::string error;
+        check(node::validate_node_config(config, error),
+              "POOL-07: valid blocknotify path passes validate_node_config");
+    }
+    {
+        node::NodeConfig config;
+        config.block_notify_cmd = "/cli/override/notify";
+        node::apply_runtime_config_from_file(config, path.string());
+        check(config.block_notify_cmd == "/cli/override/notify",
+              "POOL-07: CLI blocknotify takes precedence over config file");
+    }
+    std::filesystem::remove(path);
+
+    const auto empty_path = write_temp_config("blocknotify=   \n");
+    {
+        node::NodeConfig config;
+        bool rejected = false;
+        try {
+            node::apply_runtime_config_from_file(config, empty_path.string());
+        } catch (const std::runtime_error&) {
+            rejected = true;
+        }
+        check(rejected, "POOL-07: empty blocknotify value in config file is rejected");
+    }
+    std::filesystem::remove(empty_path);
+
+    {
+        node::NodeConfig config;
+        config.node_type = node::NodeType::FULL;
+        config.block_notify_cmd = std::string("/bin/notify") + '\0' + "extra";
+        std::string error;
+        check(!node::validate_node_config(config, error),
+              "POOL-07: blocknotify containing NUL byte is rejected for FULL node");
+    }
+    {
+        node::NodeConfig config;
+        config.node_type = node::NodeType::FULL;
+        config.block_notify_cmd = "/bin/notify\n/bin/sh";
+        std::string error;
+        check(!node::validate_node_config(config, error),
+              "POOL-07: blocknotify containing newline is rejected");
+    }
+}
+
+void test_pool12_rpc_profile_and_disable_wallet_config() {
+    // Defaults remain 100% backward compatible.
+    {
+        const node::NodeConfig defaults;
+        check(defaults.rpc_profile == "full", "POOL-12: default rpc_profile is full");
+        check(!defaults.disable_wallet, "POOL-12: wallet is enabled by default");
+        std::string error;
+        node::NodeConfig copy = defaults;
+        check(node::validate_node_config(copy, error), "POOL-12: default NodeConfig validates");
+    }
+
+    // Valid rpc-profile and disable-wallet values load from geocoin.conf.
+    for (const auto& profile : std::vector<std::string>{"full", "read-only", "mining-only"}) {
+        const auto path = write_temp_config(
+            "rpc-profile= " + profile + " \n"
+            "disable-wallet=1\n"
+        );
+        node::NodeConfig config;
+        node::apply_runtime_config_from_file(config, path.string());
+        check(config.rpc_profile == profile,
+              "POOL-12: rpc-profile=" + profile + " loads from config file");
+        check(config.disable_wallet, "POOL-12: disable-wallet=1 loads from config file");
+        std::string error;
+        check(node::validate_node_config(config, error),
+              "POOL-12: rpc-profile=" + profile + " passes validate_node_config");
+        std::filesystem::remove(path);
+    }
+
+    // CLI explicit override takes precedence over geocoin.conf.
+    {
+        const auto path = write_temp_config(
+            "rpc-profile=read-only\n"
+            "disable-wallet=1\n"
+        );
+        node::NodeConfig config;
+        config.rpc_profile = "mining-only";
+        config.rpc_profile_explicit = true;
+        config.disable_wallet = false;
+        config.disable_wallet_explicit = true;
+        node::apply_runtime_config_from_file(config, path.string());
+        check(config.rpc_profile == "mining-only",
+              "POOL-12: explicit CLI rpc-profile overrides config file");
+        check(!config.disable_wallet,
+              "POOL-12: explicit disable-wallet=false is not overwritten by config file");
+        std::filesystem::remove(path);
+    }
+    {
+        const auto path = write_temp_config("disable-wallet=0\n");
+        node::NodeConfig config;
+        config.disable_wallet = true;
+        config.disable_wallet_explicit = true;
+        node::apply_runtime_config_from_file(config, path.string());
+        check(config.disable_wallet,
+              "POOL-12: explicit CLI --disable-wallet overrides disable-wallet=0 in config file");
+        std::filesystem::remove(path);
+    }
+
+    // Invalid rpc-profile and disable-wallet values are rejected strictly.
+    for (const auto& [body, label] : std::vector<std::pair<std::string, std::string>>{
+             {"rpc-profile=readonly\n", "rpc-profile alias without hyphen"},
+             {"rpc-profile=miningonly\n", "rpc-profile miningonly without hyphen"},
+             {"rpc-profile=admin\n", "rpc-profile unknown value"},
+             {"rpc-profile=\n", "rpc-profile empty"},
+             {"rpc-profile=read - only\n", "rpc-profile internal spaces"},
+             {"disable-wallet=maybe\n", "disable-wallet invalid bool"},
+         }) {
+        const auto path = write_temp_config(body);
+        node::NodeConfig config;
+        bool rejected = false;
+        try {
+            node::apply_runtime_config_from_file(config, path.string());
+        } catch (const std::runtime_error&) {
+            rejected = true;
+        }
+        check(rejected, "POOL-12: " + label + " is rejected");
+        std::filesystem::remove(path);
+    }
+
+    {
+        node::NodeConfig bad_profile;
+        bad_profile.rpc_profile = "superuser";
+        std::string error;
+        check(!node::validate_node_config(bad_profile, error),
+              "POOL-12: validate_node_config rejects invalid rpc_profile");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -760,6 +912,8 @@ int main() {
     test_unknown_duplicate_and_versioned_config_are_rejected();
     test_node_key_secure_lifecycle();
     test_secret_file_security();
+    test_blocknotify_config_loading_and_validation();
+    test_pool12_rpc_profile_and_disable_wallet_config();
 
     if (failures == 0) {
         std::cout << "Node config loader tests passed.\n";

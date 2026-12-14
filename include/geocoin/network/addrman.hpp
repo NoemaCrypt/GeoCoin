@@ -5,6 +5,7 @@
 #include <vector>
 #include <map>
 #include <set>
+#include <unordered_set>
 #include <mutex>
 #include <chrono>
 
@@ -96,6 +97,15 @@ public:
      * @return Адрес или пустая строка
      */
     std::string select();
+
+    /**
+     * @brief Select a peer address while avoiding already-occupied public outbound netgroups.
+     *
+     * Local/private addresses (loopback, RFC1918, link-local, ULA) are exempt from exclusion.
+     */
+    std::string select_avoiding_netgroups(
+        const std::unordered_set<std::string>& excluded_netgroups
+    );
 
     /**
      * @brief Отметить попытку подключения

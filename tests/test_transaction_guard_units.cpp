@@ -2035,9 +2035,16 @@ void test_consensus_typed_transaction_guards()
     }
     {
         auto item = batch_item();
-        item.version = 3;
+        item.version = static_cast<uint8_t>(
+            geocoin::consensus::params::ACCOUNTING_CHECKPOINT_VERSION_V3 + 1);
         expect_check_reject(batch_tx(item), "bad-sidechain-batch",
                             "batch checkpoint rejects unsupported version");
+    }
+    {
+        auto item = batch_item();
+        item.version = 0;
+        expect_check_reject(batch_tx(item), "bad-sidechain-batch",
+                            "batch checkpoint rejects version 0");
     }
     {
         auto item = batch_item();

@@ -4,14 +4,37 @@
 #include "geocoin/network/addrman.hpp"
 #include "geocoin/network/messages.hpp"
 #include "geocoin/storage/read_status.hpp"
+#include "geocoin/utils/bytes.hpp"
 #include "geocoin/utils/logger.hpp"
 #include "geocoin/utils/metrics.hpp"
 #include "geocoin/utils/secure_memory.hpp"
 
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
 #include <exception>
 #include <limits>
 #include <mutex>
+#include <thread>
 #include <utility>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <signal.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
+#endif
 
 namespace geocoin::node {
 
@@ -247,6 +270,10 @@ std::vector<core::Transaction> Node::get_mempool_transactions() const {
     return mempool_ ? mempool_->get_all_transactions() : std::vector<core::Transaction>{};
 }
 
+bool Node::is_mempool_synced_to_tip(const Hash256& tip_hash) const {
+    return !chain_coordinator_ || chain_coordinator_->is_mempool_synced_to_tip(tip_hash);
+}
+
 void Node::handle_chain_mutation_event(const services::ChainMutationEvent& event) {
     if (event.kind == services::ChainMutationEventKind::TRANSACTION_ACCEPTED) {
         notify_transaction_callback(event.transaction, 0, event.observed_timestamp, event.sequence);
@@ -271,8 +298,12 @@ void Node::handle_chain_mutation_event(const services::ChainMutationEvent& event
             if (blockchain_) {
                 const core::ActiveTipSnapshot tip = blockchain_->get_active_tip_snapshot();
                 if (tip.index) {
-                    std::lock_guard<std::mutex> lock(relay_mutex_);
-                    pending_block_inventory_ = tip.hash;
+                    {
+                        std::lock_guard<std::mutex> lock(relay_mutex_);
+                        pending_block_inventory_ = tip.hash;
+                    }
+                    wake_update_loop(/*block_relay_pending=*/true);
+                    enqueue_block_notify_(tip.hash);
                 }
             }
             prune_old_block_bodies_if_needed();
@@ -312,11 +343,363 @@ void Node::handle_active_chain_transition(const services::ChainTransition& trans
         // A tip hash is sufficient for headers-first discovery of every new
         // ancestor. Coalesce rapid commits instead of pushing unsolicited
         // bodies which a lagging peer would discard and download again.
-        std::lock_guard<std::mutex> lock(relay_mutex_);
-        pending_block_inventory_ = transition.connected.back().block.get_hash();
+        const Hash256 tip_hash = transition.connected.back().block.get_hash();
+        {
+            std::lock_guard<std::mutex> lock(relay_mutex_);
+            pending_block_inventory_ = tip_hash;
+        }
+        wake_update_loop(/*block_relay_pending=*/true);
+        enqueue_block_notify_(tip_hash);
     }
 
     prune_old_block_bodies_if_needed();
+}
+
+void Node::wake_update_loop(bool block_relay_pending) {
+    {
+        std::lock_guard<std::mutex> lock(update_loop_wake_mutex_);
+        if (block_relay_pending) {
+            pending_block_relay_ = true;
+        }
+    }
+    update_loop_wake_cv_.notify_one();
+}
+
+void Node::enqueue_block_notify_(const Hash256& block_hash) {
+    if (config_.block_notify_cmd.empty()) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(block_notify_mutex_);
+        if (block_notify_stopping_) {
+            return;
+        }
+        // Single-slot coalescing queue: always deliver the latest committed tip
+        // without unbounded growth or stalling ChainEventDispatcher.
+        pending_block_notify_hash_ = block_hash;
+    }
+    block_notify_cv_.notify_one();
+}
+
+void Node::block_notify_loop_() {
+    const std::string command_path = config_.block_notify_cmd;
+    if (command_path.empty()) {
+        return;
+    }
+    while (true) {
+        Hash256 block_hash{};
+        {
+            std::unique_lock<std::mutex> lock(block_notify_mutex_);
+            block_notify_cv_.wait(lock, [this]() {
+                return block_notify_stopping_ || pending_block_notify_hash_.has_value();
+            });
+            if (block_notify_stopping_) {
+                return;
+            }
+            block_hash = *pending_block_notify_hash_;
+            pending_block_notify_hash_.reset();
+        }
+        invoke_block_notify_command_(command_path, utils::hash256_to_hex(block_hash));
+    }
+}
+
+void Node::invoke_block_notify_command_(
+    const std::string& command_path,
+    const std::string& block_hash_hex
+) {
+    if (command_path.empty() ||
+        command_path.find('\0') != std::string::npos ||
+        block_hash_hex.size() != 64) {
+        return;
+    }
+
+    std::chrono::milliseconds timeout = kBlockNotifyTimeout;
+    {
+        std::lock_guard<std::mutex> lock(block_notify_mutex_);
+        if (block_notify_stopping_) {
+            return;
+        }
+        timeout = block_notify_timeout_;
+    }
+
+#ifdef _WIN32
+    if (command_path.find('"') != std::string::npos) {
+        GEO_LOG_WARN("node", "blocknotify rejected executable path containing double-quote");
+        return;
+    }
+    auto utf8_to_wide = [](const std::string& value) -> std::wstring {
+        if (value.empty()) {
+            return {};
+        }
+        const int needed = ::MultiByteToWideChar(
+            CP_UTF8, 0, value.data(), static_cast<int>(value.size()), nullptr, 0
+        );
+        if (needed <= 0) {
+            return {};
+        }
+        std::wstring out(static_cast<size_t>(needed), L'\0');
+        ::MultiByteToWideChar(
+            CP_UTF8, 0, value.data(), static_cast<int>(value.size()), out.data(), needed
+        );
+        return out;
+    };
+
+    const std::wstring wide_path = utf8_to_wide(command_path);
+    const std::wstring wide_hash = utf8_to_wide(block_hash_hex);
+    if (wide_path.empty() || wide_hash.empty()) {
+        GEO_LOG_WARN("node", "blocknotify failed UTF-16 conversion");
+        return;
+    }
+    std::wstring cmdline = L"\"" + wide_path + L"\" " + wide_hash;
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!::CreateProcessW(
+            wide_path.c_str(),
+            cmdline.data(),
+            nullptr,
+            nullptr,
+            FALSE,
+            CREATE_NO_WINDOW,
+            nullptr,
+            nullptr,
+            &si,
+            &pi)) {
+        GEO_LOG_WARN(
+            "node",
+            "blocknotify CreateProcessW failed for " << command_path
+                << " (error=" << ::GetLastError() << ")"
+        );
+        return;
+    }
+
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    bool exited = false;
+    bool stopped = false;
+    while (true) {
+        const DWORD wait_rc = ::WaitForSingleObject(pi.hProcess, 50);
+        if (wait_rc == WAIT_OBJECT_0) {
+            exited = true;
+            break;
+        }
+        if (wait_rc != WAIT_TIMEOUT) {
+            GEO_LOG_WARN(
+                "node",
+                "blocknotify WaitForSingleObject failed for " << command_path
+                    << " (rc=" << wait_rc << ", error=" << ::GetLastError() << ")"
+            );
+            break;
+        }
+        {
+            std::lock_guard<std::mutex> lock(block_notify_mutex_);
+            if (block_notify_stopping_) {
+                stopped = true;
+                break;
+            }
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            break;
+        }
+    }
+
+    if (!exited) {
+        ::TerminateProcess(pi.hProcess, 1);
+        ::WaitForSingleObject(pi.hProcess, 2000);
+        GEO_LOG_WARN(
+            "node",
+            "blocknotify terminated (" << (stopped ? "node stopping" : "timeout")
+                << ") for " << command_path
+        );
+    } else {
+        DWORD exit_code = 0;
+        if (::GetExitCodeProcess(pi.hProcess, &exit_code) && exit_code != 0) {
+            GEO_LOG_WARN(
+                "node",
+                "blocknotify exited with code " << exit_code << " for " << command_path
+            );
+        }
+    }
+    ::CloseHandle(pi.hProcess);
+    ::CloseHandle(pi.hThread);
+#else
+    const long raw_max_fd = ::sysconf(_SC_OPEN_MAX);
+    const int fallback_max_fd = static_cast<int>(
+        raw_max_fd < 3 ? 4096L : std::min<long>(raw_max_fd, 65536L)
+    );
+    std::string arg0 = command_path;
+    std::string arg1 = block_hash_hex;
+    char* const argv[] = {arg0.data(), arg1.data(), nullptr};
+
+    const pid_t pid = ::fork();
+    if (pid < 0) {
+        GEO_LOG_WARN("node", "blocknotify fork failed: errno=" << errno);
+        return;
+    }
+    if (pid == 0) {
+        // Child process: async-signal-safe calls only, direct execv (never a shell).
+        (void)::setpgid(0, 0);
+        bool fds_closed = false;
+#if defined(__linux__) && defined(SYS_close_range)
+        if (::syscall(SYS_close_range, 3U, ~0U, 0U) == 0) {
+            fds_closed = true;
+        }
+#elif defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+        ::closefrom(3);
+        fds_closed = true;
+#endif
+        if (!fds_closed) {
+            for (int fd = 3; fd < fallback_max_fd; ++fd) {
+                (void)::close(fd);
+            }
+        }
+        ::execv(arg0.c_str(), argv);
+        ::_exit(127);
+    }
+
+    (void)::setpgid(pid, pid);
+
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    constexpr auto kPollSlice = std::chrono::milliseconds(25);
+    int status = 0;
+    bool reaped = false;
+    bool stopped = false;
+
+    while (true) {
+        const pid_t w = ::waitpid(pid, &status, WNOHANG);
+        if (w == pid) {
+            reaped = true;
+            break;
+        }
+        if (w < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            GEO_LOG_WARN(
+                "node",
+                "blocknotify waitpid failed for " << command_path << ": errno=" << errno
+            );
+            return;
+        }
+
+        const auto now = std::chrono::steady_clock::now();
+        {
+            std::unique_lock<std::mutex> lock(block_notify_mutex_);
+            if (block_notify_stopping_) {
+                stopped = true;
+                break;
+            }
+            if (now >= deadline) {
+                break;
+            }
+            const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - now
+            );
+            const auto wait_slice = std::min(
+                kPollSlice,
+                std::max(std::chrono::milliseconds(1), remaining)
+            );
+            if (block_notify_cv_.wait_for(lock, wait_slice, [this]() {
+                    return block_notify_stopping_;
+                })) {
+                stopped = true;
+                break;
+            }
+        }
+    }
+
+    if (!reaped) {
+        const pid_t pre_sig = ::waitpid(pid, &status, WNOHANG);
+        if (pre_sig == pid) {
+            reaped = true;
+        }
+    }
+
+    if (!reaped) {
+        auto signal_child_group = [pid](int sig) {
+            if (::kill(-pid, sig) < 0) {
+                (void)::kill(pid, sig);
+            }
+        };
+
+        signal_child_group(SIGTERM);
+        constexpr auto kGracePeriod = std::chrono::milliseconds(250);
+        const auto kill_deadline = std::chrono::steady_clock::now() + kGracePeriod;
+        while (true) {
+            const pid_t w = ::waitpid(pid, &status, WNOHANG);
+            if (w == pid) {
+                reaped = true;
+                break;
+            }
+            if (w < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                GEO_LOG_WARN(
+                    "node",
+                    "blocknotify waitpid failed during termination for " << command_path
+                        << ": errno=" << errno
+                );
+                return;
+            }
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= kill_deadline) {
+                break;
+            }
+            const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                kill_deadline - now
+            );
+            std::this_thread::sleep_for(
+                std::min(
+                    std::chrono::milliseconds(10),
+                    std::max(std::chrono::milliseconds(1), remaining)
+                )
+            );
+        }
+
+        if (!reaped) {
+            signal_child_group(SIGKILL);
+            while (true) {
+                const pid_t w = ::waitpid(pid, &status, 0);
+                if (w == pid) {
+                    reaped = true;
+                    break;
+                }
+                if (w < 0) {
+                    if (errno == EINTR) {
+                        continue;
+                    }
+                    GEO_LOG_WARN(
+                        "node",
+                        "blocknotify final waitpid failed for " << command_path
+                            << ": errno=" << errno
+                    );
+                    return;
+                }
+            }
+        }
+
+        GEO_LOG_WARN(
+            "node",
+            "blocknotify terminated (" << (stopped ? "node stopping" : "timeout")
+                << ") for " << command_path
+        );
+        return;
+    }
+
+    if (WIFEXITED(status) && WEXITSTATUS(status) != 0) {
+        GEO_LOG_WARN(
+            "node",
+            "blocknotify exited with status " << WEXITSTATUS(status)
+                << " for " << command_path
+        );
+    } else if (WIFSIGNALED(status)) {
+        GEO_LOG_WARN(
+            "node",
+            "blocknotify terminated by signal " << WTERMSIG(status)
+                << " for " << command_path
+        );
+    }
+#endif
 }
 
 void Node::handle_new_transaction(const core::Transaction& tx, std::shared_ptr<network::Peer> source_peer) {

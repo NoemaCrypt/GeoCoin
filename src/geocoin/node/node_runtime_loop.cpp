@@ -60,7 +60,23 @@ void Node::update_loop() {
     while (running_) {
         const auto iteration_started = Clock::now();
 
+        auto drain_pending_block_relay = [&]() {
+            bool should_relay_block = false;
+            {
+                std::lock_guard<std::mutex> lock(update_loop_wake_mutex_);
+                should_relay_block = pending_block_relay_;
+                pending_block_relay_ = false;
+            }
+            if (should_relay_block) {
+                relay_block_inventory();
+            }
+        };
+
+        // Relay newly committed blocks immediately BEFORE P2P TX dispatch or TX relay.
+        drain_pending_block_relay();
+
         peer_manager_->update();
+        drain_pending_block_relay();
         request_pending_transactions();
 
         // Every successful outbound connection remains a retry target if it
@@ -126,7 +142,16 @@ void Node::update_loop() {
             GEO_METRIC_SET("node.mempool_txs", static_cast<int64_t>(mempool_->size()));
         }
 
-        std::this_thread::sleep_until(iteration_started + kUpdateInterval);
+        {
+            std::unique_lock<std::mutex> lock(update_loop_wake_mutex_);
+            update_loop_wake_cv_.wait_until(
+                lock,
+                iteration_started + kUpdateInterval,
+                [this]() {
+                    return !running_.load(std::memory_order_acquire) || pending_block_relay_;
+                }
+            );
+        }
     }
 
     if (blockchain_) {

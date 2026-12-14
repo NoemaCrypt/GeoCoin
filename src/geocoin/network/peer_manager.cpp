@@ -335,6 +335,13 @@ bool PeerManager::add_outbound_peer(
             return false;
         }
 
+        if (!manual_target && outbound_netgroup_conflict_unlocked(address)) {
+            GEO_LOG_DEBUG("peers", "Skipping outbound peer in already-occupied netgroup: " << address);
+            record_policy_reject_unlocked("outbound-netgroup-duplicate");
+            GEO_METRIC_INC("peers.connect_outbound_fail_total", 1);
+            return false;
+        }
+
         const auto attempt_it = outbound_attempts_.find(address);
         const bool attempt_in_progress =
             attempt_it != outbound_attempts_.end() && attempt_it->second.in_progress;
@@ -418,6 +425,16 @@ bool PeerManager::add_outbound_peer(
             << " (local port: " << local_port_ << ")");
         peer->disconnect();
         record_outbound_result_unlocked(address, false, manual_target, "self-after-connect");
+        GEO_METRIC_INC("peers.connect_outbound_fail_total", 1);
+        return false;
+    }
+
+    const std::string netgroup_subject = !resolved_ip.empty() ? resolved_ip : address;
+    if (!manual_target && outbound_netgroup_conflict_unlocked(netgroup_subject)) {
+        GEO_LOG_DEBUG("peers", "Closing outbound peer in already-occupied netgroup after connect: " << address);
+        peer->disconnect();
+        record_policy_reject_unlocked("outbound-netgroup-duplicate");
+        record_outbound_result_unlocked(address, false, manual_target, "outbound-netgroup-duplicate");
         GEO_METRIC_INC("peers.connect_outbound_fail_total", 1);
         return false;
     }
@@ -1030,7 +1047,8 @@ void PeerManager::update() {
         refresh_peer_metrics_unlocked();
     }
 
-    // Выполняем отложенные задачи (уже без блокировки)
+    // Выполняем отложенные приоритетные задачи (BLOCK, HEADERS, INV, GETDATA, auth, PONG и т.д.)
+    // без блокировки и строго ДО обработки P2P TX.
     for (auto& task : deferred_tasks) {
         try {
             task();
@@ -1040,6 +1058,90 @@ void PeerManager::update() {
         } catch (...) {
             GEO_LOG_ERROR("peers", "Application callback failed");
             GEO_METRIC_INC("peers.callback_fail_total", 1);
+        }
+    }
+
+    // Диспатчим буферизованные TX-кадры с жёстким лимитом по количеству и времени на тик,
+    // чтобы P2P TX-флуд не голодал relay_block_inventory(), sync_manager_->update() и блоки.
+    const auto tx_dispatch_started = std::chrono::steady_clock::now();
+    size_t tx_dispatched = 0;
+    bool tx_budget_exhausted = false;
+    while (tx_dispatched < detail::kMaxTxFramesPerManagerUpdate) {
+        if (tx_dispatched > 0 &&
+            (std::chrono::steady_clock::now() - tx_dispatch_started) >= detail::kMaxTxDispatchBudgetPerUpdate) {
+            tx_budget_exhausted = true;
+            break;
+        }
+
+        MessageCallback tx_callback;
+        std::shared_ptr<Peer> tx_peer;
+        bytes tx_payload;
+        bool found_tx = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            tx_callback = message_callback_;
+            if (!tx_callback || peers_.empty()) {
+                break;
+            }
+            const size_t total = peers_.size();
+            const size_t start = next_tx_dispatch_peer_index_ % total;
+            auto it = peers_.begin();
+            std::advance(it, static_cast<std::ptrdiff_t>(start));
+            for (size_t checked = 0; checked < total; ++checked) {
+                auto& ctx = it->second;
+                if (ctx.peer &&
+                    ctx.peer->is_connected() &&
+                    ctx.peer->get_state() == PeerState::READY &&
+                    !ctx.pending_tx_payloads.empty()) {
+                    tx_peer = ctx.peer;
+                    tx_payload = std::move(ctx.pending_tx_payloads.front());
+                    ctx.pending_tx_payloads.pop_front();
+                    if (ctx.pending_tx_bytes >= tx_payload.size()) {
+                        ctx.pending_tx_bytes -= tx_payload.size();
+                    } else {
+                        ctx.pending_tx_bytes = 0;
+                    }
+                    next_tx_dispatch_peer_index_ = (start + checked + 1) % total;
+                    found_tx = true;
+                    break;
+                }
+                ++it;
+                if (it == peers_.end()) {
+                    it = peers_.begin();
+                }
+            }
+        }
+
+        if (!found_tx) {
+            break;
+        }
+
+        try {
+            tx_callback(tx_peer, MessageType::TX, tx_payload);
+        } catch (const std::exception& error) {
+            GEO_LOG_ERROR("peers", "TX application callback failed: " << error.what());
+            GEO_METRIC_INC("peers.callback_fail_total", 1);
+        } catch (...) {
+            GEO_LOG_ERROR("peers", "TX application callback failed");
+            GEO_METRIC_INC("peers.callback_fail_total", 1);
+        }
+        ++tx_dispatched;
+    }
+
+    if (tx_dispatched >= detail::kMaxTxFramesPerManagerUpdate || tx_budget_exhausted) {
+        bool any_remaining = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            for (const auto& [addr, ctx] : peers_) {
+                (void)addr;
+                if (!ctx.pending_tx_payloads.empty()) {
+                    any_remaining = true;
+                    break;
+                }
+            }
+        }
+        if (any_remaining) {
+            GEO_METRIC_INC("peers.tx_dispatch_budget_exhausted_total", 1);
         }
     }
 }
@@ -1118,6 +1220,45 @@ bool PeerManager::can_add_outbound() const {
     size_t inbound, outbound;
     count_peers(inbound, outbound);
     return outbound < max_outbound_;
+}
+
+std::unordered_set<std::string> PeerManager::get_outbound_netgroups() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return get_outbound_netgroups_unlocked();
+}
+
+std::unordered_set<std::string> PeerManager::get_outbound_netgroups_unlocked() const {
+    std::unordered_set<std::string> netgroups;
+    for (const auto& [addr, ctx] : peers_) {
+        if (ctx.is_inbound || !ctx.peer || !ctx.peer->is_connected()) {
+            continue;
+        }
+        std::string ip = ctx.peer->get_remote_ip();
+        if (ip.empty()) {
+            ip = extract_ip(addr);
+        }
+        if (ip.empty() || NetworkUtils::is_local_or_private_ip(ip)) {
+            continue;
+        }
+        const std::string ng = NetworkUtils::outbound_netgroup(ip);
+        if (!ng.empty()) {
+            netgroups.insert(ng);
+        }
+    }
+    return netgroups;
+}
+
+bool PeerManager::outbound_netgroup_conflict_unlocked(const std::string& address_or_ip) const {
+    const std::string ip = extract_ip(address_or_ip);
+    if (ip.empty() || NetworkUtils::is_local_or_private_ip(ip)) {
+        return false;
+    }
+    const std::string ng = NetworkUtils::outbound_netgroup(ip);
+    if (ng.empty()) {
+        return false;
+    }
+    const auto occupied = get_outbound_netgroups_unlocked();
+    return occupied.count(ng) > 0;
 }
 
 void PeerManager::process_peer(
@@ -1529,6 +1670,16 @@ void PeerManager::handle_message(
     // Остальные сообщения передаем в callback
     auto callback = message_callback_;
     if (callback) {
+        if (header.type == MessageType::TX) {
+            if (ctx.pending_tx_payloads.size() < detail::kMaxPendingTxFramesPerPeer &&
+                payload.size() <= detail::kMaxPendingTxBytesPerPeer - ctx.pending_tx_bytes) {
+                ctx.pending_tx_bytes += payload.size();
+                ctx.pending_tx_payloads.push_back(payload);
+            } else {
+                GEO_METRIC_INC("peers.tx_queue_drop_total", 1);
+            }
+            return;
+        }
         auto peer = ctx.peer;
         auto type = header.type;
         auto data = payload;

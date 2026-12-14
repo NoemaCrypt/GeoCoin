@@ -108,6 +108,36 @@ target_link_libraries(
 geocoin_stage_runtime_dependencies(test_rpc_info_handlers)
 add_test(NAME test_rpc_info_handlers COMMAND test_rpc_info_handlers)
 
+add_executable(test_rpc_pool_readiness tests/test_rpc_pool_readiness.cpp)
+target_link_libraries(
+    test_rpc_pool_readiness
+    geocoin_rpc
+    geocoin_node
+    geocoin_network
+    geocoin_blockchain
+    geocoin_state
+    geocoin_storage
+    geocoin_wallet
+    geocoin_consensus
+    geocoin_chain
+    geocoin_core
+    geocoin_crypto
+    Threads::Threads
+)
+target_compile_definitions(
+    test_rpc_pool_readiness
+    PRIVATE
+        GEOCOIN_ENABLE_RPC_SERVER_TEST_ACCESS
+        GEOCOIN_ENABLE_BLOCKCHAIN_TEST_ACCESS
+        GEOCOIN_ENABLE_CHAINSTATE_TEST_ACCESS
+        GEOCOIN_ENABLE_CHAIN_COORDINATOR_TEST_ACCESS
+        GEOCOIN_ENABLE_PEER_MANAGER_TEST_ACCESS
+        GEOCOIN_ENABLE_NODE_TEST_ACCESS
+)
+geocoin_stage_runtime_dependencies(test_rpc_pool_readiness)
+add_test(NAME test_rpc_pool_readiness COMMAND test_rpc_pool_readiness)
+set_tests_properties(test_rpc_pool_readiness PROPERTIES LABELS "rpc;mempool;mining;wallet" TIMEOUT 120)
+
 add_executable(test_wallet_chainstate_integration tests/test_wallet_chainstate_integration.cpp)
 target_link_libraries(
     test_wallet_chainstate_integration

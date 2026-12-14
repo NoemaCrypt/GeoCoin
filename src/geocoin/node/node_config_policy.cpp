@@ -3,6 +3,8 @@
 #include "geocoin/network/dns_seeds.h"
 #include "geocoin/utils/filesystem.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <filesystem>
 #include <fstream>
 
@@ -71,6 +73,8 @@ void write_default_node_config_if_missing(
     cfg << "# pruned-delete-old-indexes=1\n";
     cfg << "# Optional: local admission manifest for staged risky feature rollout (non-consensus)\n";
     cfg << "# activation-manifest=activation-manifest.json\n";
+    cfg << "# Optional: executable path invoked with <blockhash> on new active tip (no shell)\n";
+    cfg << "# blocknotify=/path/to/notify-script\n";
     cfg << "# Optional: local policy-checkpoint settings (non-consensus)\n";
     cfg << "# policy-checkpoint-interval=100\n";
     cfg << "# policy-checkpoint-confirmations=144\n";
@@ -87,6 +91,39 @@ void write_default_node_config_if_missing(
 }
 
 bool validate_node_config(NodeConfig& config, std::string& error) {
+    if (config.rpc_profile != "full" &&
+        config.rpc_profile != "read-only" &&
+        config.rpc_profile != "mining-only") {
+        error = "Invalid rpc-profile: " + config.rpc_profile +
+                " (valid: full|read-only|mining-only)";
+        return false;
+    }
+
+    if (!config.block_notify_cmd.empty()) {
+        const bool has_forbidden_char =
+            config.block_notify_cmd.find('\0') != std::string::npos ||
+            config.block_notify_cmd.find('\r') != std::string::npos ||
+            config.block_notify_cmd.find('\n') != std::string::npos
+#ifdef _WIN32
+            || config.block_notify_cmd.find('"') != std::string::npos
+#endif
+            ;
+        const bool all_space = std::all_of(
+            config.block_notify_cmd.begin(),
+            config.block_notify_cmd.end(),
+            [](unsigned char c) { return std::isspace(c) != 0; }
+        );
+        if (has_forbidden_char || all_space) {
+            error =
+#ifdef _WIN32
+                "Invalid blocknotify: executable path must be non-empty without NUL, newline, or double-quote characters";
+#else
+                "Invalid blocknotify: executable path must be non-empty without NUL or newline characters";
+#endif
+            return false;
+        }
+    }
+
     if (config.node_type != NodeType::PRUNED) {
         return true;
     }

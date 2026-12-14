@@ -857,6 +857,7 @@ bool SyncManager::handle_headers(
         refresh_sync_target();
         return false;
     }
+    bool best_chain_updated = false;
     {
         std::lock_guard<std::mutex> lock(queue_mutex_);
         for (auto& [hash, entry] : validated_headers) {
@@ -865,6 +866,7 @@ bool SyncManager::handle_headers(
         }
         if (current_cumulative_work > best_header_tip_work_) {
             rebuild_best_header_chain_locked(current_prev_hash, current_height, current_cumulative_work);
+            best_chain_updated = true;
         }
         prune_headers_state_locked(blockchain_->get_height());
     }
@@ -888,6 +890,11 @@ bool SyncManager::handle_headers(
     }
     if (headers.size() >= kMaxHeadersPerMessage && peer) {
         send_getheaders(peer);
+    }
+    if (best_chain_updated) {
+        // Dispatch GETDATA(BLOCK) immediately instead of idling up to 100 ms
+        // until the next SyncManager::update() tick.
+        request_next_blocks(/*allow_local_retry=*/false);
     }
 
     return true;

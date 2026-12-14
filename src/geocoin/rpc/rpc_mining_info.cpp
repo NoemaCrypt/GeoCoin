@@ -52,14 +52,14 @@ void RPCServer::register_mining_info_methods() {
                         }
                     }
 
-                    core::Block start_block, end_block;
+                    core::BlockHeader start_header{}, end_header{};
                     if (blocks_to_check > 0 &&
-                        blockchain.get_block_by_height(start_height, start_block) &&
-                        blockchain.get_block_by_height(current_height, end_block)) {
-                        if (end_block.header.timestamp > start_block.header.timestamp) {
+                        blockchain.get_active_header_at_height(start_height, start_header) &&
+                        blockchain.get_active_header_at_height(current_height, end_header)) {
+                        if (end_header.timestamp > start_header.timestamp) {
                             const uint64_t time_diff =
-                                end_block.header.timestamp - start_block.header.timestamp;
-                            double avg_difficulty = bits_to_difficulty(end_block.header.bits);
+                                end_header.timestamp - start_header.timestamp;
+                            double avg_difficulty = bits_to_difficulty(end_header.bits);
                             double hashrate = (blocks_to_check * avg_difficulty * 4294967296.0) / time_diff;
                             result["networkhashps"] = hashrate;
                         }
@@ -141,24 +141,24 @@ void RPCServer::register_mining_info_methods() {
             }
             require_height_available_for_mining_rpc(node_services_.info.get(), start_height);
 
-            core::Block end_block;
-            if (!blockchain.get_block_by_height(current_height, end_block)) {
+            core::BlockHeader end_header{};
+            if (!blockchain.get_active_header_at_height(current_height, end_header)) {
                 return 0.0;
             }
 
-            core::Block start_block;
+            core::BlockHeader start_header{};
             uint64_t time_diff = 0;
             Height effective_start = start_height;
             int effective_blocks = blocks;
 
             while (true) {
                 require_height_available_for_mining_rpc(node_services_.info.get(), effective_start);
-                if (!blockchain.get_block_by_height(effective_start, start_block)) {
+                if (!blockchain.get_active_header_at_height(effective_start, start_header)) {
                     return 0.0;
                 }
 
-                if (end_block.header.timestamp > start_block.header.timestamp) {
-                    time_diff = end_block.header.timestamp - start_block.header.timestamp;
+                if (end_header.timestamp > start_header.timestamp) {
+                    time_diff = end_header.timestamp - start_header.timestamp;
                     break;
                 }
 
@@ -174,7 +174,7 @@ void RPCServer::register_mining_info_methods() {
                 }
             }
 
-            double diff = bits_to_difficulty(end_block.header.bits);
+            double diff = bits_to_difficulty(end_header.bits);
             if (!(diff > 0.0) || std::isnan(diff) || std::isinf(diff)) {
                 diff = 1.0;
             }

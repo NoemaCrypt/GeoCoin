@@ -46,7 +46,7 @@ bool init_password_verifier_from_password(
 
 inline void compact_standard_witnesses_with_cache(
     core::Transaction& tx,
-    const std::shared_ptr<state::ChainState>& chain_state
+    const state::ChainState* chain_state
 ) {
     if (!chain_state || tx.type != core::TransactionType::STANDARD) {
         return;
@@ -62,6 +62,13 @@ inline void compact_standard_witnesses_with_cache(
             w.public_key.clear();
         }
     }
+}
+
+inline void compact_standard_witnesses_with_cache(
+    core::Transaction& tx,
+    const std::shared_ptr<state::ChainState>& chain_state
+) {
+    compact_standard_witnesses_with_cache(tx, chain_state.get());
 }
 
 bool verify_password_material(

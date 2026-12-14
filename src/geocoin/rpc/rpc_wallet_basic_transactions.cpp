@@ -5,6 +5,10 @@
 #include "geocoin/utils/secure_memory.hpp"
 
 #include <algorithm>
+#include <limits>
+#include <optional>
+#include <utility>
+#include <vector>
 
 namespace geocoin::rpc {
 
@@ -106,6 +110,7 @@ void RPCServer::register_wallet_basic_transaction_methods() {
 
             std::string password = optional_param<std::string>(params, 3, "");
             utils::ScopedContainerCleanser<std::string> passwordCleanser(password);
+            std::lock_guard<std::mutex> lifecycle_lock(wallet_lifecycle_mutex_);
             const auto vault_access = require_wallet_password(
                 wallet,
                 password,
@@ -167,6 +172,164 @@ void RPCServer::register_wallet_basic_transaction_methods() {
         .param_names = {"address", "amount", "fee", "password"},
         .mutates = true,
         .side_effects = "creates a wallet transaction and submits it to the local mempool"
+    });
+
+    // sendmany - Отправить batch-выплаты на несколько адресов одной транзакцией
+    register_method({
+        .name = "sendmany",
+        .method = [this](const json& params) -> json {
+            const auto wallet_ptr = require_wallet_ptr();
+            auto& wallet = *wallet_ptr;
+            auto& chain_state = require_chain_state();
+
+            require_min_params(params, 1, "Отсутствует обязательный параметр: amounts");
+
+            const json* amounts_json = nullptr;
+            std::string password;
+            utils::ScopedContainerCleanser<std::string> passwordCleanser(password);
+            std::optional<Address> change_address;
+
+            const bool wrapped_object_form =
+                params.size() == 1 &&
+                params[0].is_object() &&
+                (params[0].contains("amounts") ||
+                 params[0].contains("password") ||
+                 params[0].contains("change_address"));
+
+            if (wrapped_object_form) {
+                require_only_fields(
+                    params[0],
+                    {"amounts", "password", "change_address"},
+                    "Неизвестное поле в sendmany: "
+                );
+                amounts_json = &required_object_field(
+                    params[0],
+                    "amounts",
+                    "Поле amounts должно быть объектом {\"address\": amount}"
+                );
+                password = optional_object_password(params[0]);
+                if (params[0].contains("change_address") && !params[0]["change_address"].is_null()) {
+                    if (!params[0]["change_address"].is_string()) {
+                        throw RPCException(RPC_INVALID_PARAMETER, "change_address должен быть строкой");
+                    }
+                    Address addr(params[0]["change_address"].get<std::string>());
+                    if (!crypto::verify_address(addr)) {
+                        throw RPCException(RPC_INVALID_ADDRESS_OR_KEY, "Неверный адрес сдачи");
+                    }
+                    change_address = std::move(addr);
+                }
+            } else {
+                amounts_json = &required_object_param(
+                    params,
+                    0,
+                    "Параметр amounts должен быть объектом {\"address\": amount}",
+                    RPC_INVALID_PARAMETER
+                );
+                if (has_param(params, 1)) {
+                    if (!params[1].is_string()) {
+                        throw RPCException(RPC_INVALID_PARAMETER, "password должен быть строкой");
+                    }
+                    password = params[1].get<std::string>();
+                }
+                if (has_param(params, 2)) {
+                    if (!params[2].is_string()) {
+                        throw RPCException(RPC_INVALID_PARAMETER, "change_address должен быть строкой");
+                    }
+                    Address addr(params[2].get<std::string>());
+                    if (!crypto::verify_address(addr)) {
+                        throw RPCException(RPC_INVALID_ADDRESS_OR_KEY, "Неверный адрес сдачи");
+                    }
+                    change_address = std::move(addr);
+                }
+            }
+
+            if (amounts_json->empty()) {
+                throw RPCException(RPC_INVALID_PARAMETER, "amounts не может быть пустым");
+            }
+            if (amounts_json->size() > consensus::params::MAX_TX_OUTPUTS) {
+                throw RPCException(
+                    RPC_INVALID_PARAMETER,
+                    "Количество получателей превышает consensus limit MAX_TX_OUTPUTS"
+                );
+            }
+
+            std::vector<std::pair<Address, Amount>> recipients;
+            recipients.reserve(amounts_json->size());
+            Amount total_send = 0;
+            for (const auto& [addr_str, value] : amounts_json->items()) {
+                Address to_address(addr_str);
+                if (!crypto::verify_address(to_address)) {
+                    throw RPCException(RPC_INVALID_ADDRESS_OR_KEY, "Неверный адрес получателя");
+                }
+                const Amount amount = rpc_coins_to_positive_amount(value, "Неверная сумма");
+                if (amount < static_cast<Amount>(consensus::params::DUST_LIMIT)) {
+                    throw RPCException(RPC_INVALID_PARAMETER, "Сумма меньше порога dust");
+                }
+                total_send = checked_add_amount_or_throw(
+                    total_send,
+                    amount,
+                    "Переполнение общей суммы отправки"
+                );
+                recipients.emplace_back(std::move(to_address), amount);
+            }
+
+            std::lock_guard<std::mutex> lifecycle_lock(wallet_lifecycle_mutex_);
+            const auto vault_access = require_wallet_password(
+                wallet,
+                password,
+                "Кошелек защищен паролем: укажите password"
+            );
+
+            const auto pending = pending_mempool_transactions(mempool_.get());
+            const uint64_t recommended_rate_u64 = compute_recommended_fee_rate_per_kb(mempool_.get());
+            const Amount fee_rate =
+                recommended_rate_u64 > static_cast<uint64_t>((std::numeric_limits<Amount>::max)())
+                    ? (std::numeric_limits<Amount>::max)()
+                    : static_cast<Amount>(recommended_rate_u64);
+
+            core::Transaction tx;
+            try {
+                if (!wallet.create_multi_output_transaction(
+                        recipients,
+                        fee_rate,
+                        chain_state,
+                        tx,
+                        pending,
+                        change_address
+                    )) {
+                    throw RPCException(RPC_WALLET_ERROR, "Не удалось создать транзакцию");
+                }
+            } catch (const RPCException&) {
+                throw;
+            } catch (const std::exception& e) {
+                GEO_LOG_ERROR(
+                    "rpc",
+                    "wallet sendmany transaction creation failed: " << sanitize_for_log(e.what())
+                );
+                throw RPCException(RPC_WALLET_ERROR, "Не удалось создать транзакцию");
+            }
+
+            return submit_wallet_transaction_to_mempool(
+                wallet,
+                tx,
+                chain_state_,
+                "sendmany",
+                false,
+                false,
+                chain_mutations_
+            );
+        },
+        .category = "wallet",
+        .help = "sendmany {\"address\":amount,...} ( \"password\" \"change_address\" )\n"
+                "sendmany {\"amounts\":{\"address\":amount,...},\"password\":\"...\",\"change_address\":\"...\"}\n\n"
+                "Отправить batch-выплаты на несколько адресов одной транзакцией (поддерживает входы с нескольких адресов кошелька).\n\n"
+                "Результат:\n\"txid\"    (string) ID транзакции\n",
+        .requires_wallet = true,
+        .required_role = RPCAuthRole::ADMIN,
+        .param_names = {"amounts", "password", "change_address"},
+        .mutates = true,
+        .capabilities = {"wallet"},
+        .side_effects = "creates a multi-output wallet transaction and submits it to the local mempool"
     });
 
     // sendrawtransaction - Отправить сырую транзакцию в сеть

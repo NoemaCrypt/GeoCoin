@@ -5,12 +5,15 @@
 #include "geocoin/rpc/rpc_command_registry.hpp"
 #include "geocoin/node/node_services.hpp"
 #include "geocoin/services/chain_mutation.hpp"
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
-#include <unordered_map>
-#include <chrono>
 #include <thread>
+#include <unordered_map>
 
 namespace geocoin {
 
@@ -97,6 +100,12 @@ public:
     }
 
     /**
+     * @brief Change the RPC command profile before start(), rebuilding the command catalog.
+     * @return true if updated; false if the server is already running.
+     */
+    bool set_command_profile(RPCCommandProfile profile);
+
+    /**
      * Atomically configure every dependency used by RPC handlers.
      * Partial setter APIs are intentionally absent: a listener can observe
      * either the previous complete context or the replacement, never a mix.
@@ -119,6 +128,13 @@ public:
     std::string get_help(const std::string& method = "") const;
 
 private:
+    static constexpr size_t kMaxConcurrentLongpollWaiters = 2;
+    static constexpr size_t kMaxGbtCacheEntries = 8;
+
+    static bool is_priority_http_request(const HTTPRequest& request) noexcept;
+    void clear_gbt_cache();
+    void notify_gbt_longpoll_waiters();
+
     bool can_update_context_unlocked() const;
     std::optional<HTTPResponse> preflight_http_request(const HTTPRequest& request);
     HTTPResponse handle_http_request(const HTTPRequest& request);
@@ -201,6 +217,7 @@ private:
     node::NetworkControlService& require_network_control() const;
 
     RPCCommandRegistry command_registry_;
+    RPCCommandRegistry* registration_target_{nullptr};
     std::unique_ptr<HTTPServer> http_server_;
 
     // Auth
@@ -254,6 +271,27 @@ private:
     // Warmup
     std::atomic<bool> in_warmup_{true};
     std::string warmup_status_;
+
+    // Short-lived getblocktemplate cache (leaf mutex).
+    struct GbtCacheEntry {
+        Hash256 tip_hash{};
+        uint64_t mempool_seq{0};
+        std::string mining_address;
+        uint64_t wall_time_sec{0};
+        json response;
+    };
+    mutable std::mutex gbt_cache_mutex_;
+    std::deque<GbtCacheEntry> gbt_cache_;
+    std::atomic<uint64_t> gbt_cache_hits_{0};
+    std::atomic<uint64_t> gbt_cache_misses_{0};
+
+    // Bounded shutdown-aware getblocktemplate longpoll state.
+    mutable std::mutex longpoll_mutex_;
+    std::condition_variable longpoll_cv_;
+    size_t active_longpoll_waiters_{0};
+    uint64_t longpoll_notify_epoch_{0};
+    bool longpoll_stopping_{false};
+    uint32_t longpoll_timeout_ms_{15000};
 };
 
 } // namespace rpc

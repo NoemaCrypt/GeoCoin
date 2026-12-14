@@ -25,6 +25,16 @@ Blockchain::Blockchain(
 Blockchain::~Blockchain() {
 }
 
+bool Blockchain::get_active_header_at_height(Height height, BlockHeader& out_header) const {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const chain::BlockIndex* idx = chain_active_[height];
+    if (!idx) {
+        return false;
+    }
+    out_header = idx->header;
+    return true;
+}
+
 Blockchain::BlockRejectStats Blockchain::get_block_reject_stats() const {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     return block_reject_stats_;

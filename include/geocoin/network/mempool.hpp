@@ -5,6 +5,7 @@
 #include "geocoin/core/transaction.hpp"
 #include "geocoin/state/state.hpp"
 #include "geocoin/network/mempool_policy.hpp"
+#include <atomic>
 #include <chrono>
 #include <map>
 #include <set>
@@ -219,6 +220,13 @@ public:
     uint64_t get_transactions_updated() const;
 
     /**
+     * @brief Lock-free monotonic counter incremented on every mempool state or policy mutation.
+     */
+    uint64_t mutation_sequence() const noexcept {
+        return mutation_sequence_.load(std::memory_order_acquire);
+    }
+
+    /**
      * @brief Очистить mempool
      */
     void clear();
@@ -253,6 +261,15 @@ public:
      * @brief Установить policy-конфиг mempool
      */
     void set_policy_config(const MempoolPolicyConfig& config);
+
+    /**
+     * @brief Safety margin (seconds) for including delegated spends in block templates.
+     *
+     * When > 0, get_transactions_for_mining() requires hierarchical MULTISIG_SPEND
+     * transactions to remain valid at both evaluation_time and evaluation_time + margin.
+     */
+    void set_delegation_safety_margin_sec(uint64_t seconds);
+    uint64_t delegation_safety_margin_sec() const;
 
     /**
      * @brief Получить максимальный размер mempool (в байтах)
@@ -349,7 +366,13 @@ private:
     size_t max_size_;                           // Максимальный размер в байтах
     size_t current_size_;                       // Текущий размер в байтах
     uint64_t transactions_updated_;             // Счетчик обновлений (как в Bitcoin)
+    std::atomic<uint64_t> mutation_sequence_{0};
     MempoolPolicyConfig policy_config_{};
+    uint64_t delegation_safety_margin_sec_{0};
+
+    void bump_mutation_sequence_() noexcept {
+        mutation_sequence_.fetch_add(1, std::memory_order_acq_rel);
+    }
 
     // Метрики отказов
     std::unordered_map<std::string, uint64_t> reject_consensus_;

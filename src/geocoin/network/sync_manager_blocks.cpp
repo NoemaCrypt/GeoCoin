@@ -802,6 +802,14 @@ void SyncManager::update() {
         }
     }
 
+    request_next_blocks(/*allow_local_retry=*/true);
+}
+
+void SyncManager::request_next_blocks(bool allow_local_retry) {
+    if (status_.load(std::memory_order_relaxed) != SyncStatus::SYNCING) {
+        return;
+    }
+
     maybe_adjust_download_window();
 
     // Usually downloads start at active tip + 1.  A more-work competing
@@ -915,6 +923,10 @@ void SyncManager::update() {
             continue;
         }
         if (position.has_data) {
+            if (!allow_local_retry) {
+                requeue_block(selected_height, block_hash);
+                break;
+            }
             // A local apply failure can leave the full body on disk. Retry it
             // through the same mutation service without another network copy.
             // A persistent local failure must not spin in this update loop.
@@ -1033,6 +1045,12 @@ void SyncManager::update() {
                 }
             }
         }
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        GEO_METRIC_SET("sync.download_queue", static_cast<int64_t>(download_queue_.size()));
+        GEO_METRIC_SET("sync.downloading", static_cast<int64_t>(downloading_blocks_.size()));
     }
 }
 

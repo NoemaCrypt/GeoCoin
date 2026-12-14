@@ -25,10 +25,12 @@ using geocoin::utils::LogPrintf;
 
 namespace geocoin::node {
 
+using detail::OutboundSlotBudget;
 using detail::PeerBootstrapPlan;
 using detail::add_bootstrap_endpoints;
 using detail::append_runtime_priority_targets;
 using detail::build_peer_bootstrap_plan;
+using detail::compute_outbound_slot_budget;
 using detail::is_self_endpoint;
 
 namespace {
@@ -381,11 +383,18 @@ void Node::connection_loop() {
         // Проверяем количество исходящих подключений
         auto peer_stats = peer_manager_->get_stats();
         size_t outbound = peer_stats.outbound_peers;
-        const size_t target_outbound = connect_only_mode
-            ? std::max<size_t>(1, priority_targets.size())
-            : 8;  // Целевое количество исходящих подключений
+        const bool addrman_has_candidates = !connect_only_mode && addrman->size() > 0;
+        const OutboundSlotBudget slot_budget = compute_outbound_slot_budget(
+            connect_only_mode,
+            priority_targets.size(),
+            config_.max_outbound_peers,
+            addrman_has_candidates
+        );
+        const size_t target_outbound = slot_budget.target_outbound;
 
-        // Сначала пробуем приоритетные цели.
+        // Сначала пробуем приоритетные цели. Автоматические seed/reconnect цели
+        // ограничены automatic_priority_slot_limit (до 4), оставляя слоты под
+        // разнообразные AddrMan-пиры из разных подсетей.
         if (outbound < target_outbound) {
             for (const auto& target : priority_targets) {
                 if (!connection_thread_running_) {
@@ -399,6 +408,9 @@ void Node::connection_loop() {
                     continue;
                 }
                 const bool manual_target = connect_only_mode || manual_targets.count(target) > 0;
+                if (!manual_target && outbound >= slot_budget.automatic_priority_slot_limit) {
+                    continue;
+                }
                 if (!peer_manager_->should_try_outbound(target, manual_target)) {
                     continue;
                 }
@@ -438,11 +450,12 @@ void Node::connection_loop() {
             // here, which turned a backed-off or self endpoint into a busy loop
             // and, worse, charged AddrMan one failed attempt per spin so the
             // endpoint became "terrible" after a single real failure.
+            const auto excluded_netgroups = peer_manager_->get_outbound_netgroups();
             for (int selection = 0;
                  selection < kMaxAddrManSelectionsPerCycle && connection_thread_running_;
                  ++selection) {
-                // Выбираем адрес для подключения
-                const std::string addr = addrman->select();
+                // Выбираем адрес для подключения, избегая уже занятых публичных подсетей (/16 v4, /32 v6).
+                const std::string addr = addrman->select_avoiding_netgroups(excluded_netgroups);
                 if (addr.empty()) {
                     break;
                 }

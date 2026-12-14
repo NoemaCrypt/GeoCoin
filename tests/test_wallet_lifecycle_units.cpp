@@ -859,14 +859,16 @@ void test_utxo_backed_transaction_paths()
     fund_address(split_state, 1, 1 * geocoin::COIN, sender);
     fund_address(split_state, 2, 1 * geocoin::COIN, second_sender);
     geocoin::core::Transaction split_tx;
-    expect(!wallet.create_transaction(
+    expect(wallet.create_transaction(
                recipient,
                150 * geocoin::COIN / 100,
                geocoin::consensus::params::MIN_TX_FEE,
                split_state,
                split_tx
            ),
-           "create_transaction refuses to combine UTXO from different wallet addresses");
+           "POOL-10: create_transaction combines UTXO from different wallet addresses");
+    expect(split_tx.inputs.size() == 2 && split_state->validate_transaction(split_tx),
+           "POOL-10: multi-address create_transaction signs each input independently and passes ChainState validation");
 }
 
 void test_recent_history_discard_and_fee_floor()

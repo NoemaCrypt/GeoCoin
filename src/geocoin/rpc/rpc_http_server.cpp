@@ -13,7 +13,8 @@ namespace geocoin::rpc {
 
 namespace {
 constexpr size_t kMaxPendingRpcRequests = 32;
-constexpr int kHttpWorkerCount = 4;
+constexpr size_t kHttpWorkerCount = 8;
+constexpr size_t kMaxHttpWorkerCount = 32;
 constexpr size_t kMaxFallbackConnections = 512;
 
 #ifndef _WIN32
@@ -133,11 +134,15 @@ bool HTTPServer::start() {
 
         const auto handler = request_handler_;
         const auto preflight = preflight_handler_;
-        for (int i = 0; i < kHttpWorkerCount; ++i) {
+        const auto priority_predicate = priority_predicate_;
+        const size_t effective_workers = worker_count_ > 0
+            ? std::min<size_t>(worker_count_, kMaxHttpWorkerCount)
+            : kHttpWorkerCount;
+        for (size_t i = 0; i < effective_workers; ++i) {
             handler_threads_.emplace_back([this]() { handler_loop(); });
         }
-        io_thread_ = std::thread([this, handler, preflight]() {
-            io_loop(handler, preflight);
+        io_thread_ = std::thread([this, handler, preflight, priority_predicate]() {
+            io_loop(handler, preflight, priority_predicate);
         });
         accept_thread_ = std::thread([this]() { accept_loop(); });
 
@@ -205,7 +210,14 @@ void HTTPServer::cleanup_locked() {
     std::deque<HandlerJob> abandoned_handlers;
     {
         std::lock_guard<std::mutex> lock(handler_mutex_);
-        abandoned_handlers.swap(handler_queue_);
+        while (!high_priority_jobs_.empty()) {
+            abandoned_handlers.push_back(std::move(high_priority_jobs_.front()));
+            high_priority_jobs_.pop_front();
+        }
+        while (!handler_queue_.empty()) {
+            abandoned_handlers.push_back(std::move(handler_queue_.front()));
+            handler_queue_.pop_front();
+        }
     }
     handler_cv_.notify_all();
     for (auto& thread : handler_threads_) {
@@ -271,6 +283,22 @@ void HTTPServer::set_preflight_handler(HTTPPreflightHandler handler) {
     preflight_handler_ = std::move(handler);
 }
 
+void HTTPServer::set_priority_predicate(HTTPPriorityPredicate predicate) {
+    std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
+    if (running_.load(std::memory_order_acquire)) {
+        throw std::logic_error("HTTP priority predicate cannot change while the server is running");
+    }
+    priority_predicate_ = std::move(predicate);
+}
+
+void HTTPServer::set_worker_count(size_t worker_count) {
+    std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
+    if (running_.load(std::memory_order_acquire)) {
+        throw std::logic_error("HTTP worker count cannot change while the server is running");
+    }
+    worker_count_ = worker_count;
+}
+
 void HTTPServer::set_connection_limits(size_t max_connections, size_t max_connections_per_ip) {
     std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
     if (running_.load(std::memory_order_acquire)) {
@@ -320,7 +348,8 @@ void HTTPServer::release_connection_for_ip(const std::string& remote_ip) {
 
 void HTTPServer::io_loop(
     std::function<HTTPResponse(const HTTPRequest&)> handler,
-    HTTPPreflightHandler preflight_handler) {
+    HTTPPreflightHandler preflight_handler,
+    HTTPPriorityPredicate priority_predicate) {
     struct ActiveClient {
         HTTPClientReader reader;
         std::string group_key;
@@ -449,17 +478,28 @@ void HTTPServer::io_loop(
                 step = client.reader.advance(
                     request_gate_,
                     preflight_handler,
-                    [this, handler, group_key = client.group_key](
+                    [this, handler, priority_predicate, group_key = client.group_key](
                         std::intptr_t fd,
                         HTTPRequest request,
                         HTTPBodyReservation body_reservation) {
-                        return enqueue_handler(HandlerJob(
-                            fd,
-                            std::move(request),
-                            std::move(body_reservation),
-                            handler,
-                            group_key
-                        ));
+                        bool high_priority = false;
+                        if (priority_predicate) {
+                            try {
+                                high_priority = priority_predicate(request);
+                            } catch (...) {
+                                high_priority = false;
+                            }
+                        }
+                        return enqueue_handler(
+                            HandlerJob(
+                                fd,
+                                std::move(request),
+                                std::move(body_reservation),
+                                handler,
+                                group_key
+                            ),
+                            high_priority
+                        );
                     },
                     body_budget_);
             } catch (const std::exception& error) {
@@ -497,7 +537,7 @@ void HTTPServer::io_loop(
     clients.clear();
 }
 
-bool HTTPServer::enqueue_handler(HandlerJob job) {
+bool HTTPServer::enqueue_handler(HandlerJob job, bool high_priority) {
     bool queued = false;
     struct RejectCleanup {
         HandlerJob& job;
@@ -514,7 +554,11 @@ bool HTTPServer::enqueue_handler(HandlerJob job) {
         if (!running_.load(std::memory_order_acquire)) {
             return false;
         }
-        handler_queue_.push_back(std::move(job));
+        if (high_priority) {
+            high_priority_jobs_.push_back(std::move(job));
+        } else {
+            handler_queue_.push_back(std::move(job));
+        }
         queued = true;
     }
     handler_cv_.notify_one();
@@ -527,13 +571,20 @@ void HTTPServer::handler_loop() {
         {
             std::unique_lock<std::mutex> lock(handler_mutex_);
             handler_cv_.wait(lock, [this]() {
-                return !running_.load(std::memory_order_acquire) || !handler_queue_.empty();
+                return !running_.load(std::memory_order_acquire) ||
+                       !high_priority_jobs_.empty() ||
+                       !handler_queue_.empty();
             });
-            if (handler_queue_.empty()) {
+            if (high_priority_jobs_.empty() && handler_queue_.empty()) {
                 return;
             }
-            job = std::move(handler_queue_.front());
-            handler_queue_.pop_front();
+            if (!high_priority_jobs_.empty()) {
+                job = std::move(high_priority_jobs_.front());
+                high_priority_jobs_.pop_front();
+            } else {
+                job = std::move(handler_queue_.front());
+                handler_queue_.pop_front();
+            }
         }
 
         HTTPResponse response;

@@ -10,6 +10,7 @@
 #include <functional>
 #include <deque>
 #include <unordered_map>
+#include <unordered_set>
 #include <chrono>
 #include <array>
 
@@ -442,6 +443,11 @@ public:
      */
     bool can_add_outbound() const;
 
+    /**
+     * @brief Return occupied public outbound netgroups (/16 IPv4, /32 IPv6).
+     */
+    std::unordered_set<std::string> get_outbound_netgroups() const;
+
 private:
 #ifdef GEOCOIN_ENABLE_PEER_MANAGER_TEST_ACCESS
     friend struct PeerManagerTestAccess;
@@ -459,6 +465,8 @@ private:
         bool is_inbound = false;
         bool secure_established = false;
         bytes receive_buffer;
+        std::deque<bytes> pending_tx_payloads;
+        size_t pending_tx_bytes = 0;
         std::chrono::steady_clock::time_point last_ping;
         std::chrono::steady_clock::time_point connected_at;
         std::chrono::steady_clock::time_point handshake_started_at;
@@ -526,6 +534,7 @@ private:
     uint64_t total_policy_rejects_ = 0;
     bool is_archive_mode_ = false;
     size_t next_peer_update_index_ = 0;
+    size_t next_tx_dispatch_peer_index_ = 0;
 
     struct HandshakeBucket {
         double tokens = 0.0;
@@ -642,6 +651,8 @@ private:
     void decay_policy_score_unlocked(PeerContext& ctx, std::chrono::steady_clock::time_point now);
     bool try_evict_inbound_peer_unlocked(const std::string& incoming_address, std::string& evicted_address);
     bool inbound_diversity_limit_reached_unlocked(const std::string& incoming_address) const;
+    std::unordered_set<std::string> get_outbound_netgroups_unlocked() const;
+    bool outbound_netgroup_conflict_unlocked(const std::string& address_or_ip) const;
     void record_policy_reject_unlocked(const std::string& reason);
     void penalize_peer_unlocked(PeerContext& ctx, uint32_t points, const char* reason);
     bool validate_inv_like_payload_unlocked(

@@ -199,6 +199,13 @@ bool AddrMan::remove(const std::string& address) {
 }
 
 std::string AddrMan::select() {
+    static const std::unordered_set<std::string> kEmptyExcluded;
+    return select_avoiding_netgroups(kEmptyExcluded);
+}
+
+std::string AddrMan::select_avoiding_netgroups(
+    const std::unordered_set<std::string>& excluded_netgroups
+) {
     std::lock_guard<std::mutex> lock(mutex_);
 
     if (addrs_.empty()) {
@@ -208,7 +215,7 @@ std::string AddrMan::select() {
     const std::time_t wall_time = std::time(nullptr);
     const uint64_t now = wall_time > 0 ? static_cast<uint64_t>(wall_time) : 0;
 
-    // Собираем кандидатов (не "ужасные" и не пробовали недавно)
+    // Собираем кандидатов (не "ужасные", не в занятой публичной подсети и не пробовали недавно)
     std::vector<std::pair<std::string, uint64_t>> candidates;
     std::vector<std::string> fallback;
     uint64_t total_weight = 0;
@@ -217,6 +224,13 @@ std::string AddrMan::select() {
         // Пропускаем "ужасные" адреса
         if (info.is_terrible()) {
             continue;
+        }
+
+        if (!excluded_netgroups.empty() && !NetworkUtils::is_local_or_private_ip(addr)) {
+            const std::string netgroup = NetworkUtils::outbound_netgroup(addr);
+            if (!netgroup.empty() && excluded_netgroups.count(netgroup) > 0) {
+                continue;
+            }
         }
 
         fallback.push_back(addr);

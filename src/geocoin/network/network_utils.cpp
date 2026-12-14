@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cstdio>
 #include <cstring>
 #include <iostream>
 #include <limits>
@@ -275,6 +276,90 @@ bool NetworkUtils::is_global_unicast_ip(const std::string& ip) {
         }
     }
     return true;
+}
+
+bool NetworkUtils::is_local_or_private_ip(const std::string& host_or_endpoint) {
+    std::string host;
+    uint16_t port = 0;
+    if (!split_host_port(host_or_endpoint, host, port)) {
+        host = host_or_endpoint;
+    }
+
+    std::string canonical;
+    if (!canonicalize_numeric_ip(host, canonical)) {
+        const std::string normalized = normalize_ip_address(host);
+        return normalized == "localhost";
+    }
+
+    std::array<uint8_t, 4> ipv4 {};
+    if (parse_ipv4_bytes(canonical, ipv4)) {
+        const uint8_t a = ipv4[0];
+        const uint8_t b = ipv4[1];
+        if (a == 0 || a == 10 || a == 127) {
+            return true;
+        }
+        if (a == 172 && b >= 16 && b <= 31) {
+            return true;
+        }
+        if (a == 192 && b == 168) {
+            return true;
+        }
+        if (a == 169 && b == 254) {
+            return true;
+        }
+        return false;
+    }
+
+    std::array<uint8_t, 16> ipv6 {};
+    if (!parse_ipv6_bytes(canonical, ipv6)) {
+        return false;
+    }
+
+    bool all_zero_prefix = true;
+    for (size_t i = 0; i < 15; ++i) {
+        if (ipv6[i] != 0) {
+            all_zero_prefix = false;
+            break;
+        }
+    }
+    if (all_zero_prefix && (ipv6[15] == 0 || ipv6[15] == 1)) {
+        return true;  // :: or ::1
+    }
+    if ((ipv6[0] & 0xfeU) == 0xfcU) {
+        return true;  // fc00::/7 unique-local
+    }
+    if (ipv6[0] == 0xfeU && (ipv6[1] & 0xc0U) == 0x80U) {
+        return true;  // fe80::/10 link-local
+    }
+    return false;
+}
+
+std::string NetworkUtils::outbound_netgroup(const std::string& host_or_endpoint) {
+    std::string host;
+    uint16_t port = 0;
+    if (!split_host_port(host_or_endpoint, host, port)) {
+        host = host_or_endpoint;
+    }
+
+    std::string canonical;
+    if (!canonicalize_numeric_ip(host, canonical)) {
+        return {};
+    }
+
+    std::array<uint8_t, 4> ipv4 {};
+    if (parse_ipv4_bytes(canonical, ipv4)) {
+        return "v4:" + std::to_string(ipv4[0]) + "." + std::to_string(ipv4[1]);
+    }
+
+    std::array<uint8_t, 16> ipv6 {};
+    if (!parse_ipv6_bytes(canonical, ipv6)) {
+        return {};
+    }
+    const unsigned int group0 = (static_cast<unsigned int>(ipv6[0]) << 8U) | ipv6[1];
+    const unsigned int group1 = (static_cast<unsigned int>(ipv6[2]) << 8U) | ipv6[3];
+    char buf[24] = {};
+    std::snprintf(buf, sizeof(buf), "v6:%04x:%04x", group0, group1);
+    return std::string(buf);
 }
 
 std::string NetworkUtils::network_group(const std::string& host) {
