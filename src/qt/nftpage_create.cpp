@@ -1,5 +1,6 @@
 #include "nftpage_internal.h"
 #include "geocoin/nft/geometry_codec.hpp"
+#include <QComboBox>
 #include <QGraphicsView>
 #include <QGraphicsScene>
 #include <QGridLayout>
@@ -29,10 +30,13 @@ public:
     explicit CreateNftDialog(QWidget* parent, WalletModel* walletModel)
         : QDialog(parent)
         , walletModel_(walletModel)
+        , modeCombo_(new QComboBox(this))
         , nameEdit_(new QLineEdit(this))
         , descriptionEdit_(new QTextEdit(this))
         , imageUriEdit_(new QLineEdit(this))
         , browseImageButton_(new QPushButton(tr("Browse..."), this))
+        , locationLabel_(new QLabel(tr("Location name"), this))
+        , cadastralGroup_(new QGroupBox(tr("Cadastral data"), this))
         , certificateTemplateEdit_(new QLineEdit(this))
         , uploadCertificateButton_(new QPushButton(tr("Upload template..."), this))
         , locationNameEdit_(new QLineEdit(this))
@@ -122,8 +126,16 @@ public:
         buildingCountEdit_->setValue(0);
 
         QFormLayout* form = new QFormLayout();
-        form->setRowWrapPolicy(QFormLayout::WrapLongRows);
+        form->setRowWrapPolicy(QFormLayout::DontWrapRows);
+        form->setLabelAlignment(Qt::AlignLeft | Qt::AlignVCenter);
         form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+        form->setHorizontalSpacing(14);
+        form->setVerticalSpacing(10);
+
+        modeCombo_->addItem(tr("Simple / Photo NFT"));
+        modeCombo_->addItem(tr("Cadastral Certificate"));
+        form->addRow(tr("Mode"), modeCombo_);
+
         form->addRow(tr("Name *"), nameEdit_);
         form->addRow(tr("Description"), descriptionEdit_);
 
@@ -140,48 +152,9 @@ public:
             });
         }
 
-        {
-            QWidget* row = new QWidget(this);
-            QHBoxLayout* rowLayout = new QHBoxLayout(row);
-            rowLayout->setContentsMargins(0, 0, 0, 0);
-            rowLayout->addWidget(certificateTemplateEdit_);
-            rowLayout->addWidget(uploadCertificateButton_);
-            row->setLayout(rowLayout);
-            form->addRow(tr("Certificate template *"), row);
-            connect(uploadCertificateButton_, &QPushButton::clicked, this, [this]() {
-                onUploadCertificateTemplate();
-            });
-        }
-
-        form->addRow(tr("Location name *"), locationNameEdit_);
+        locationLabel_->setWordWrap(true);
+        form->addRow(locationLabel_, locationNameEdit_);
         form->addRow(tr("Tags (comma-separated)"), tagsEdit_);
-        form->addRow(tr("Cadastral number *"), cadastralNumberEdit_);
-        form->addRow(tr("Owner name *"), ownerNameEdit_);
-        form->addRow(tr("Land category *"), landCategoryEdit_);
-        form->addRow(tr("Permitted use *"), permittedUseEdit_);
-        form->addRow(tr("Official area (sqm) *"), areaOfficialEdit_);
-        form->addRow(tr("Ownership doc hash (hex) *"), ownershipHashEdit_);
-        form->addRow(tr("Technical plan hash (hex)"), technicalPlanHashEdit_);
-        form->addRow(tr("Photo hashes (comma-separated hex)"), photoHashesEdit_);
-
-        {
-            QWidget* row = new QWidget(this);
-            QHBoxLayout* rowLayout = new QHBoxLayout(row);
-            rowLayout->setContentsMargins(0, 0, 0, 0);
-            rowLayout->addWidget(docsArchiveEdit_);
-            rowLayout->addWidget(uploadDocsArchiveButton_);
-            row->setLayout(rowLayout);
-            form->addRow(tr("Documents archive (zip)"), row);
-            connect(uploadDocsArchiveButton_, &QPushButton::clicked, this, [this]() {
-                onUploadDocsArchive();
-            });
-        }
-        form->addRow(tr("Market value (GC)"), marketValueEdit_);
-        form->addRow(tr("Cadastral value (GC)"), cadastralValueEdit_);
-        form->addRow(tr("Last valuation date"), valuationDateEdit_);
-        form->addRow(tr("Restrictions (comma-separated)"), restrictionsEdit_);
-        form->addRow(QString(), hasBuildingsCheck_);
-        form->addRow(tr("Building count"), buildingCountEdit_);
 
         {
             QWidget* row = new QWidget(this);
@@ -203,7 +176,7 @@ public:
             });
         }
 
-        form->addRow(tr("Geometry: lat,lon lines or GeoJSON"), polygonEdit_);
+        form->addRow(tr("Geometry: lat,lon lines or GeoJSON *"), polygonEdit_);
         geometryStatus_ = new QLabel(this);
         geometryStatus_->setWordWrap(true);
         geometryPreview_ = new GeometryPreviewView(this);
@@ -216,12 +189,77 @@ public:
         geometryTimer->setSingleShot(true); geometryTimer->setInterval(200);
         connect(polygonEdit_, &QTextEdit::textChanged, this, [geometryTimer] { geometryTimer->start(); });
         connect(geometryTimer, &QTimer::timeout, this, [this] { updateGeometryPreview(); });
-        form->addRow(tr("Fee (GC)"), feeGc_);
+        form->addRow(tr("Fee (GC) *"), feeGc_);
         form->addRow(tr("Royalty percent"), royaltyPercent_);
+
+        QFormLayout* cadForm = new QFormLayout();
+        cadForm->setRowWrapPolicy(QFormLayout::DontWrapRows);
+        cadForm->setLabelAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+        cadForm->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+        cadForm->setHorizontalSpacing(14);
+        cadForm->setVerticalSpacing(10);
+        {
+            QWidget* row = new QWidget(cadastralGroup_);
+            QHBoxLayout* rowLayout = new QHBoxLayout(row);
+            rowLayout->setContentsMargins(0, 0, 0, 0);
+            rowLayout->addWidget(certificateTemplateEdit_);
+            rowLayout->addWidget(uploadCertificateButton_);
+            row->setLayout(rowLayout);
+            cadForm->addRow(tr("Certificate template *"), row);
+            connect(uploadCertificateButton_, &QPushButton::clicked, this, [this]() {
+                onUploadCertificateTemplate();
+            });
+        }
+        cadForm->addRow(tr("Cadastral number *"), cadastralNumberEdit_);
+        cadForm->addRow(tr("Owner name *"), ownerNameEdit_);
+        cadForm->addRow(tr("Land category *"), landCategoryEdit_);
+        cadForm->addRow(tr("Permitted use *"), permittedUseEdit_);
+        cadForm->addRow(tr("Official area (sqm) *"), areaOfficialEdit_);
+        cadForm->addRow(tr("Ownership doc hash (hex) *"), ownershipHashEdit_);
+        cadForm->addRow(tr("Technical plan hash (hex)"), technicalPlanHashEdit_);
+        cadForm->addRow(tr("Photo hashes (comma-separated hex)"), photoHashesEdit_);
+        {
+            QWidget* row = new QWidget(cadastralGroup_);
+            QHBoxLayout* rowLayout = new QHBoxLayout(row);
+            rowLayout->setContentsMargins(0, 0, 0, 0);
+            rowLayout->addWidget(docsArchiveEdit_);
+            rowLayout->addWidget(uploadDocsArchiveButton_);
+            row->setLayout(rowLayout);
+            cadForm->addRow(tr("Documents archive (zip)"), row);
+            connect(uploadDocsArchiveButton_, &QPushButton::clicked, this, [this]() {
+                onUploadDocsArchive();
+            });
+        }
+        cadForm->addRow(tr("Market value (GC)"), marketValueEdit_);
+        cadForm->addRow(tr("Cadastral value (GC)"), cadastralValueEdit_);
+        cadForm->addRow(tr("Last valuation date"), valuationDateEdit_);
+        cadForm->addRow(tr("Restrictions (comma-separated)"), restrictionsEdit_);
+        cadForm->addRow(QString(), hasBuildingsCheck_);
+        cadForm->addRow(tr("Building count"), buildingCountEdit_);
+        for (int row = 0; row < cadForm->rowCount(); ++row) {
+            QLayoutItem* item = cadForm->itemAt(row, QFormLayout::LabelRole);
+            if (QLabel* label = item ? qobject_cast<QLabel*>(item->widget()) : nullptr) {
+                label->setWordWrap(true);
+                label->setMinimumWidth(205);
+            }
+        }
+        cadastralGroup_->setLayout(cadForm);
+        form->addRow(cadastralGroup_);
+
+        auto applyModeUi = [this](int index) {
+            const bool cad = (index == 1);
+            cadastralGroup_->setVisible(cad);
+            locationLabel_->setText(cad ? tr("Location name *") : tr("Location name"));
+            clearFieldErrors();
+        };
+        connect(modeCombo_, qOverload<int>(&QComboBox::currentIndexChanged), this, applyModeUi);
+        applyModeUi(0);
+
         for (int row = 0; row < form->rowCount(); ++row) {
             QLayoutItem* item = form->itemAt(row, QFormLayout::LabelRole);
             if (QLabel* label = item ? qobject_cast<QLabel*>(item->widget()) : nullptr) {
                 label->setWordWrap(true);
+                label->setMinimumWidth(215);
             }
         }
 
@@ -234,6 +272,7 @@ public:
 
         QScrollArea* scroll = GUIUtil::createPageScrollArea(formWidget, this);
         scroll->setObjectName(QStringLiteral("createNftScrollArea"));
+        form->setSizeConstraint(QLayout::SetMinimumSize);
 
         QVBoxLayout* root = new QVBoxLayout(this);
         root->addWidget(scroll);
@@ -419,12 +458,14 @@ private:
         }
 
         std::optional<geocoin::nft::NFTMetadata::CadastralData> cadastral;
-        if (!cadastralNumber().isEmpty()) {
-            if (landCategory().isEmpty() ||
+        if (modeCombo_->currentIndex() == 1) {
+            if (cadastralNumber().isEmpty() ||
+                landCategory().isEmpty() ||
                 permittedUse().isEmpty() ||
                 areaOfficial() <= 0.0 ||
                 locationName().isEmpty() ||
                 ownerName().isEmpty()) {
+                if (cadastralNumber().isEmpty()) markFieldError(cadastralNumberEdit_);
                 if (ownerName().isEmpty()) markFieldError(ownerNameEdit_);
                 if (landCategory().isEmpty()) markFieldError(landCategoryEdit_);
                 if (permittedUse().isEmpty()) markFieldError(permittedUseEdit_);
@@ -695,10 +736,13 @@ private:
     static int64_t degToNdeg(double deg) { return static_cast<int64_t>(std::llround(deg * 1e9)); }
 
     WalletModel* walletModel_;
+    QComboBox* modeCombo_;
     QLineEdit* nameEdit_;
     QTextEdit* descriptionEdit_;
     QLineEdit* imageUriEdit_;
     QPushButton* browseImageButton_;
+    QLabel* locationLabel_;
+    QGroupBox* cadastralGroup_;
     QLineEdit* certificateTemplateEdit_;
     QPushButton* uploadCertificateButton_;
     QLineEdit* locationNameEdit_;

@@ -304,6 +304,55 @@ bool isDarkTheme(const QString& theme)
     return effective == QStringLiteral("dark");
 }
 
+QString unifiedUiFontFamily()
+{
+    static QString cached;
+    if (!cached.isEmpty()) {
+        return cached;
+    }
+    const QStringList preferred = {
+        QStringLiteral("Noto Sans"),
+        QStringLiteral("Inter"),
+        QStringLiteral("Liberation Sans"),
+        QStringLiteral("Segoe UI"),
+        QStringLiteral("DejaVu Sans"),
+        QStringLiteral("Arial")
+    };
+    const QStringList families = QFontDatabase().families();
+    for (const QString& family : preferred) {
+        if (families.contains(family, Qt::CaseInsensitive)) {
+            cached = family;
+            return cached;
+        }
+    }
+    cached = QFontDatabase::systemFont(QFontDatabase::GeneralFont).family();
+    return cached;
+}
+
+QString unifiedMonoFontFamily()
+{
+    static QString cached;
+    if (!cached.isEmpty()) {
+        return cached;
+    }
+    const QStringList preferred = {
+        QStringLiteral("JetBrains Mono"),
+        QStringLiteral("DejaVu Sans Mono"),
+        QStringLiteral("Liberation Mono"),
+        QStringLiteral("Ubuntu Mono"),
+        QStringLiteral("Consolas")
+    };
+    const QStringList families = QFontDatabase().families();
+    for (const QString& family : preferred) {
+        if (families.contains(family, Qt::CaseInsensitive)) {
+            cached = family;
+            return cached;
+        }
+    }
+    cached = QFontDatabase::systemFont(QFontDatabase::FixedFont).family();
+    return cached;
+}
+
 namespace {
 struct GlassColors {
     QString page;
@@ -509,10 +558,15 @@ QString glassListStyleSheet(const QString& theme)
         "  background-color: rgba(74, 144, 226, 145);"
         "  color: #FFFFFF;"
         "}"
+        "QHeaderView {"
+        "  background: %6;"
+        "  min-height: 28px;"
+        "}"
         "QHeaderView::section {"
         "  background: %6;"
         "  color: %2;"
-        "  padding: 6px;"
+        "  min-height: 24px;"
+        "  padding: 5px 8px;"
         "  border: 1px solid %3;"
         "  font-weight: 700;"
         "}"
@@ -531,11 +585,11 @@ QString spinBoxStyleSheet(const QString& theme)
         : QStringLiteral("url(:/icons/spin_down_light)");
     return QStringLiteral(
         "QSpinBox, QDoubleSpinBox {"
-        "  min-width: 120px;"
-        "  min-height: 32px;"
-        "  font-size: 12pt;"
-        "  font-weight: 700;"
-        "  padding: 4px 28px 4px 10px;"
+        "  min-width: 110px;"
+        "  min-height: 30px;"
+        "  font-size: 10.5pt;"
+        "  font-weight: 600;"
+        "  padding: 4px 26px 4px 10px;"
         "  border: 1px solid %1;"
         "  border-top-color: %2;"
         "  border-left-color: %2;"
@@ -690,7 +744,8 @@ QString themedEditableStyleSheet(const QString& theme)
 QString themedMonoEditableStyleSheet(const QString& theme)
 {
     return themedEditableStyleSheet(theme)
-        + QStringLiteral("QLineEdit, QTextEdit, QPlainTextEdit { font-family: monospace; }");
+        + QStringLiteral("QLineEdit, QTextEdit, QPlainTextEdit { font-family: \"%1\", monospace; }")
+              .arg(unifiedMonoFontFamily());
 }
 
 QString themedSuccessEditableStyleSheet(const QString& theme)
@@ -783,12 +838,17 @@ void applyApplicationTheme(QApplication* app, const QString& theme)
     app->setPalette(palette);
     QToolTip::setPalette(palette);
 
+    const QString uiFamily = unifiedUiFontFamily();
+    QFont appFont(uiFamily, 10);
+    appFont.setStyleStrategy(QFont::PreferAntialias);
+    app->setFont(appFont);
+
     app->setStyleSheet(QStringLiteral(
-        "* { color: %1; }"
+        "* { color: %1; font-family: \"%10\", sans-serif; font-size: 10pt; }"
         "QWidget { background-color: transparent; color: %1; }"
         "QDialog, QMessageBox, QInputDialog { background-color: %2; color: %1; }"
         "QLabel { background-color: transparent; color: %1; }"
-        "QPushButton { background-color: %3; color: %1; border: 1px solid %4; border-top-color: %5; border-left-color: %5; padding: 7px 18px; border-radius: 8px; font-weight: 700; }"
+        "QPushButton { background-color: %3; color: %1; border: 1px solid %4; border-top-color: %5; border-left-color: %5; padding: 6px 16px; border-radius: 8px; font-weight: 700; }"
         "QPushButton:hover { background-color: %6; }"
         "QToolTip { background-color: %3; color: %1; border: 1px solid %4; padding: 5px; border-radius: 6px; }"
         "QMenu { background-color: %2; color: %1; border: 1px solid %4; padding: 3px; }"
@@ -797,7 +857,7 @@ void applyApplicationTheme(QApplication* app, const QString& theme)
         "QTabWidget::pane { background: transparent; border: 1px solid %4; border-radius: 10px; }"
         "QTabBar::tab { background-color: %8; color: %1; padding: 7px 16px; border: 1px solid %4; border-top-left-radius: 8px; border-top-right-radius: 8px; font-weight: 700; }"
         "QTabBar::tab:selected { background-color: %9; border-top-color: %5; }"
-    ).arg(c.text, c.pageAlt, c.button, c.border, c.borderLight, c.buttonHover, c.selection, c.tabInactive, c.tabActive)
+    ).arg(c.text, c.pageAlt, c.button, c.border, c.borderLight, c.buttonHover, c.selection, c.tabInactive, c.tabActive, uiFamily)
         + glassPanelStyleSheet(theme)
         + glassInputStyleSheet(theme)
         + glassListStyleSheet(theme)
@@ -974,14 +1034,16 @@ QString formatDateTime(qint64 timestamp)
 
 QFont geocoinAddressFont()
 {
-    QFont font = QFontDatabase::systemFont(QFontDatabase::FixedFont);
-    font.setPointSize(font.pointSize() - 1);
+    QFont font(unifiedMonoFontFamily(), 9);
+    font.setStyleHint(QFont::Monospace);
     return font;
 }
 
 QFont fixedPitchFont()
 {
-    return QFontDatabase::systemFont(QFontDatabase::FixedFont);
+    QFont font(unifiedMonoFontFamily(), 10);
+    font.setStyleHint(QFont::Monospace);
+    return font;
 }
 
 void setClipboard(const QString &str)

@@ -101,31 +101,70 @@ QPalette createGeoCoinLightPalette()
 }
 
 #ifndef _WIN32
-QString geoCoinLightFileDialogStyleSheet()
+QPalette createGeoCoinDarkPalette()
 {
-    return QStringLiteral(
-        "QFileDialog, QFileDialog * { background-color: #F5F5DC; color: #000000; }"
-        "QFileDialog QFrame, QFileDialog QSplitter, QFileDialog QStackedWidget, QFileDialog QScrollArea, QFileDialog QWidget { background-color: #F5F5DC; color: #000000; }"
-        "QFileDialog QSplitter::handle { background-color: #D8D2C5; }"
-        "QFileDialog QAbstractScrollArea { background-color: #FFFFFF; color: #000000; border: 1px solid #999999; }"
-        "QFileDialog QAbstractItemView, QFileDialog QListView, QFileDialog QTreeView, QFileDialog QTableView { background-color: #FFFFFF; color: #000000; alternate-background-color: #FFFFFF; selection-background-color: #4A90E2; selection-color: #FFFFFF; }"
-        "QFileDialog QAbstractItemView::item, QFileDialog QListView::item, QFileDialog QTreeView::item, QFileDialog QTableView::item { background-color: #FFFFFF; color: #000000; }"
-        "QFileDialog QAbstractItemView::item:selected, QFileDialog QListView::item:selected, QFileDialog QTreeView::item:selected, QFileDialog QTableView::item:selected { background-color: #4A90E2; color: #FFFFFF; }"
-        "QFileDialog QHeaderView, QFileDialog QHeaderView::section { background-color: #E0E0E0; color: #000000; border: 1px solid #999999; padding: 4px; }"
-        "QFileDialog QLineEdit, QFileDialog QComboBox { background-color: #FFFFFF; color: #000000; border: 1px solid #999999; padding: 3px; border-radius: 3px; }"
-        "QFileDialog QComboBox QAbstractItemView { background-color: #FFFFFF; color: #000000; selection-background-color: #4A90E2; selection-color: #FFFFFF; }"
-        "QFileDialog QPushButton, QFileDialog QToolButton { background-color: #E0E0E0; color: #000000; border: 1px solid #999999; padding: 3px 8px; border-radius: 3px; }"
-        "QFileDialog QPushButton:hover, QFileDialog QToolButton:hover { background-color: #D0D0D0; }"
-        "QFileDialog QPushButton:pressed, QFileDialog QToolButton:pressed { background-color: #C0C0C0; }"
-        "QFileDialog QDialogButtonBox { background-color: #F5F5DC; }"
-        "QFileDialog QScrollBar:vertical { background-color: #F0F0F0; width: 12px; }"
-        "QFileDialog QScrollBar::handle:vertical { background-color: #C0C0C0; border-radius: 6px; }"
-        "QFileDialog QScrollBar:horizontal { background-color: #F0F0F0; height: 12px; }"
-        "QFileDialog QScrollBar::handle:horizontal { background-color: #C0C0C0; border-radius: 6px; }"
-    );
+    QPalette palette;
+    const QColor window("#0C121D");
+    const QColor base("#101724");
+    const QColor button("#1B2536");
+    const QColor text("#F8EBD0");
+    const QColor disabledText("#7A8496");
+    const QColor highlight("#4A90E2");
+
+    for (QPalette::ColorGroup group : {QPalette::Active, QPalette::Inactive, QPalette::Disabled}) {
+        const QColor groupText = (group == QPalette::Disabled) ? disabledText : text;
+        palette.setColor(group, QPalette::Window, window);
+        palette.setColor(group, QPalette::WindowText, groupText);
+        palette.setColor(group, QPalette::Base, base);
+        palette.setColor(group, QPalette::AlternateBase, QColor("#141D2D"));
+        palette.setColor(group, QPalette::Text, groupText);
+        palette.setColor(group, QPalette::Button, button);
+        palette.setColor(group, QPalette::ButtonText, groupText);
+        palette.setColor(group, QPalette::BrightText, QColor("#FFFFFF"));
+        palette.setColor(group, QPalette::Highlight, highlight);
+        palette.setColor(group, QPalette::HighlightedText, QColor("#FFFFFF"));
+        palette.setColor(group, QPalette::Link, QColor("#F0C975"));
+        palette.setColor(group, QPalette::LinkVisited, QColor("#D6A84F"));
+    }
+
+    return palette;
 }
 
-void applyLightPalette(QWidget* widget, const QPalette& palette)
+QString geoCoinFileDialogStyleSheet(bool dark)
+{
+    const QString winBg = dark ? QStringLiteral("#0C121D") : QStringLiteral("#F5F5DC");
+    const QString txt = dark ? QStringLiteral("#F8EBD0") : QStringLiteral("#000000");
+    const QString viewBg = dark ? QStringLiteral("#101724") : QStringLiteral("#FFFFFF");
+    const QString border = dark ? QStringLiteral("rgba(214, 168, 79, 165)") : QStringLiteral("#999999");
+    const QString hdrBg = dark ? QStringLiteral("#1A2434") : QStringLiteral("#E0E0E0");
+    const QString btnBg = dark ? QStringLiteral("#1C273A") : QStringLiteral("#E0E0E0");
+    const QString btnHover = dark ? QStringLiteral("#2A3850") : QStringLiteral("#D0D0D0");
+    const QString scrollBg = dark ? QStringLiteral("#0E1522") : QStringLiteral("#F0F0F0");
+    const QString handleBg = dark ? QStringLiteral("#3C4B66") : QStringLiteral("#C0C0C0");
+
+    return QStringLiteral(
+        "QFileDialog, QFileDialog * { background-color: %1; color: %2; }"
+        "QFileDialog QFrame, QFileDialog QSplitter, QFileDialog QStackedWidget, QFileDialog QScrollArea, QFileDialog QWidget { background-color: %1; color: %2; }"
+        "QFileDialog QSplitter::handle { background-color: %4; }"
+        "QFileDialog QAbstractScrollArea { background-color: %3; color: %2; border: 1px solid %4; }"
+        "QFileDialog QAbstractItemView, QFileDialog QListView, QFileDialog QTreeView, QFileDialog QTableView { background-color: %3; color: %2; alternate-background-color: %3; selection-background-color: #4A90E2; selection-color: #FFFFFF; }"
+        "QFileDialog QAbstractItemView::item, QFileDialog QListView::item, QFileDialog QTreeView::item, QFileDialog QTableView::item { background-color: %3; color: %2; padding: 3px 6px; }"
+        "QFileDialog QAbstractItemView::item:selected, QFileDialog QListView::item:selected, QFileDialog QTreeView::item:selected, QFileDialog QTableView::item:selected { background-color: #4A90E2; color: #FFFFFF; }"
+        "QFileDialog QHeaderView { background-color: %5; color: %2; min-height: 28px; }"
+        "QFileDialog QHeaderView::section { background-color: %5; color: %2; border: 1px solid %4; padding: 5px 8px; min-height: 24px; font-weight: 700; }"
+        "QFileDialog QLineEdit, QFileDialog QComboBox { background-color: %3; color: %2; border: 1px solid %4; padding: 4px 6px; min-height: 24px; border-radius: 4px; }"
+        "QFileDialog QComboBox QAbstractItemView { background-color: %3; color: %2; selection-background-color: #4A90E2; selection-color: #FFFFFF; }"
+        "QFileDialog QPushButton, QFileDialog QToolButton { background-color: %6; color: %2; border: 1px solid %4; padding: 4px 12px; min-height: 24px; border-radius: 4px; }"
+        "QFileDialog QPushButton:hover, QFileDialog QToolButton:hover { background-color: %7; }"
+        "QFileDialog QDialogButtonBox { background-color: %1; }"
+        "QFileDialog QScrollBar:vertical { background-color: %8; width: 12px; }"
+        "QFileDialog QScrollBar::handle:vertical { background-color: %9; border-radius: 6px; }"
+        "QFileDialog QScrollBar:horizontal { background-color: %8; height: 12px; }"
+        "QFileDialog QScrollBar::handle:horizontal { background-color: %9; border-radius: 6px; }"
+    ).arg(winBg, txt, viewBg, border, hdrBg, btnBg, btnHover, scrollBg, handleBg);
+}
+
+void applyPaletteToWidget(QWidget* widget, const QPalette& palette)
 {
     if (!widget) {
         return;
@@ -135,41 +174,51 @@ void applyLightPalette(QWidget* widget, const QPalette& palette)
     widget->setAttribute(Qt::WA_StyledBackground, true);
 }
 
-void applyLightFileDialogTheme(QWidget* root)
+void applyFileDialogTheme(QWidget* root)
 {
     if (!root) {
         return;
     }
 
-    const QPalette lightPalette = createGeoCoinLightPalette();
-    root->setStyleSheet(geoCoinLightFileDialogStyleSheet());
-    applyLightPalette(root, lightPalette);
+    const bool dark = GUIUtil::isDarkTheme();
+    const QPalette activePalette = dark ? createGeoCoinDarkPalette() : createGeoCoinLightPalette();
+    const QString viewCss = dark
+        ? QStringLiteral("background-color: #101724; color: #F8EBD0;")
+        : QStringLiteral("background-color: #FFFFFF; color: #000000;");
+    const QString itemViewCss = dark
+        ? QStringLiteral(
+              "QAbstractItemView { background-color: #101724; color: #F8EBD0; alternate-background-color: #141D2D; selection-background-color: #4A90E2; selection-color: #FFFFFF; }"
+              "QAbstractItemView::item { background-color: transparent; color: #F8EBD0; padding: 3px 6px; }"
+              "QAbstractItemView::item:selected { background-color: #4A90E2; color: #FFFFFF; }")
+        : QStringLiteral(
+              "QAbstractItemView { background-color: #FFFFFF; color: #000000; alternate-background-color: #FFFFFF; selection-background-color: #4A90E2; selection-color: #FFFFFF; }"
+              "QAbstractItemView::item { background-color: #FFFFFF; color: #000000; padding: 3px 6px; }"
+              "QAbstractItemView::item:selected { background-color: #4A90E2; color: #FFFFFF; }");
+
+    root->setStyleSheet(geoCoinFileDialogStyleSheet(dark));
+    applyPaletteToWidget(root, activePalette);
 
     const QList<QWidget*> widgets = root->findChildren<QWidget*>();
     for (QWidget* widget : widgets) {
-        applyLightPalette(widget, lightPalette);
+        applyPaletteToWidget(widget, activePalette);
     }
 
     const QList<QAbstractScrollArea*> scrollAreas = root->findChildren<QAbstractScrollArea*>();
     for (QAbstractScrollArea* area : scrollAreas) {
-        applyLightPalette(area, lightPalette);
+        applyPaletteToWidget(area, activePalette);
         if (QWidget* viewport = area->viewport()) {
-            applyLightPalette(viewport, lightPalette);
-            viewport->setStyleSheet(QStringLiteral("background-color: #FFFFFF; color: #000000;"));
+            applyPaletteToWidget(viewport, activePalette);
+            viewport->setStyleSheet(viewCss);
         }
     }
 
     const QList<QAbstractItemView*> itemViews = root->findChildren<QAbstractItemView*>();
     for (QAbstractItemView* view : itemViews) {
-        applyLightPalette(view, lightPalette);
-        view->setStyleSheet(QStringLiteral(
-            "QAbstractItemView { background-color: #FFFFFF; color: #000000; alternate-background-color: #FFFFFF; selection-background-color: #4A90E2; selection-color: #FFFFFF; }"
-            "QAbstractItemView::item { background-color: #FFFFFF; color: #000000; }"
-            "QAbstractItemView::item:selected { background-color: #4A90E2; color: #FFFFFF; }"
-        ));
+        applyPaletteToWidget(view, activePalette);
+        view->setStyleSheet(itemViewCss);
         if (QWidget* viewport = view->viewport()) {
-            applyLightPalette(viewport, lightPalette);
-            viewport->setStyleSheet(QStringLiteral("background-color: #FFFFFF; color: #000000;"));
+            applyPaletteToWidget(viewport, activePalette);
+            viewport->setStyleSheet(viewCss);
         }
     }
 }
@@ -230,17 +279,18 @@ protected:
             return QObject::eventFilter(watched, event);
         }
 
-        if (window->property("geocoinLightFileDialogStyled").toBool()) {
+        const QString theme = GUIUtil::currentTheme();
+        if (window->property("geocoinFileDialogTheme").toString() == theme) {
             return QObject::eventFilter(watched, event);
         }
 
-        window->setProperty("geocoinLightFileDialogStyled", true);
+        window->setProperty("geocoinFileDialogTheme", theme);
         QPointer<QWidget> dialog(window);
         QTimer::singleShot(0, window, [dialog]() {
             if (!dialog) {
                 return;
             }
-            applyLightFileDialogTheme(dialog);
+            applyFileDialogTheme(dialog);
         });
 
         return QObject::eventFilter(watched, event);
