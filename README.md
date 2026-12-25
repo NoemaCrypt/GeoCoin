@@ -2,7 +2,6 @@
   <img src="src/qt/res/icons/geocoin.png" alt="GeoCoin" width="112" height="112">
   <h1>GeoCoin</h1>
   <p>Payments · Cadastral NFTs · Sidechains</p>
-  <p>Платежи · Кадастровые NFT · Сайдчейны</p>
   <p><strong>C++20 · GeoPoW · Falcon-512 · RocksDB</strong></p>
   <p>
     <a href="#features">Features</a> ·
