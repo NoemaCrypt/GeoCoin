@@ -84,10 +84,7 @@ _CPack_Packages/
 /geocoin/out/
 /geocoin/_audit_build/
 /geocoin/_plan_linux_cfg/
-/libgeo/out/
-/libgeo/build/
-/libgeo/_audit_build/
-/libgeo/bindings/android/build/
+/libgeo/
 
 # Local node/test runtime state
 /data/

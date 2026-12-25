@@ -96,7 +96,7 @@ Miner presets are `linux-release-gui-gpu` and
 OpenCL are picked up when the matching SDK is installed.
 
 [Platform and GPU setup](docs/build-and-run.md) ·
-[C SDK build](libgeo/README.md) · [CMake layout](cmake/README.md)
+[C SDK build](https://github.com/NoemaCrypt/libgeo/blob/v0.3.1/README.md) · [CMake layout](cmake/README.md)
 
 ## Run
 
@@ -322,7 +322,7 @@ Apple Silicon, майнер Metal и OpenCL и сборку четырёх па�
 подключаются при наличии соответствующих SDK.
 
 [Подробная настройка платформ и GPU](docs/build-and-run.md) ·
-[Сборка C SDK](libgeo/README.md) · [Устройство CMake](cmake/README.md)
+[Сборка C SDK](https://github.com/NoemaCrypt/libgeo/blob/v0.3.1/README.md) · [Устройство CMake](cmake/README.md)
 
 ## Запуск
 

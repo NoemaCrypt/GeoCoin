@@ -11,6 +11,7 @@ jobs:
   build-and-test:
     env:
       VCPKG_COMMIT: 3855d4d6b52353ee2e2f73044327e59d01a18c84
+      LIBGEO_REF: v0.3.1
     strategy:
       fail-fast: false
       matrix:
@@ -20,6 +21,15 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Checkout standalone libgeo SDK
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: NoemaCrypt/libgeo
+          ref: ${{ env.LIBGEO_REF }}
+          path: libgeo
           submodules: recursive
           persist-credentials: false
 
@@ -113,7 +123,10 @@ jobs:
       - name: Configure libgeo Windows Static Release
         if: runner.os == 'Windows'
         shell: pwsh
-        run: cmake --preset windows-clang-static-release -S libgeo
+        run: >-
+          cmake --preset windows-clang-static-release -S libgeo
+          -D VCPKG_MANIFEST_DIR="${{ github.workspace }}"
+          -D VCPKG_OVERLAY_TRIPLETS="${{ github.workspace }}\scripts\vcpkg-triplets"
 
       - name: Build libgeo Windows Static Release
         if: runner.os == 'Windows'
@@ -122,9 +135,20 @@ jobs:
 
   linux-arm64:
     runs-on: ubuntu-22.04-arm
+    env:
+      LIBGEO_REF: v0.3.1
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Checkout standalone libgeo SDK
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: NoemaCrypt/libgeo
+          ref: ${{ env.LIBGEO_REF }}
+          path: libgeo
           submodules: recursive
           persist-credentials: false
 
@@ -142,9 +166,20 @@ jobs:
   macos-arm64:
     runs-on: macos-26
     timeout-minutes: 150
+    env:
+      LIBGEO_REF: v0.3.1
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Checkout standalone libgeo SDK
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: NoemaCrypt/libgeo
+          ref: ${{ env.LIBGEO_REF }}
+          path: libgeo
           submodules: recursive
           persist-credentials: false
 

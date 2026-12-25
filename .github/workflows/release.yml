@@ -57,6 +57,7 @@ jobs:
     env:
       RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || github.event.inputs.release_tag || format('manual-{0}', github.run_number) }}
       VCPKG_COMMIT: 3855d4d6b52353ee2e2f73044327e59d01a18c84
+      LIBGEO_REF: v0.3.1
     strategy:
       fail-fast: false
       matrix:
@@ -74,6 +75,15 @@ jobs:
           submodules: recursive
           persist-credentials: false
           ref: ${{ needs.resolve-source.outputs.sha }}
+
+      - name: Checkout standalone libgeo SDK
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: NoemaCrypt/libgeo
+          ref: ${{ env.LIBGEO_REF }}
+          path: libgeo
+          submodules: recursive
+          persist-credentials: false
 
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
@@ -239,7 +249,10 @@ jobs:
       - name: Configure libgeo Windows static release
         if: runner.os == 'Windows'
         shell: pwsh
-        run: cmake --preset windows-clang-static-release -S libgeo
+        run: >-
+          cmake --preset windows-clang-static-release -S libgeo
+          -D VCPKG_MANIFEST_DIR="${{ github.workspace }}"
+          -D VCPKG_OVERLAY_TRIPLETS="${{ github.workspace }}\scripts\vcpkg-triplets"
 
       - name: Test Windows release commit
         if: runner.os == 'Windows'
