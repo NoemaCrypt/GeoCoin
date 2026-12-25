@@ -145,10 +145,6 @@ bool MultisigVerifier::verify_multisig_spend(
         // Проверяем multisig_address
         if (commitment->multisig_address.str() != multisig_config.address.str()) {
             GEO_LOG_ERROR("multisig", "Commitment " << i << " is for wrong multisig address");
-            if (SyncDebugEnabled()) {
-                GEO_LOG_DEBUG("multisig", "  Expected: " << multisig_config.address.str());
-                GEO_LOG_DEBUG("multisig", "  Got: " << commitment->multisig_address.str());
-            }
             return false;
         }
 
@@ -166,10 +162,7 @@ bool MultisigVerifier::verify_multisig_spend(
 
         // Проверяем, что подписант является участником
         if (!is_participant(commitment->signer_address, multisig_config)) {
-            GEO_LOG_ERROR(
-                "multisig",
-                "Signer " << commitment->signer_address.str() << " is not a participant"
-            );
+            GEO_LOG_ERROR("multisig", "Signer is not a participant");
             return false;
         }
 
@@ -246,10 +239,6 @@ bool MultisigVerifier::verify_angle_commitment(
 
     if (tx.signer_address.str() != expected_signer.str()) {
         GEO_LOG_ERROR("multisig", "ANGLE_COMMITMENT signer_address mismatch");
-        if (SyncDebugEnabled()) {
-            GEO_LOG_DEBUG("multisig", "  signer_address:  " << tx.signer_address.str());
-            GEO_LOG_DEBUG("multisig", "  expected_signer: " << expected_signer.str());
-        }
         return false;
     }
 
@@ -484,10 +473,6 @@ bool MultisigVerifier::verify_delegation_proof(
         // Проверяем multisig_address (должен быть primary)
         if (commitment->multisig_address.str() != tx.primary_multisig_address.str()) {
             GEO_LOG_ERROR("multisig", "Commitment " << i << " is for wrong multisig address");
-            if (SyncDebugEnabled()) {
-                GEO_LOG_DEBUG("multisig", "  Expected: " << tx.primary_multisig_address.str());
-                GEO_LOG_DEBUG("multisig", "  Got: " << commitment->multisig_address.str());
-            }
             return false;
         }
 
@@ -513,10 +498,7 @@ bool MultisigVerifier::verify_delegation_proof(
         }
 
         if (!is_participant) {
-            GEO_LOG_ERROR(
-                "multisig",
-                "Signer " << commitment->signer_address.str() << " is not a participant of primary multisig"
-            );
+            GEO_LOG_ERROR("multisig", "Signer is not a participant of primary multisig");
             return false;
         }
 
@@ -663,10 +645,6 @@ bool MultisigVerifier::verify_revoke_delegation(
         // Проверяем multisig_address (должен быть primary)
         if (commitment->multisig_address.str() != delegation_proof_tx.primary_multisig_address.str()) {
             GEO_LOG_ERROR("multisig", "Commitment " << i << " is for wrong multisig address");
-            if (SyncDebugEnabled()) {
-                GEO_LOG_DEBUG("multisig", "  Expected: " << delegation_proof_tx.primary_multisig_address.str());
-                GEO_LOG_DEBUG("multisig", "  Got: " << commitment->multisig_address.str());
-            }
             return false;
         }
 
@@ -691,26 +669,20 @@ bool MultisigVerifier::verify_revoke_delegation(
         }
 
         if (!is_participant) {
-            GEO_LOG_ERROR(
-                "multisig",
-                "Signer " << commitment->signer_address.str() << " is not a participant of primary multisig"
-            );
+            GEO_LOG_ERROR("multisig", "Signer is not a participant of primary multisig");
             return false;
         }
 
         // Проверяем уникальность подписанта
         std::string signer_str = commitment->signer_address.str();
         if (signers.count(signer_str) > 0) {
-            GEO_LOG_ERROR("multisig", "Duplicate signer: " << signer_str);
+            GEO_LOG_ERROR("multisig", "Duplicate signer detected");
             return false;
         }
         signers.insert(signer_str);
 
         if (SyncDebugEnabled()) {
-            GEO_LOG_DEBUG(
-                "multisig",
-                "Commitment " << i << " OK (signer: " << commitment->signer_address.str() << ")"
-            );
+            GEO_LOG_DEBUG("multisig", "Commitment " << i << " OK");
         }
     }
 
@@ -856,10 +828,6 @@ bool MultisigVerifier::verify_hierarchical_spend(
         // Проверяем multisig_address (должен быть delegated)
         if (commitment->multisig_address.str() != delegation_proof_tx.delegated_multisig_address.str()) {
             GEO_LOG_ERROR("multisig", "Commitment " << i << " is for wrong multisig address");
-            if (SyncDebugEnabled()) {
-                GEO_LOG_DEBUG("multisig", "  Expected: " << delegation_proof_tx.delegated_multisig_address.str());
-                GEO_LOG_DEBUG("multisig", "  Got: " << commitment->multisig_address.str());
-            }
             return false;
         }
 
@@ -885,10 +853,7 @@ bool MultisigVerifier::verify_hierarchical_spend(
         }
 
         if (!is_participant) {
-            GEO_LOG_ERROR(
-                "multisig",
-                "Signer " << commitment->signer_address.str() << " is not a participant of delegated multisig"
-            );
+            GEO_LOG_ERROR("multisig", "Signer is not a participant of delegated multisig");
             return false;
         }
 
@@ -921,10 +886,6 @@ bool MultisigVerifier::verify_hierarchical_spend(
     // так как MultisigVerifier не имеет доступа к UTXO
     if (SyncDebugEnabled()) {
         GEO_LOG_WARN("multisig", "UTXO ownership check must be done at State level");
-        GEO_LOG_DEBUG(
-            "multisig",
-            "Inputs must be from: " << delegation_proof_tx.primary_multisig_address.str()
-        );
         GEO_LOG_DEBUG("multisig", "This is verified in State::validate_transaction()");
         GEO_LOG_DEBUG("multisig", "HIERARCHICAL_SPEND verification success");
     }

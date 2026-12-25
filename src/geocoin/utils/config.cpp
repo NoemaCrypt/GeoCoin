@@ -60,8 +60,18 @@ std::map<std::string, std::vector<std::string>> read_config_file(const std::stri
         std::string value = line.substr(eq_pos + 1);
 
         // Убираем пробелы
-        key.erase(key.find_last_not_of(" \t") + 1);
-        value.erase(0, value.find_first_not_of(" \t"));
+        const size_t key_end = key.find_last_not_of(" \t");
+        if (key_end == std::string::npos) {
+            key.clear();
+        } else {
+            key.erase(key_end + 1);
+        }
+        const size_t val_start = value.find_first_not_of(" \t");
+        if (val_start == std::string::npos) {
+            value.clear();
+        } else {
+            value.erase(0, val_start);
+        }
 
         if (!key.empty()) {
             config[key].push_back(value);

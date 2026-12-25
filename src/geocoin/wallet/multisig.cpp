@@ -127,6 +127,10 @@ MultisigConfig decode_multisig_address(const AddressString& address) {
 
     // Удаляем префикс
     std::string base58_part = address.substr(4);
+    constexpr size_t kMaxBase58PayloadLen = 35;
+    if (base58_part.empty() || base58_part.size() > kMaxBase58PayloadLen) {
+        throw std::invalid_argument("Invalid multisig address format");
+    }
 
     // Декодируем Base58
     bytes addr_data = crypto::base58_decode(base58_part);

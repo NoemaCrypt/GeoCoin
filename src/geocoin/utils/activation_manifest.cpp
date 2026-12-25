@@ -13,6 +13,58 @@ namespace geocoin::utils {
 namespace {
 using json = nlohmann::json;
 
+constexpr size_t kMaxManifestBytes = 1024u * 1024u;
+constexpr size_t kMaxManifestJsonDepth = 32u;
+
+bool check_manifest_json_depth(const std::string& raw, size_t max_depth = kMaxManifestJsonDepth) noexcept {
+    size_t depth = 0;
+    bool in_string = false;
+    bool escaped = false;
+    bool in_line_comment = false;
+    bool in_block_comment = false;
+    for (size_t i = 0; i < raw.size(); ++i) {
+        const char ch = raw[i];
+        const char next = (i + 1 < raw.size()) ? raw[i + 1] : '\0';
+        if (in_line_comment) {
+            if (ch == '\n') in_line_comment = false;
+            continue;
+        }
+        if (in_block_comment) {
+            if (ch == '*' && next == '/') {
+                in_block_comment = false;
+                ++i;
+            }
+            continue;
+        }
+        if (in_string) {
+            if (escaped) {
+                escaped = false;
+            } else if (ch == '\\') {
+                escaped = true;
+            } else if (ch == '"') {
+                in_string = false;
+            }
+            continue;
+        }
+        if (ch == '/' && next == '/') {
+            in_line_comment = true;
+            ++i;
+        } else if (ch == '/' && next == '*') {
+            in_block_comment = true;
+            ++i;
+        } else if (ch == '"') {
+            in_string = true;
+        } else if (ch == '{' || ch == '[') {
+            if (++depth > max_depth) {
+                return false;
+            }
+        } else if (ch == '}' || ch == ']') {
+            if (depth > 0) --depth;
+        }
+    }
+    return true;
+}
+
 FeatureActivation parse_feature(const json& features, const char* key, bool default_enabled) {
     FeatureActivation result;
     result.enabled = default_enabled;
@@ -185,7 +237,26 @@ ActivationManifest read_activation_manifest(const std::string& path) {
         throw std::runtime_error("Activation manifest not found: " + path);
     }
 
-    json root = json::parse(in, nullptr, true, true);
+    std::string raw;
+    raw.reserve(4096);
+    char chunk[4096];
+    while (in) {
+        in.read(chunk, sizeof(chunk));
+        const std::streamsize got = in.gcount();
+        if (got <= 0) break;
+        if (static_cast<size_t>(got) > kMaxManifestBytes - raw.size()) {
+            throw std::runtime_error("Activation manifest exceeds maximum allowed size: " + path);
+        }
+        raw.append(chunk, static_cast<size_t>(got));
+    }
+    if (in.bad()) {
+        throw std::runtime_error("I/O error while reading activation manifest: " + path);
+    }
+    if (!check_manifest_json_depth(raw)) {
+        throw std::runtime_error("Activation manifest JSON nesting depth exceeds limit: " + path);
+    }
+
+    json root = json::parse(raw, nullptr, true, true);
 
     ActivationManifest manifest = ActivationManifest::production_defaults(root.value("network", "degree"));
     manifest.manifest_version = root.value("manifest_version", 1);
