@@ -215,6 +215,15 @@ jobs:
           submodules: recursive
           persist-credentials: false
 
+      - name: Checkout standalone libgeo SDK
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: NoemaCrypt/libgeo
+          ref: ${{ env.LIBGEO_REF }}
+          path: libgeo
+          submodules: recursive
+          persist-credentials: false
+
       - name: Bootstrap Ubuntu dependencies
         shell: bash
         run: |
