@@ -73,7 +73,7 @@ jobs:
         run: python scripts/check_geo_fingerprints.py --binary out/build/geography-ci/test_geodesy --platform '${{ matrix.platform }}' --output 'fingerprints/${{ matrix.platform }}.json'
       - name: Export Windows fingerprint
         if: runner.os == 'Windows'
-        run: python scripts/check_geo_fingerprints.py --binary out/build/windows-clang-static-release/Release/test_geodesy.exe --platform '${{ matrix.platform }}' --output 'fingerprints/${{ matrix.platform }}.json'
+        run: python scripts/check_geo_fingerprints.py --binary out/build/windows-clang-static-release/test_geodesy.exe --platform '${{ matrix.platform }}' --output 'fingerprints/${{ matrix.platform }}.json'
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: geography-${{ matrix.platform }}

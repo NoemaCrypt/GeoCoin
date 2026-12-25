@@ -957,7 +957,6 @@ void GeoCoinGUI::updateStatusBarLayout()
 
 void GeoCoinGUI::updateMiningStatusText()
 {
-#ifdef GEOCOIN_NATIVE_MACOS
     QString text;
     if (width() < 900) {
         const double cpu = statusCpuMiningEnabled ? statusCpuHashrate : 0.0;
@@ -969,21 +968,12 @@ void GeoCoinGUI::updateMiningStatusText()
     }
     // The status bar shares one row with connections, blocks, sync bar and the
     // theme toggle. Elide at the width the label actually owns so the rate row
-    // never clips at the narrow (640px) end of the responsive sweep.
+    // never clips at the narrow (640px) end of the responsive sweep or on wider
+    // platform fallback fonts.
     const int available = labelHashrateStatus->contentsRect().width();
     if (available > 0)
         text = labelHashrateStatus->fontMetrics().elidedText(text, Qt::ElideMiddle, available);
     labelHashrateStatus->setText(text);
-#else
-    if (width() < 900) {
-        const double cpu = statusCpuMiningEnabled ? statusCpuHashrate : 0.0;
-        const double gpu = statusGpuMiningEnabled ? statusGpuHashrate : 0.0;
-        labelHashrateStatus->setText(QStringLiteral("T %1  CPU %2  GPU %3")
-            .arg(GUIUtil::formatHashrate(cpu + gpu), GUIUtil::formatHashrate(cpu), GUIUtil::formatHashrate(gpu)));
-    } else {
-        labelHashrateStatus->setText(statusMiningText_);
-    }
-#endif
 }
 
 bool GeoCoinGUI::eventFilter(QObject *watched, QEvent *event)
