@@ -13,16 +13,18 @@
 #include <thread>
 #if defined(_WIN32)
 #include <windows.h>
-#elif defined(__linux__)
+#else
+#include <sys/stat.h>
+#if defined(__linux__)
 #include <cerrno>
 #include <fcntl.h>
-#include <sys/stat.h>
 #include <sys/syscall.h>
 static std::atomic<bool> fail_rename{false};
 extern "C" int rename(const char* from, const char* to) noexcept {
     if (fail_rename.load()) { errno = EIO; return -1; }
     return static_cast<int>(::syscall(SYS_renameat, AT_FDCWD, from, AT_FDCWD, to));
 }
+#endif
 #endif
 
 namespace {

@@ -63,7 +63,7 @@ void check(bool passed, const char* message) {
     ++checks;
     if (!passed) throw std::runtime_error(message);
 }
-void near(double actual, double expected, const char* message) {
+void assert_near(double actual, double expected, const char* message) {
     check(std::abs(actual - expected) < 1e-12, message);
 }
 struct Scratch {
@@ -147,8 +147,8 @@ void coordinate_contract() {
     check(std::string(geography::kGeoJsonCrs) == "OGC:CRS84", "GeoJSON uses CRS84 order");
     check(geography::Wgs84Point{0, 100'000'000'000}.geojson_position() == std::array<double, 2>{100, 0},
           "GeoJSON point is longitude then latitude");
-    near(geography::Wgs84Point{-33'868'800'000, 151'209'300'000}.latitude_degrees(), -33.8688, "signed latitude");
-    near(geography::Wgs84Point{1, -1}.longitude_degrees(), -1e-9, "nanodegree storage precision");
+    assert_near(geography::Wgs84Point{-33'868'800'000, 151'209'300'000}.latitude_degrees(), -33.8688, "signed latitude");
+    assert_near(geography::Wgs84Point{1, -1}.longitude_degrees(), -1e-9, "nanodegree storage precision");
     for (const auto p : std::array<geography::Wgs84Point, 4>{{{-90'000'000'000, -180'000'000'000},
              {90'000'000'000, 180'000'000'000}, {0, -180'000'000'000}, {0, 180'000'000'000}}})
         check(p.is_valid(), "poles and both dateline representations are valid");
@@ -174,8 +174,8 @@ void coordinate_contract() {
     }
     const auto exact = rpc::geo_tag_to_json(genesis.geo_tag, genesis);
     check(exact["status"] == "exact" && exact["integer_unit"] == "nanodegree", "explicit integer contract");
-    near(exact["point"]["coordinates"][0], 8.897278, "genesis longitude first");
-    near(exact["point"]["coordinates"][1], 48.851583, "genesis latitude second");
+    assert_near(exact["point"]["coordinates"][0], 8.897278, "genesis longitude first");
+    assert_near(exact["point"]["coordinates"][1], 48.851583, "genesis latitude second");
     check(json::parse(exact.dump())["latitude_ndeg"] == genesis.lat_ndeg, "JSON preserves full integer precision");
     check(rpc::geo_tag_to_json(genesis.geo_tag)["status"] == "exact", "cell centre is defined without chain context");
     check(rpc::geo_tag_to_json(uint64_t{1800} << 32)["status"] == "invalid_tag", "invalid tag is diagnosed");
