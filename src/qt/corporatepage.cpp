@@ -224,6 +224,13 @@ void CorporatePage::setupUi()
     }
     for (QFormLayout* form : roleStack_->findChildren<QFormLayout*>()) {
         form->setRowWrapPolicy(QFormLayout::WrapLongRows);
+        for (int row = 0; row < form->rowCount(); ++row) {
+            if (QLayoutItem* item = form->itemAt(row, QFormLayout::LabelRole)) {
+                if (auto* label = qobject_cast<QLabel*>(item->widget())) {
+                    label->setWordWrap(false);
+                }
+            }
+        }
     }
 
     rootLayout->addWidget(roleStack_, 1);
