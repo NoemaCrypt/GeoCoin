@@ -60,4 +60,4 @@
 
 - Возможности блокчейна (RU): `BLOCKCHAIN_CAPABILITIES_RU.md`
 - DAA и границы PoW-модели безопасности: `BLOCKCHAIN_CAPABILITIES_RU.md`
-- SDK (`libgeo`): `../../libgeo/README.md`
+- SDK (`libgeo`): [`NoemaCrypt/libgeo` (`v0.3.1`)](https://github.com/NoemaCrypt/libgeo/blob/v0.3.1/README.md)

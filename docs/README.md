@@ -40,5 +40,5 @@ This folder contains build and run instructions, operational runbooks, and techn
 
 ## Subprojects
 
-- C SDK (`libgeo`): [README](../libgeo/README.md)
+- C SDK (`libgeo`): [README](https://github.com/NoemaCrypt/libgeo/blob/v0.3.1/README.md)
 - Qt wallet guide: `../src/qt/NFT_CREATE_GUIDE.md`
