@@ -36,38 +36,38 @@ void check(bool value, const char* message) {
     ++checks;
     if (!value) throw std::runtime_error(message);
 }
-void near(double actual, double expected, double tolerance, const char* message) {
+void assert_near(double actual, double expected, double tolerance, const char* message) {
     if (!std::isfinite(actual) || std::abs(actual - expected) > tolerance)
         std::cerr << message << ": " << actual << " vs " << expected << '\n';
     check(std::isfinite(actual) && std::abs(actual - expected) <= tolerance, message);
 }
 void distances() {
-    near(*g::geodesic_distance_m(p(0,0), p(0,1)), 111319.49079327357, 1e-7, "equatorial degree");
-    near(*g::geodesic_distance_m(p(0,0), p(1,0)), 110574.38855779878, 1e-7, "meridional degree");
-    near(*g::geodesic_distance_m(p(0,179.9), p(0,-179.9)), 22263.898158654716, 1e-7, "dateline shortest path");
-    near(*g::geodesic_distance_m(p(-41.32,174.81), p(40.96,-5.5)), 19959679.26735382, 1e-6, "nearly antipodal inverse");
-    near(*g::geodesic_distance_m(p(90,123), p(-90,-70)), 20003931.458625447, 1e-6, "pole to pole");
-    near(*g::geodesic_distance_m(p(90,0), p(90,170)), 0, 1e-9, "pole longitude alias");
-    near(*g::geodesic_distance_m(p(12,180), p(12,-180)), 0, 1e-9, "dateline alias");
+    assert_near(*g::geodesic_distance_m(p(0,0), p(0,1)), 111319.49079327357, 1e-7, "equatorial degree");
+    assert_near(*g::geodesic_distance_m(p(0,0), p(1,0)), 110574.38855779878, 1e-7, "meridional degree");
+    assert_near(*g::geodesic_distance_m(p(0,179.9), p(0,-179.9)), 22263.898158654716, 1e-7, "dateline shortest path");
+    assert_near(*g::geodesic_distance_m(p(-41.32,174.81), p(40.96,-5.5)), 19959679.26735382, 1e-6, "nearly antipodal inverse");
+    assert_near(*g::geodesic_distance_m(p(90,123), p(-90,-70)), 20003931.458625447, 1e-6, "pole to pole");
+    assert_near(*g::geodesic_distance_m(p(90,0), p(90,170)), 0, 1e-9, "pole longitude alias");
+    assert_near(*g::geodesic_distance_m(p(12,180), p(12,-180)), 0, 1e-9, "dateline alias");
     check(!g::geodesic_distance_m({90'000'000'001LL,0}, p(0,0)), "latitude range in int64 nanodegrees");
     check(!g::geodesic_distance_m(p(0,0), {0,std::numeric_limits<int64_t>::max()}), "longitude range");
     const auto east = *g::geodesic_destination(p(0,0),90,111319.49079327357);
     check(east == p(0,1), "direct inverse roundtrip");
     check(*g::geodesic_destination(p(0,179.9),90,22263.898158654716) == p(0,-179.9), "direct dateline");
     const auto from_pole = *g::geodesic_destination(p(90,170),135,1000);
-    near(*g::geodesic_distance_m(p(90,170),from_pole),1000,0.00006,"nanodegree direct pole precision");
+    assert_near(*g::geodesic_distance_m(p(90,170),from_pole),1000,0.00006,"nanodegree direct pole precision");
     check(!g::geodesic_destination(p(0,0),90,-1), "negative direct distance");
     const g::PreparedGeometry land(square(0,0));
     const auto query = p(-0.00009,0.05);
-    near(*land.distance_m(query),9.95168482394,0.00001,"distance to middle of long equatorial boundary");
+    assert_near(*land.distance_m(query),9.95168482394,0.00001,"distance to middle of long equatorial boundary");
     check(*land.distance_m(query,20) <= 20,"radius query finds edge far from vertices");
     const auto vertex = p(0,0);
-    near(*land.distance_m(vertex),0,0,"distance on boundary");
+    assert_near(*land.distance_m(vertex),0,0,"distance on boundary");
 }
 void metrics_and_canonicalization() {
     Geometry triangle = shape({p(2,1),p(1,2),p(3,3)});
     const auto original = *g::measure_geometry(triangle);
-    near(original.area_sqm(),18454562325.45119,0.001,"upstream GeographicLib area vector");
+    assert_near(original.area_sqm(),18454562325.45119,0.001,"upstream GeographicLib area vector");
     auto rotated = triangle;
     auto& ring = rotated.polygons[0].exterior;
     std::rotate(ring.begin(),ring.begin()+1,ring.end());
@@ -94,7 +94,7 @@ void metrics_and_canonicalization() {
     check(g::area_square_centimetres(fine).value() > 0,"sub-square-metre official area unit");
     Geometry seam=shape({p(-1,179.9),p(-1,-179.9),p(1,-179.9),p(1,179.9)});
     auto centred=shape({p(-1,-0.1),p(-1,0.1),p(1,0.1),p(1,-0.1)});
-    near(g::measure_geometry(seam)->area_sqm(),g::measure_geometry(centred)->area_sqm(),0.01,"longitude-invariant area");
+    assert_near(g::measure_geometry(seam)->area_sqm(),g::measure_geometry(centred)->area_sqm(),0.01,"longitude-invariant area");
     auto aliases=shape({p(0,180),p(0,-179.9),p(0.1,-179.9),p(0.1,-180)});
     auto normalized=aliases;normalized.polygons[0].exterior[0].lon_ndeg=-180'000'000'000LL;
     check(g::canonicalize_geometry(aliases)==g::canonicalize_geometry(normalized),"dateline alias canonicalization");
@@ -639,7 +639,7 @@ void wave6_geojson_polar_and_limits() {
     check(prep_rt_np.locate(p(89.7, 60)) == g::PointLocation::inside &&
           prep_rt_np.locate(p(89.7, -60)) == g::PointLocation::outside,
           "F-NFT-03 North Pole wedge roundtrip preserves interior");
-    near(g::measure_geometry(rt_np)->area_sqm(), g::measure_geometry(np_wedge)->area_sqm(),
+    assert_near(g::measure_geometry(rt_np)->area_sqm(), g::measure_geometry(np_wedge)->area_sqm(),
          g::measure_geometry(np_wedge)->area_sqm() * 0.01,
          "F-NFT-03 North Pole wedge roundtrip preserves area");
 
@@ -747,7 +747,7 @@ void wave6_geojson_polar_and_limits() {
     check(prep_rt_cap.locate(p(90, 0)) == g::PointLocation::inside &&
           prep_rt_cap.locate(p(-90, 0)) == g::PointLocation::outside,
           "F-NFT-04 RFC 7946 antimeridian-pole bridge roundtrips with North Pole inside");
-    near(g::measure_geometry(rt_cap)->area_sqm(), g::measure_geometry(cap_antimeridian)->area_sqm(),
+    assert_near(g::measure_geometry(rt_cap)->area_sqm(), g::measure_geometry(cap_antimeridian)->area_sqm(),
          g::measure_geometry(cap_antimeridian)->area_sqm() * 0.01,
          "F-NFT-04 RFC 7946 polar cap roundtrip preserves area");
 

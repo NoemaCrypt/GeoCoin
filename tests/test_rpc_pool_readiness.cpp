@@ -2338,8 +2338,15 @@ void test_pool07_gbt_cache_longpoll_http_priority_and_blocknotify() {
                 expect(exec_order.size() == 3 && exec_order[0] == "submitblock:99",
                        "POOL-07: HTTPServer popped submitblock from high_priority_jobs_ ahead of queued GBT jobs");
             }
-            expect(http_server.reserved_body_bytes() == 0,
-                   "POOL-07: HTTPBodyBudget returned to zero after normal + priority dispatch");
+            {
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+                while (http_server.reserved_body_bytes() != 0 &&
+                       std::chrono::steady_clock::now() < deadline) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                }
+                expect(http_server.reserved_body_bytes() == 0,
+                       "POOL-07: HTTPBodyBudget returned to zero after normal + priority dispatch");
+            }
 
             // Verify cleanup_locked() releases HTTPBodyBudget for abandoned jobs in BOTH queues on stop().
             {

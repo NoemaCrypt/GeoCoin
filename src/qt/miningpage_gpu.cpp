@@ -1117,7 +1117,9 @@ bool MiningPage::runProcessLifecycleChecks(const QString& fixture, QString* erro
                                QStringLiteral("--rpc-stop-failure")}) {
         // Exercise the actual listener's owning lifetime, not just the child fixture.
         gpuRpcServer = std::make_unique<geocoin::rpc::RPCServer>(geocoin::rpc::RPCCommandProfile::MINING_ONLY);
-        if (!gpuRpcServer->start("127.0.0.1", 0, "diagnostic-admin", "synthetic-diagnostic-password")) {
+        if (!gpuRpcServer->start("127.0.0.1", 0,
+                                 "diagnostic-admin", "synthetic-diagnostic-password",
+                                 "diagnostic-miner", "synthetic-miner-password")) {
             gpuRpcServer.reset();
             if (error) *error = QStringLiteral("Cannot start isolated loopback RPC fixture");
             return false;

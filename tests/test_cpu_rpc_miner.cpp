@@ -473,7 +473,9 @@ int main() {
                 {"headers > 64 KiB", "HTTP/1.1 200 OK\r\nX-Pad: " + std::string(70000, 'a') + "\r\n\r\n"},
                 {"trailers > 64 KiB", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-T: " + std::string(70000, 't') + "\r\n\r\n"},
             };
-            for (const auto& [label, payload] : bad_responses) {
+            for (const auto& entry : bad_responses) {
+                const std::string& label = entry.first;
+                const std::string& payload = entry.second;
                 OneShotServer srv;
                 if (!srv.start(AF_INET, [&, payload](int fd, std::string&, std::atomic<bool>&) {
                     send_all(fd, payload);
