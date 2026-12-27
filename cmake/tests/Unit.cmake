@@ -517,7 +517,8 @@ if(BUILD_QT_GUI)
         src/qt/corporatepage_history.cpp
     )
     set_target_properties(test_gui_contract PROPERTIES AUTOMOC ON AUTOUIC ON AUTORCC ON)
-    target_compile_definitions(test_gui_contract PRIVATE GEOCOIN_ENABLE_GUI_TEST_HOOKS=1)
+    target_compile_definitions(test_gui_contract PRIVATE
+        GEOCOIN_ENABLE_GUI_TEST_HOOKS=1 GEOCOIN_ENABLE_CHAINSTATE_TEST_ACCESS)
     target_include_directories(test_gui_contract PRIVATE src/qt "${CMAKE_CURRENT_SOURCE_DIR}/include")
     target_link_libraries(
         test_gui_contract
@@ -581,9 +582,13 @@ if(BUILD_QT_GUI)
     target_include_directories(test_gui_wallet_lifecycle PRIVATE src/qt "${CMAKE_CURRENT_SOURCE_DIR}/include")
     target_link_libraries(test_gui_wallet_lifecycle PRIVATE ${_gui_lifecycle_libraries})
     geocoin_stage_runtime_dependencies(test_gui_wallet_lifecycle)
+    if(UNIX AND NOT GEOCOIN_MACOS_ARM64 AND XVFB_RUN_EXECUTABLE)
+        set(_gui_lifecycle_display ${XVFB_RUN_EXECUTABLE} -a ${CMAKE_COMMAND} -E env QT_QPA_PLATFORM=xcb)
+    else()
+        set(_gui_lifecycle_display ${CMAKE_COMMAND} -E env QT_QPA_PLATFORM=offscreen)
+    endif()
     add_test(NAME test_gui_wallet_lifecycle
-        COMMAND ${CMAKE_COMMAND} -E env
-            "QT_QPA_PLATFORM=offscreen"
+        COMMAND ${_gui_lifecycle_display}
             "GEOCOIN_TEST_GPU_MINER=$<TARGET_FILE:test_gpu_miner_runtime>"
             "GEOCOIN_TEST_LOADNET_MANIFEST=${CMAKE_CURRENT_SOURCE_DIR}/config/activation-manifest.testing-loadnet.json"
             $<TARGET_FILE:test_gui_wallet_lifecycle>

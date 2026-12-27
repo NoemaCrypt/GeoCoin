@@ -296,6 +296,9 @@ public:
     bool has_block(const Hash256& block_hash) const;
     bool is_block_body_pruned(Height height) const;
 
+    // First height outside the contiguous prefix removed by body pruning.
+    Height block_body_prune_next_height() const;
+
     /**
      * @brief Получить лучший блок (с максимальной высотой)
      *
@@ -555,7 +558,6 @@ private:
     bool db_put(const std::string& key, const std::string& value, bool sync);
     bool db_delete(const std::string& key, bool sync);
     bool db_write_batch(std::vector<KVWrite> writes, bool sync);
-    Height block_body_prune_next_height() const;
     bool prune_witness_at_height_impl(Height height, bool advance_progress);
 
     /**

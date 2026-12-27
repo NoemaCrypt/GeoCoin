@@ -73,28 +73,6 @@ static bool isNullHash(const geocoin::Hash256& h) {
     return true;
 }
 
-static QString resolveImageUriToLocalPath(const QString& imageUri, const QString& dataDir) {
-    const QString uri = imageUri.trimmed();
-    if (uri.startsWith(QStringLiteral("local://"), Qt::CaseInsensitive)) {
-        if (dataDir.isEmpty()) {
-            return QString();
-        }
-        QString rel = uri.mid(QStringLiteral("local://").size());
-        while (rel.startsWith('/')) {
-            rel.remove(0, 1);
-        }
-        const QString cleaned = QDir::cleanPath(rel);
-        if (cleaned.startsWith("..")) {
-            return QString();
-        }
-        return QDir(dataDir).filePath(cleaned);
-    }
-    if (uri.startsWith(QStringLiteral("file://"), Qt::CaseInsensitive)) {
-        return QUrl(uri).toLocalFile();
-    }
-    return QString();
-}
-
 static bool createStampedCopy(const QString& srcPath, const QString& dstPath, const QString& stampText, const QString& qrData) {
     QImage img(srcPath);
     if (img.isNull()) {

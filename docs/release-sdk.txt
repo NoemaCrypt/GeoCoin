@@ -1,7 +1,8 @@
 GeoCoin C SDK — libgeo
 
 include/libgeo/libgeo.h — публичный заголовок C API / public C API header.
-Linux: lib/libgeo.so — shared library.
+Linux links against lib/libgeo.so and loads lib/libgeo.so.1 at runtime.
+В Linux для компоновки нужен lib/libgeo.so, а для запуска — lib/libgeo.so.1.
 Windows: lib/geo.lib — библиотека для линковки; также требуется bin/geo.dll и поставляемые с ним runtime-библиотеки.
 Windows: link against lib/geo.lib. Also deploy bin/geo.dll
 and its bundled runtime libraries.

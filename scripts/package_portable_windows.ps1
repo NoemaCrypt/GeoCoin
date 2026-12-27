@@ -247,15 +247,17 @@ if ([string]::IsNullOrWhiteSpace($GeoBuildDir)) {
     }
 }
 
+$sdkSource = & $python (Join-Path $root "scripts/prepare_libgeo.py") --path-only
+if ($LASTEXITCODE -ne 0) { throw "Unable to locate libgeo sources" }
 if ([string]::IsNullOrWhiteSpace($LibGeoBuildDir)) {
     $LibGeoBuildDir = if ($staticRelease) {
         Resolve-ExistingPath @(
-            (Join-Path $root "libgeo\out\build\windows-clang-static-release")
+            (Join-Path $sdkSource "out\build\windows-clang-static-release")
         )
     } else {
         Resolve-ExistingPath @(
-            (Join-Path $root "libgeo\out\build\windows-clang-release"),
-            (Join-Path $root "libgeo\out\build\windows-release")
+            (Join-Path $sdkSource "out\build\windows-clang-release"),
+            (Join-Path $sdkSource "out\build\windows-release")
         )
     }
 }
@@ -299,12 +301,13 @@ if ($BundleProfile -ne "sdk" -and !(Test-Path (Join-Path $GeoBuildDir "geocoin-n
 if ($BundleProfile -eq "sdk" -and !(Test-Path (Join-Path $LibGeoBuildDir "geo.lib"))) {
     $preset = if ($staticRelease) { "windows-clang-static-release" } else { "windows-clang-release" }
     $buildDir = if ($staticRelease) {
-        Join-Path $root "libgeo\out\build\windows-clang-static-release"
+        Join-Path $sdkSource "out\build\windows-clang-static-release"
     } else {
-        Join-Path $root "libgeo\out\build\windows-clang-release"
+        Join-Path $sdkSource "out\build\windows-clang-release"
     }
     Write-Host "[portable-windows] libgeo build not found, building preset $preset..."
-    Invoke-NativeChecked "cmake" @("--preset", $preset, "-S", (Join-Path $root "libgeo"))
+    Invoke-NativeChecked $python @((Join-Path $root "scripts/prepare_libgeo.py"))
+    Invoke-NativeChecked "cmake" @("--preset", $preset, "-S", $sdkSource)
     Invoke-NativeChecked "cmake" @("--build", $buildDir, "--config", "Release", "--parallel")
     $LibGeoBuildDir = Resolve-BinaryDirectory $buildDir "geo.lib"
 }

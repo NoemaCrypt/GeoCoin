@@ -51,6 +51,10 @@ After cloning, fetch the pinned dependencies: `liboqs` and GeographicLib 2.3.0:
 git submodule update --init --recursive
 ```
 
+For the standalone C SDK or a release bundle, run `python3 scripts/prepare_libgeo.py`
+(`python` on Windows). It verifies libgeo v0.3.1 and prints its source directory.
+The node, wallet and bundle unit tests can run without an SDK checkout.
+
 ### Linux
 
 Supported:
@@ -276,6 +280,10 @@ Qt-кошелёк, майнеры, инструменты обслуживани
 ```bash
 git submodule update --init --recursive
 ```
+
+Для сборки отдельного C SDK и выпуска пакетов выполните `python3 scripts/prepare_libgeo.py`
+(`python` в Windows). Скрипт проверит ревизию libgeo v0.3.1 и выведет каталог исходников.
+Для сборки узла, кошелька и модульных тестов упаковщика внешний SDK не требуется.
 
 ### Linux
 

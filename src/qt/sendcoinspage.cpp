@@ -7,6 +7,7 @@
 #include "walletmodel.h"
 #include "guiutil.h"
 #include "geocoin/types.hpp"
+#include "geocoin/wallet/wallet.hpp"
 #include "geocoin/crypto/addresses.hpp"
 #include "geocoin/consensus/consensus.hpp"
 
@@ -217,6 +218,17 @@ void SendCoinsPage::showStyledMessageBox(int icon, const QString &title, const Q
     GUIUtil::showStyledMessageBox(this, static_cast<QMessageBox::Icon>(icon), title, text);
 }
 
+QString SendCoinsPage::confirmationText(const geocoin::wallet::PaymentPreview& payment)
+{
+    return tr("Are you sure you want to send?\n\n"
+              "Amount: %1 GC\n"
+              "Fee: %2 GC\n"
+              "Total: %3 GC\n\n"
+              "To: %4")
+        .arg(GUIUtil::formatAmount(payment.amount), GUIUtil::formatAmount(payment.actual_fee),
+             GUIUtil::formatAmount(payment.total()), QString::fromStdString(payment.recipient.str()));
+}
+
 void SendCoinsPage::sendClicked()
 {
     if (!walletModel || !walletModel->isWalletLoaded()) {
@@ -269,50 +281,39 @@ void SendCoinsPage::sendClicked()
         return;
     }
 
-    const qint64 requiredFee = walletModel->estimateFee(amount);
-    if (requiredFee <= 0 || fee < requiredFee) {
-        showStyledMessageBox(
-            2,
-            tr("Send Coins"),
-            tr("Fee is below the current relay minimum. Enter at least %1 GC.")
-                .arg(GUIUtil::formatAmount(
-                    qMax(requiredFee, walletModel->standardRelayFee())))
-        );
-        feeEdit->setFocus();
-        return;
-    }
-
     qint64 total = 0;
     if (!GUIUtil::addAmounts(amount, fee, total)) {
         showStyledMessageBox(2, tr("Send Coins"), tr("Amount plus fee is too large."));
         return;
     }
 
-    // Check balance
-    if (total > walletModel->getBalance()) {
+    geocoin::wallet::PaymentPreview payment;
+    const auto previewStatus = walletModel->previewPayment(address, amount, fee, payment);
+    if (previewStatus == WalletModel::FeeBelowMinimum) {
+        showStyledMessageBox(2, tr("Send Coins"),
+            tr("Fee is below the current relay minimum. Enter at least %1 GC.")
+                .arg(GUIUtil::formatAmount(payment.minimum_fee)));
+        feeEdit->setFocus();
+        return;
+    }
+    if (previewStatus == WalletModel::AmountWithFeeExceedsBalance) {
         showStyledMessageBox(2, tr("Send Coins"),
             tr("Insufficient balance. You need %1 GC (including fee) but only have %2 GC available.")
-                .arg(GUIUtil::formatAmount(total))
+                .arg(GUIUtil::formatAmount(payment.inputs.empty() ? total : payment.total()))
                 .arg(GUIUtil::formatAmount(walletModel->getBalance())));
         return;
     }
-
-    // Confirm transaction
-    QString confirmMsg = tr("Are you sure you want to send?\n\n"
-                           "Amount: %1 GC\n"
-                           "Fee: %2 GC\n"
-                           "Total: %3 GC\n\n"
-                           "To: %4")
-        .arg(GUIUtil::formatAmount(amount))
-        .arg(GUIUtil::formatAmount(fee))
-        .arg(GUIUtil::formatAmount(total))
-        .arg(address);
+    if (previewStatus != WalletModel::OK) {
+        showStyledMessageBox(2, tr("Send Coins"), previewStatus == WalletModel::InvalidAmount
+            ? tr("Invalid amount.") : tr("Transaction creation failed"));
+        return;
+    }
 
     if (GUIUtil::showStyledMessageBox(
             this,
             QMessageBox::Question,
             tr("Confirm Send"),
-            confirmMsg,
+            confirmationText(payment),
             QMessageBox::Yes | QMessageBox::No,
             QMessageBox::No
         ) != QMessageBox::Yes) {
@@ -339,23 +340,21 @@ void SendCoinsPage::sendClicked()
         if (password.isEmpty()) {
             return;
         }
-
-        // Verify password
-        if (!walletModel->verifyPassword(password)) {
-            showStyledMessageBox(3, tr("Send Coins"),
-                tr("Incorrect password. Transaction cancelled."));
-            return;
-        }
     }
 
-    // Send transaction
-    WalletModel::StatusCode status = walletModel->sendCoins(address, amount, fee, password);
+    WalletModel::StatusCode status = walletModel->sendCoins(payment, password);
     GUIUtil::cleanseQString(password);
 
     if (status == WalletModel::OK) {
         showStyledMessageBox(1, tr("Send Coins"),
             tr("Transaction sent successfully!"));
         clearClicked();
+    } else if (status == WalletModel::PaymentRequestExpired) {
+        updateFeeSuggestion();
+        showStyledMessageBox(2, tr("Send Coins"),
+            tr("The payment inputs or fee changed. Review the payment and confirm again."));
+    } else if (status == WalletModel::IncorrectPassword) {
+        showStyledMessageBox(3, tr("Send Coins"), tr("Incorrect password. Transaction cancelled."));
     } else if (status == WalletModel::WalletSaveFailed) {
         showStyledMessageBox(3, tr("Transaction Sent — Wallet Save Failed"),
             tr("The transaction was already broadcast, but the wallet file was not saved. "

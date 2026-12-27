@@ -1,4 +1,5 @@
 #include "nftpage_internal.h"
+#include "geocoin/consensus/chainparams.hpp"
 #include "geocoin/nft/geodesy.hpp"
 
 NFTPage::NFTPage(QWidget *parent) :
@@ -23,6 +24,10 @@ NFTPage::NFTPage(QWidget *parent) :
 }
 
 NFTPage::~NFTPage() = default;
+
+QString NFTPage::certificateNetwork() {
+    return QString::fromStdString(geocoin::consensus::Params().network_id());
+}
 
 void NFTPage::transferNftClicked() {
     if (!walletModel || !walletModel->isWalletLoaded()) {
@@ -504,7 +509,7 @@ void NFTPage::refresh() {
                     fields.insert(QStringLiteral("block_id"), QString::number(wtx.block_height));
                     const QString geoTagStr = QString::number(static_cast<qulonglong>(block.header.geo_tag));
                     fields.insert(QStringLiteral("blockchain_por"), hashToHex(block.get_hash()) + QStringLiteral(" | geo_tag=") + geoTagStr);
-                    fields.insert(QStringLiteral("network"), QStringLiteral("MAINNET"));
+                    fields.insert(QStringLiteral("network"), certificateNetwork());
                     fields.insert(QStringLiteral("timestamp"), issueDate);
                     fields.insert(QStringLiteral("doc_hash_proof"), ownershipHash);
 

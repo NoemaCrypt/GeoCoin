@@ -356,7 +356,7 @@ def mine_blocks(args, node: dict, address: str, blocks: int) -> None:
 
 
 def submit_active_block_range(source: dict, target: dict, first_height: int,
-                              last_height: int) -> None:
+                              last_height: int, *, competing_branch: bool = False) -> None:
     for height in range(first_height, last_height + 1):
         source_hash = node_rpc(source, "getblockhash", [height])
         target_height = int(node_rpc(target, "getblockcount"))
@@ -368,6 +368,11 @@ def submit_active_block_range(source: dict, target: dict, first_height: int,
                 pass
         raw_block = node_rpc(source, "getblockbyheight", [height, False])
         result = node_miner_rpc(target, "submitblock", [raw_block])
+        # At equal work the competing block can be stored but still inactive.
+        # Only its successor can establish the winning tip (POOL-13).
+        if competing_branch and height < last_height and result in (
+                "inconclusive", "duplicate-inconclusive"):
+            continue
         if result is not None:
             target_height = int(node_rpc(target, "getblockcount"))
             active_matches = (
@@ -1073,9 +1078,9 @@ def main() -> int:
         # normal block-validation/reorg path.
         mine_blocks(args, node3, mining_address, 1)
         submit_active_block_range(
-            node3, node1, fork_base_height + 1, fork_base_height + 2)
+            node3, node1, fork_base_height + 1, fork_base_height + 2, competing_branch=True)
         submit_active_block_range(
-            node3, node2, fork_base_height + 1, fork_base_height + 2)
+            node3, node2, fork_base_height + 1, fork_base_height + 2, competing_branch=True)
         wait_for_matching_tip([node1, node2, node3], fork_base_height + 2, args.timeout)
         expect_rpc_error(node1, "getrawtransaction", [checkpoint_a_txid, 1], "не найдена")
         check(node_rpc(node1, "getrawtransaction", [checkpoint_b_txid, 1])["txid"] == checkpoint_b_txid,
@@ -1085,7 +1090,7 @@ def main() -> int:
         stop_node(node3)
         restart_pair(args, root, node1, node2)
         expect_rpc_error(node2, "getrawtransaction", [checkpoint_a_txid, 1], "не найдена")
-        record_coverage(coverage, "real fork/reorg preserves hidden orphan evidence for slash")
+        record_coverage(coverage, "real fork/reorg removes checkpoint A from the active chain")
 
         acc_decommission_request = {
             "sidechain_id": acc_id,
@@ -1128,10 +1133,18 @@ def main() -> int:
               "slash did not preserve fraud ref A")
         check(slash_created["fraud_checkpoint_b"] == checkpoint_b_txid,
               "slash did not preserve fraud ref B")
-        submit_and_confirm(
-            args, node1, [node2], mining_address, slash_tx["tx_hex"],
-            "slash during challenge period", confirmed_txids)
-        record_coverage(coverage, "orphan-vs-canonical equivocation SLASH during decommission")
+        # Relay requires both checkpoint references on the active chain, even
+        # when a peer still has orphan A in its historical transaction store.
+        for node in (node1, node2):
+            result = assert_preflight_rejected(node, slash_tx["tx_hex"], "orphan SLASH")
+            check(result.get("verified") is True and result.get("valid") is False
+                  and result.get("reject_reason") == "chainstate validation failed",
+                  f"{node['name']} unexpected orphan SLASH rejection: {result}")
+            expect_rpc_error(node, "sendrawtransaction", [slash_tx["tx_hex"]],
+                             "Валидация транзакции не прошла")
+            check(result["txid"] not in node_rpc(node, "getrawmempool"),
+                  f"{node['name']} accepted orphan SLASH into mempool")
+        record_coverage(coverage, "both nodes reject SLASH with an orphan checkpoint during decommission")
 
         fin_decommission_request = {
             "sidechain_id": fin_id,
@@ -1191,7 +1204,6 @@ def main() -> int:
             - REGISTRATION_FEE
             - CHECKPOINT_FEE
             - CHECKPOINT_FEE
-            - SLASH_AMOUNT
         )
 
         fin_unlock_request = {

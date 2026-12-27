@@ -12,15 +12,22 @@
 #include "transactiontablemodel.h"
 #include "walletmodel.h"
 #include "geocoin/consensus/consensus.hpp"
+#include "geocoin/consensus/chainparams.hpp"
 #include "geocoin/core/transaction.hpp"
 #include "geocoin/crypto/addresses.hpp"
 #include "geocoin/utils/bytes.hpp"
 #include "geocoin/wallet/address_funds.hpp"
 #include "geocoin/wallet/multisig.hpp"
+#include "geocoin/wallet/wallet.hpp"
+#include "wallet_state_fixture.hpp"
 
 #include <QApplication>
 #include <QButtonGroup>
 #include <QCheckBox>
+#include <QComboBox>
+#include <QDialogButtonBox>
+#include <QImage>
+#include <QUrl>
 #include <QFile>
 #include <QInputDialog>
 #include <QJsonDocument>
@@ -38,6 +45,7 @@
 #include <QTimer>
 #include <QElapsedTimer>
 #include <QSettings>
+#include <QStandardPaths>
 
 #include <functional>
 #include <iostream>
@@ -195,6 +203,106 @@ void checkRelayFees()
     geocoin::test::expect(largeMultisig > smallMultisig, "more multisig participants raise the fee");
 }
 
+void checkPaymentConfirmation()
+{
+    using geocoin::test::expect;
+    geocoin::wallet::Wallet sender, recipient;
+    expect(sender.initialize(geocoin::bytes(32, 17)) && recipient.initialize(geocoin::bytes(32, 18)),
+           "initialize confirmation fixture");
+    for (const geocoin::Amount remainder : {0, 1, 999, 1000}) {
+        auto state = std::make_shared<geocoin::state::ChainState>(std::make_unique<geocoin::state::MemoryStorage>());
+        state->set_height(geocoin::consensus::params::COINBASE_MATURITY + 1);
+        geocoin::core::Transaction funding;
+        funding.outputs.push_back({geocoin::COIN + 3920 + remainder, sender.get_address(), {}});
+        geocoin::state::ChainStateTestAccess::seed_funding(*state, funding, 1);
+        const auto payment = sender.preview_payment(recipient.get_address(), geocoin::COIN, 3920, state);
+        expect(payment.has_value(), "payment can be previewed without signing");
+        const QString text = SendCoinsPage::confirmationText(*payment);
+        geocoin::core::Transaction signedPayment;
+        expect(sender.create_confirmed_payment(*payment, 0, state, signedPayment) ==
+                   geocoin::wallet::PaymentCreationResult::CREATED, "payment signs after confirmation");
+        const auto fee = state->calculate_transaction_fee(signedPayment);
+        expect(text.contains(QStringLiteral("Fee: %1 GC").arg(GUIUtil::formatAmount(fee))) &&
+               text.contains(QStringLiteral("Total: %1 GC").arg(GUIUtil::formatAmount(geocoin::COIN + fee))) &&
+               text.contains(QString::fromStdString(recipient.get_address().str())),
+               "Qt and native macOS display the signed fee, total and recipient");
+    }
+}
+
+void checkCertificateNetwork()
+{
+    const auto initial = geocoin::consensus::Params().get_network();
+    for (const auto* id : {"degree", "degree-test", "degree-load"}) {
+        geocoin::test::expect(geocoin::consensus::SelectParamsByNetworkId(id) &&
+                              NFTPage::certificateNetwork() == QString::fromLatin1(id),
+                              "the cadastral certificate identifies the active network");
+    }
+    geocoin::consensus::SelectParams(initial);
+}
+
+void checkNftImagePrompt(NFTPage& page, WalletModel& model, DialogLog& dialogs)
+{
+    using geocoin::test::expect;
+    const QString path = model.getDataDirectory() + QStringLiteral("/sample image.bmp");
+    QImage image(2, 2, QImage::Format_RGB32);
+    image.fill(Qt::green);
+    expect(image.save(path), "create a local NFT image");
+    const QString uri = QUrl::fromLocalFile(path).toString();
+    expect(model.readableNftImagePath(uri) == path &&
+           model.readableNftImagePath(QStringLiteral("local://sample image.bmp")) == path,
+           "both local URI forms open the same file");
+    expect(model.readableNftImagePath(QUrl::fromLocalFile(model.getDataDirectory()).toString()).isEmpty(),
+           "a directory is not an NFT image");
+
+    int passwordPrompts = 0;
+    int invalidImages = 0;
+    QTimer passwordWatcher;
+    QObject::connect(&passwordWatcher, &QTimer::timeout, [&] {
+        if (auto* prompt = qobject_cast<QInputDialog*>(QApplication::activeModalWidget())) {
+            ++passwordPrompts;
+            prompt->reject();
+        }
+    });
+    passwordWatcher.start(10);
+    QTimer driver;
+    QObject::connect(&driver, &QTimer::timeout, [&] {
+        auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+        if (!dialog) return;
+        driver.stop();
+        auto* name = dialog->findChild<QLineEdit*>(QStringLiteral("nftName"));
+        auto* edit = dialog->findChild<QLineEdit*>(QStringLiteral("nftImageUri"));
+        auto* buttons = dialog->findChild<QDialogButtonBox*>();
+        auto* mode = dialog->findChild<QComboBox*>();
+        auto* square = findButton(*dialog, QStringLiteral("Auto-fill square"));
+        if (name && edit && buttons && mode && square && findLabelContaining(*dialog, QStringLiteral("Image URI *"))) {
+            name->setText(QStringLiteral("Fixture"));
+            square->click();
+            auto* ok = buttons->button(QDialogButtonBox::Ok);
+            for (int index : {0, 1}) {
+                mode->setCurrentIndex(index);
+                for (const auto& invalid : {QString(), QStringLiteral("https://example.invalid/photo.bmp"),
+                                            QStringLiteral("local://missing.bmp")}) {
+                    dialogs.clear();
+                    edit->setText(invalid);
+                    ok->click();
+                    if (!edit->styleSheet().isEmpty() && passwordPrompts == 0 &&
+                        dialogs.text().contains(QStringLiteral("readable local image"))) ++invalidImages;
+                }
+            }
+            mode->setCurrentIndex(0);
+            edit->setText(uri);
+            ok->click();
+        }
+        dialog->reject();
+    });
+    driver.start(10);
+    clickButton(page, QStringLiteral("Create NFT / Cadastr"));
+    expect(invalidImages == 6 && passwordPrompts == 1,
+           "both NFT modes reject missing or remote images before asking for a password");
+    expect(QFile::remove(path) && model.readableNftImagePath(uri).isEmpty(),
+           "a removed image no longer passes validation");
+}
+
 void checkPagesFollowTheWallet(WalletModel& model, DialogLog& dialogs)
 {
     SendCoinsPage send;
@@ -262,6 +370,7 @@ void checkPagesFollowTheWallet(WalletModel& model, DialogLog& dialogs)
     geocoin::test::expect(model.createWallet(directory.filePath(QStringLiteral("contract-wallet.bin")), password), "create the wallet used by the pages");
     const QString address = model.getAddress();
     geocoin::test::expect(!address.isEmpty(), "created wallet has an address");
+    checkNftImagePrompt(nft, model, dialogs);
 
     geocoin::test::expect(sendButton->isEnabled(), "Send enables after the wallet is created");
     QLabel* overviewHint = findLabelContaining(overview, QStringLiteral("No wallet is loaded"));
@@ -818,6 +927,7 @@ int main(int argc, char** argv)
     QSettings::setPath(QSettings::IniFormat, QSettings::SystemScope, settingsDir.path());
     QCoreApplication::setOrganizationName(QStringLiteral("GeoCoinGuiContractTest"));
     QCoreApplication::setApplicationName(QStringLiteral("GeoCoinGuiContractTest"));
+    QStandardPaths::setTestModeEnabled(true);
     QApplication application(argc, argv);
     QTemporaryDir dialogDirectory;
     geocoin::test::expect(dialogDirectory.isValid(), "dialog directory");
@@ -829,6 +939,8 @@ int main(int argc, char** argv)
         checkAmountAndConfirmationRules();
         checkSpendableOutputsMatchTheWalletRule();
         checkRelayFees();
+        checkPaymentConfirmation();
+        checkCertificateNetwork();
         WalletModel model;
         checkPagesFollowTheWallet(model, dialogs);
         checkSignCommitmentNoModalAndCrosstalkAndCorporateSigner(dialogs);

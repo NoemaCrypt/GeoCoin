@@ -4,7 +4,6 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PRESET="${PRESET:-linux-release-gui-gpu}"
 GEO_BUILD_DIR="${GEO_BUILD_DIR:-$ROOT_DIR/out/build/linux-release-gui-gpu}"
-LIBGEO_BUILD_DIR="${LIBGEO_BUILD_DIR:-$ROOT_DIR/libgeo/out/build/linux-release}"
 DO_BOOTSTRAP=0
 DO_SMOKE=1
 DO_PACKAGE=0
@@ -123,7 +122,10 @@ log "building GeoCoin release targets"
 run cmake --build "$GEO_BUILD_DIR" --target geocoin-qt geocoin-node geocoin-db geocoin-rpc-miner geocoin-gpu-miner --parallel
 
 log "configuring libgeo release"
-run cmake --preset linux-release -S "$ROOT_DIR/libgeo"
+LIBGEO_SOURCE_DIR="$(python3 "$ROOT_DIR/scripts/prepare_libgeo.py" --path-only)"
+LIBGEO_BUILD_DIR="${LIBGEO_BUILD_DIR:-$LIBGEO_SOURCE_DIR/out/build/linux-release}"
+run python3 "$ROOT_DIR/scripts/prepare_libgeo.py"
+run cmake --preset linux-release -S "$LIBGEO_SOURCE_DIR" -B "$LIBGEO_BUILD_DIR"
 log "building libgeo release"
 run cmake --build "$LIBGEO_BUILD_DIR" --parallel
 

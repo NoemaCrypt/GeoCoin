@@ -289,6 +289,9 @@ public:
      */
     bool get_active_header_at_height(Height height, BlockHeader& out_header) const;
 
+    // Read both endpoints from the same active chain, including during a reorg.
+    bool get_active_work_span(Height start, Height end, uint256& work, Timestamp& elapsed) const;
+
     // Capture branch membership and confirmations under the same chain lock.
     BlockPositionSnapshot get_block_position(const Hash256& hash) const;
     std::optional<Height> get_active_fork_height(const Hash256& hash) const {

@@ -3,9 +3,7 @@
 #include "geocoin/utils/metrics.hpp"
 
 #include <chrono>
-#include <set>
 #include <thread>
-#include <utility>
 
 namespace geocoin::node {
 
@@ -51,7 +49,6 @@ void Node::update_loop() {
         blockchain_->set_ibd_mode(last_ibd_mode);
     }
 
-    std::set<std::string> last_outbound_peers;
     PeriodicDeadline ibd_mode_refresh(kIbdModeRefreshInterval);
     PeriodicDeadline inventory_relay(kTransactionRelayInterval);
     PeriodicDeadline sync_retry(kSyncRetryInterval);
@@ -79,26 +76,8 @@ void Node::update_loop() {
         drain_pending_block_relay();
         request_pending_transactions();
 
-        // Every successful outbound connection remains a retry target if it
-        // disappears later.
-        std::set<std::string> current_outbound_peers;
-        for (const auto& peer_stat : peer_manager_->get_peer_stats()) {
-            if (!peer_stat.inbound && !peer_stat.address.empty()) {
-                current_outbound_peers.insert(peer_stat.address);
-            }
-        }
-        if (!current_outbound_peers.empty() || !last_outbound_peers.empty()) {
-            for (const auto& address : current_outbound_peers) {
-                record_outbound_reconnect_target_(address, /*manual=*/false);
-            }
-            for (const auto& address : last_outbound_peers) {
-                if (current_outbound_peers.count(address) == 0) {
-                    record_outbound_reconnect_target_(address, /*manual=*/false);
-                }
-            }
-        }
-        last_outbound_peers = std::move(current_outbound_peers);
-
+        // Persistent targets are registered by the connection loop, manual
+        // connect and addnode. Observing a live peer must not promote onetry.
         sync_manager_->update();
 
         const auto now = Clock::now();

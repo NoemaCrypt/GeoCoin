@@ -18,7 +18,13 @@ Portable bundles include GeographicLib and Boost licences.
 The supported code paths on this branch are:
 
 - `geocoin/` for the node, wallet, RPC, consensus, and Qt GUI
-- `libgeo/` for the C SDK
+- a separate [libgeo](https://github.com/NoemaCrypt/libgeo) checkout for the C SDK
+
+The SDK preparation script checks the pinned v0.3.1 commit and its submodules.
+It uses an existing SDK checkout at `libgeo/` or creates `out/deps/libgeo/`.
+An older `libgeo/out/` build directory is left untouched. Set `LIBGEO_SOURCE_DIR`
+to select a different checkout or an unused path. Bundle unit tests supply their
+own SDK fixtures. Packaging a real SDK requires the matching header and library.
 
 ## What Each Binary Does
 
@@ -131,9 +137,11 @@ out\build\windows-clang-static-release-gui\
 
 ### Build the SDK
 
-```cmd
-cmake --preset windows-clang-static-release -S libgeo
-cmake --build libgeo\out\build\windows-clang-static-release --config Release --parallel
+```powershell
+$sdk = python scripts/prepare_libgeo.py
+if ($LASTEXITCODE) { throw "libgeo setup failed" }
+cmake --preset windows-clang-static-release -S "$sdk"
+cmake --build "$sdk/out/build/windows-clang-static-release" --config Release --parallel
 ```
 
 This produces:
@@ -223,8 +231,9 @@ cmake --build out/build/linux-release-gui --parallel
 ### Build the SDK
 
 ```bash
-cmake --preset linux-release -S libgeo
-cmake --build libgeo/out/build/linux-release --parallel
+sdk="$(python3 scripts/prepare_libgeo.py)" &&
+  cmake --preset linux-release -S "$sdk" &&
+  cmake --build "$sdk/out/build/linux-release" --parallel
 ```
 
 ### Build the self-contained Linux bundle

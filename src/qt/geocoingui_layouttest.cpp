@@ -335,21 +335,32 @@ bool GeoCoinGUI::runLayoutChecks(QString *error)
         setWalletModel(&fixture);
         auto checkDialog = [&](const QString& name, const auto& open) {
             bool found = false;
-            QTimer::singleShot(0, this, [&]() {
-                for (QWidget* topLevel : QApplication::topLevelWidgets()) {
-                    auto* dialog = qobject_cast<QDialog*>(topLevel);
-                    if (!dialog || !dialog->isVisible()) continue;
-                    found = true;
-                    dialog->resize(640, 480);
-                    settle();
-                    if (dialog->width() > 640 || dialog->height() > 480)
-                        record(name, QStringLiteral("Dialog cannot fit 640x480"));
-                    inspect(dialog, name);
-                    if (!dialog->grab().save(QDir(output).filePath(name + QStringLiteral(".png"))))
-                        record(name, QStringLiteral("Cannot save dialog screenshot"));
-                    dialog->reject();
+            // Construction may process events before exec() shows the dialog.
+            // Keep callbacks scoped to this invocation, even if open() returns early.
+            QTimer poll;
+            QElapsedTimer elapsed;
+            elapsed.start();
+            connect(&poll, &QTimer::timeout, &poll, [&]() {
+                auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+                if (!dialog || !dialog->isVisible()) {
+                    if (elapsed.elapsed() >= 5000) {
+                        poll.stop();
+                        if (dialog) dialog->reject();
+                    }
+                    return;
                 }
+                poll.stop();
+                found = true;
+                dialog->resize(640, 480);
+                settle();
+                if (dialog->width() > 640 || dialog->height() > 480)
+                    record(name, QStringLiteral("Dialog cannot fit 640x480"));
+                inspect(dialog, name);
+                if (!dialog->grab().save(QDir(output).filePath(name + QStringLiteral(".png"))))
+                    record(name, QStringLiteral("Cannot save dialog screenshot"));
+                dialog->reject();
             });
+            poll.start(10);
             open();
             if (!found) record(name, QStringLiteral("Dialog did not open"));
         };

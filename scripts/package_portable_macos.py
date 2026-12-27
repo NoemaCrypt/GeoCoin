@@ -17,7 +17,7 @@ import subprocess
 import sys
 import tempfile
 
-from release_bundle import ROOT, entries, manifest, notices, stage
+from release_bundle import ROOT, entries, libgeo_source, manifest, notices, stage
 
 MINIMUM_SYSTEM = "14.0"
 SYSTEM_PATHS = ("/usr/lib/", "/System/Library/")
@@ -515,7 +515,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", choices=("user", "admin", "sdk"), default=os.getenv("BUNDLE_PROFILE", "user"))
     parser.add_argument("--build-dir", type=Path, default=os.getenv("GEO_BUILD_DIR", ROOT / "out/build/macos-arm64-release"))
-    parser.add_argument("--sdk", type=Path, default=os.getenv("LIBGEO_BUILD_DIR", ROOT / "libgeo/out/build/macos-arm64-release"))
+    parser.add_argument("--sdk", type=Path, default=os.getenv("LIBGEO_BUILD_DIR", libgeo_source() / "out/build/macos-arm64-release"))
     parser.add_argument("--dependencies", type=Path, default=DEFAULT_DEPENDENCIES)
     parser.add_argument("--smoke", action="store_true", help="Launch the staged binary and app with Cocoa and isolated node data")
     parser.add_argument("--stage-only", action="store_true", help="Stage the profile without a separate archive; still build the user DMG")

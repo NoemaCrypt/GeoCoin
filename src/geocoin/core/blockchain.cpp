@@ -35,6 +35,19 @@ bool Blockchain::get_active_header_at_height(Height height, BlockHeader& out_hea
     return true;
 }
 
+bool Blockchain::get_active_work_span(Height start, Height end, uint256& work, Timestamp& elapsed) const {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const auto* first = chain_active_[start];
+    const auto* last = chain_active_[end];
+    if (!first || !last || start >= end || last->chain_work <= first->chain_work) {
+        return false;
+    }
+    work = last->chain_work - first->chain_work;
+    elapsed = last->header.timestamp > first->header.timestamp
+        ? last->header.timestamp - first->header.timestamp : 0;
+    return true;
+}
+
 Blockchain::BlockRejectStats Blockchain::get_block_reject_stats() const {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     return block_reject_stats_;

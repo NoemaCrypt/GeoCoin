@@ -22,6 +22,44 @@ spec.loader.exec_module(source)
 
 
 class ReleaseSourceTests(unittest.TestCase):
+    def test_libgeo_checkout_and_workflows_use_one_revision(self):
+        setup = (ROOT / "scripts/prepare_libgeo.py").read_text(encoding="utf-8")
+        pin = re.search(r'^SDK_COMMIT = "([0-9a-f]{40})"$', setup, re.M).group(1)
+        for name in ("ci", "release"):
+            workflow = (ROOT / ".github/workflows" / (name + ".yml")).read_text(encoding="utf-8")
+            self.assertEqual(re.findall(r"^ +LIBGEO_REF: ([0-9a-f]+)", workflow, re.M), [pin])
+            self.assertEqual(workflow.count("repository: NoemaCrypt/libgeo"),
+                             workflow.count("ref: ${{ env.LIBGEO_REF }}"))
+            if name == "ci":
+                self.assertIn("LIBGEO_REF: " + pin, workflow.split("jobs:", 1)[0])
+
+    def test_linux_sbom_records_sdk_commit_and_configured_versions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sdk = root / "libgeo"
+            sdk.mkdir()
+            source.git(sdk, "init", "-q")
+            (sdk / "CMakeLists.txt").write_text("project(libgeo VERSION 0.3.1 LANGUAGES C CXX)\n")
+            source.git(sdk, "add", "CMakeLists.txt")
+            source.git(sdk, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                       "-c", "commit.gpgsign=false", "commit", "-qm", "SDK fixture")
+            revision = source.git(sdk, "rev-parse", "HEAD")
+            (root / "geocoin-dependencies.json").write_text('{"openssl":"3.0.13","rocksdb":"8.9.1"}')
+            output = root / "sbom.json"
+            command = [sys.executable, str(ROOT / "scripts/generate_sbom.py"), str(output),
+                       "--platform", "linux", "--resolved-root", str(root), "--libgeo-commit"]
+            env = {**os.environ, "LIBGEO_SOURCE_DIR": str(sdk)}
+            subprocess.run([*command, revision], env=env, check=True, capture_output=True)
+            items = json.loads(output.read_text(encoding="utf-8"))["components"]
+            for name, version in (("openssl", "3.0.13"), ("rocksdb", "8.9.1"), ("libgeo", "0.3.1")):
+                entry, = [item for item in items if item["name"] == name]
+                self.assertEqual(entry["version"], version)
+                self.assertIn({"name": "geocoin:platform", "value": "linux"}, entry["properties"])
+            sdk_entry = next(item for item in items if item["name"] == "libgeo")
+            self.assertIn({"name": "geocoin:git-commit", "value": revision}, sdk_entry["properties"])
+            mismatch = subprocess.run([*command, "0" * 40], env=env, capture_output=True)
+            self.assertNotEqual(mismatch.returncode, 0)
+
     def test_vendored_dependency_is_in_sbom(self):
         spec = importlib.util.spec_from_file_location("release_sbom", ROOT / "scripts/generate_sbom.py")
         sbom = importlib.util.module_from_spec(spec)

@@ -751,9 +751,6 @@ int main(int argc, char** argv) {
             "--wallet-password-file or GEOCOIN_WALLET_PASS"
         );
 
-        if (!config.connect_nodes.empty()) {
-            config.enable_auto_connect = true;
-        }
         if (debug_mode && status_interval_sec == 30) {
             status_interval_sec = 5;
         }

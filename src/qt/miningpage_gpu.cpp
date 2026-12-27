@@ -493,6 +493,11 @@ void MiningPage::gpuBackendToggled(bool checked)
 
 void MiningPage::probeGpuDevices()
 {
+    // Smoke, layout and wallet tests exercise a separate process fixture.
+    // Never start the host GPU driver from an isolated diagnostic session.
+    if (QStandardPaths::isTestModeEnabled() || gpuDeviceProbe->state() != QProcess::NotRunning) {
+        return;
+    }
     const QString miner = gpuMinerBinaryPath();
     listGpuDevices->clear();
     QListWidgetItem *probing = new QListWidgetItem(tr("Detecting GPU devices..."), listGpuDevices);
@@ -506,9 +511,6 @@ void MiningPage::probeGpuDevices()
         return;
     }
 
-    if (gpuDeviceProbe->state() != QProcess::NotRunning) {
-        stopProcessQuietly(gpuDeviceProbe, 500, 1500);
-    }
     gpuDeviceProbe->setProgram(miner);
     gpuDeviceProbe->setArguments(QStringList() << QStringLiteral("--list-devices") << QStringLiteral("--stats-json"));
     gpuDeviceProbe->start();

@@ -378,7 +378,7 @@ bool Node::start_background_threads() {
             }
         });
 
-        if (config_.enable_auto_connect) {
+        if (config_.enable_auto_connect || !config_.connect_nodes.empty()) {
             connection_thread_running_.store(true, std::memory_order_release);
             connection_thread_ = std::thread([this]() {
                 try {
@@ -391,7 +391,7 @@ bool Node::start_background_threads() {
                 connection_thread_running_.store(false, std::memory_order_release);
             });
             if (detail::node_verbose_enabled()) {
-                LogPrintf("Auto-connect enabled\n");
+                LogPrintf("Outbound connection loop started\n");
             }
         }
 

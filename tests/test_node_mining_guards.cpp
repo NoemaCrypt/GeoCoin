@@ -5,6 +5,8 @@
 #include "geocoin/consensus/optimized_miner.hpp"
 #include "geocoin/consensus/proof_of_work.hpp"
 #include "geocoin/rpc/rpc_mining_helpers.hpp"
+#include "geocoin/rpc/rpc_server.hpp"
+#include "rpc_test_utils.hpp"
 #include "geocoin/wallet/wallet.hpp"
 #include "secure_channel_test_fixture.hpp"
 
@@ -1015,6 +1017,69 @@ void test_f_node_02_runtime_pruning_floors_preserve_reorg_and_daa_windows()
                    "F-NODE-02 fixed-diff index pruning clamps retention floor to 155 (anchor height 5)");
 
             node.stop();
+        }
+
+        // Reopen the same database with a wider API window. Indexes 6..15
+        // survived pruning but their bodies cannot be served.
+        {
+            auto config = base_config(dir / "fixed");
+            config.network = "degree-load";
+            config.node_type = geocoin::node::NodeType::PRUNED;
+            config.pruned_block_retention = 200;
+            auto node = std::make_shared<geocoin::node::Node>(config);
+            expect(node->start(make_key(0x7e)), "restart with larger retention");
+            const auto info = node->get_pruned_data_info();
+            expect(info.tip_height == 160 && info.first_available_height == 16 &&
+                   node->is_height_pruned_for_api(15) && !node->is_height_pruned_for_api(16),
+                   "restart preserves the physical boundary of retained bodies");
+
+            const auto components = node->component_handle();
+            geocoin::rpc::RPCServer server;
+            expect(server.set_context(geocoin::rpc::RPCServerContext{
+                .blockchain = components.blockchain,
+                .chain_state = components.chain_state,
+                .mempool = components.mempool,
+                .node_services = components.services,
+            }), "install restarted pruned RPC context");
+            const auto port = geocoin::test::find_free_port();
+            expect(server.start("127.0.0.1", port, "admin", "admin-pass", "miner", "miner-pass"),
+                   "start pruned RPC");
+            using geocoin::test::json;
+            const auto rpc = [port](const std::string& method, const json& params = json::array(), bool pruned = false) {
+                const std::string role = method == "getnetworkhashps" ? "miner" : "admin";
+                const auto response = geocoin::test::send_rpc(port, role, role + "-pass", method, params);
+                if (pruned) {
+                    expect(response.body.at("error").at("code") == geocoin::rpc::RPC_MISC_ERROR,
+                           "RPC rejects requests below the retained range");
+                    return json{};
+                }
+                if (!response.body.contains("result")) {
+                    throw std::runtime_error(method + " failed: " + response.body.dump());
+                }
+                return response.body.at("result");
+            };
+            const auto range = rpc("getprunedrange");
+            expect(range.at("first_available_height") == 16 && range.at("available_blocks") == 145,
+                   "getprunedrange reports only surviving bodies");
+            const auto missing = rpc("getblockavailability", {15});
+            const auto kept = rpc("getblockavailability", {16});
+            expect(missing.at("found") && missing.at("pruned") && !missing.at("available"),
+                   "indexed block without a body remains unavailable");
+            expect(kept.at("found") && !kept.at("pruned") && kept.at("available"),
+                   "first retained block is available");
+            expect(rpc("getblockavailability", json::array({missing.at("hash")})).at("available") == false,
+                   "availability by hash agrees with height");
+            const auto listed = rpc("getavailableblocks", {15, 2});
+            expect(listed.at("start") == 16 && listed.at("blocks").at(0).at("available"),
+                   "block list starts at first available body");
+            rpc("getblockbyheight", {15, false}, true);
+            expect(rpc("getblockbyheight", {16, false}).is_string(),
+                   "block reads match advertised availability");
+            rpc("getnetworkhashps", {1, 16}, true);
+            expect(rpc("getnetworkhashps", {1, 17}).get<double>() > 0.0,
+                   "hashrate requires two available endpoints");
+            server.stop();
+            node->stop();
         }
 
         // 2. Dynamic-difficulty network (degree-test):

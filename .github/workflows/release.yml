@@ -57,7 +57,7 @@ jobs:
     env:
       RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || github.event.inputs.release_tag || format('manual-{0}', github.run_number) }}
       VCPKG_COMMIT: 3855d4d6b52353ee2e2f73044327e59d01a18c84
-      LIBGEO_REF: v0.3.1
+      LIBGEO_REF: 120164031a88cd267aaa2bf85498a2e3421e8e8d # libgeo v0.3.1
     strategy:
       fail-fast: false
       matrix:
@@ -160,6 +160,7 @@ jobs:
             out/workflow-release/release-components-macos.cdx.json \
             --version "$RELEASE_TAG" \
             --platform macos \
+            --libgeo-commit "$LIBGEO_REF" \
             --resolved-root out/macos-deps/installed \
             --require-resolved-vcpkg
 
@@ -231,6 +232,7 @@ jobs:
             out/workflow-release/release-components-linux.cdx.json \
             --version "$RELEASE_TAG" \
             --platform linux \
+            --libgeo-commit "$LIBGEO_REF" \
             --resolved-root out/build/linux-release-gui
 
       - name: Configure GeoCoin Windows static release GUI
@@ -292,6 +294,7 @@ jobs:
             out\workflow-release\release-components-windows.cdx.json `
             --version "$env:RELEASE_TAG" `
             --platform windows `
+            --libgeo-commit "$env:LIBGEO_REF" `
             --resolved-root out\build\windows-clang-static-release-gui `
             --require-resolved-vcpkg
 
@@ -351,13 +354,10 @@ jobs:
             cp "$file" out/release-assets/
           done
 
-          mapfile -t platform_sboms < <(find out/downloads -type f -name 'release-components-*.cdx.json' | sort)
-          if [[ "${#platform_sboms[@]}" -eq 0 ]]; then
-            echo "No platform dependency SBOMs were found." >&2
-            exit 1
-          fi
           sbom_merge_args=()
-          for platform_sbom in "${platform_sboms[@]}"; do
+          for platform in linux windows macos; do
+            platform_sbom="out/downloads/portable-$platform/release-components-$platform.cdx.json"
+            test -s "$platform_sbom"
             sbom_merge_args+=(--merge-sbom "$platform_sbom")
           done
           python .release-tooling/generate_sbom.py \

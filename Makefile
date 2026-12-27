@@ -46,15 +46,11 @@ build-macos:
 	cmake --preset $(GUI_PRESET) -S .
 	cmake --build --preset $(GUI_PRESET) --parallel
 
-LIBGEO_REF ?= v0.3.1
-
 .PHONY: build-macos-sdk
 build-macos-sdk:
-	@if [ ! -f libgeo/CMakeLists.txt ]; then \
-		git clone --depth 1 --branch $(LIBGEO_REF) --recursive https://github.com/NoemaCrypt/libgeo.git libgeo; \
-	fi
-	cmake --preset macos-arm64-release -S libgeo
-	cmake --build libgeo/out/build/macos-arm64-release --parallel
+	sdk="$$(python3 scripts/prepare_libgeo.py)" && \
+		cmake --preset macos-arm64-release -S "$$sdk" && \
+		cmake --build "$$sdk/out/build/macos-arm64-release" --parallel
 
 portable-macos: build-macos build-macos-sdk
 	GEO_BUILD_DIR="$(CURDIR)/out/build/$(GUI_PRESET)" bash scripts/package_combined_unix.sh

@@ -10,6 +10,48 @@
 
 namespace geocoin::rpc {
 
+namespace {
+
+// Measure work over (start, end] and time between those same two headers.
+// Genesis is outside the sampled mining history.
+double network_hashps(const core::Blockchain& blockchain, const node::NodeInfoService* info,
+                      Height end, int blocks, bool* limited = nullptr) {
+    require_height_available_for_mining_rpc(info, end);
+    if (end <= 1 || blocks <= 0) return 0.0;
+
+    Height start = end - std::min<Height>(blocks, end - 1);
+    if (limited && info && info->is_pruned_mode()) {
+        const Height first = info->get_pruned_data_info().first_available_height;
+        if (start < first) {
+            *limited = true;
+            start = first;
+        }
+    }
+    while (start < end) {
+        if (!limited) require_height_available_for_mining_rpc(info, start);
+        uint256 work;
+        Timestamp elapsed = 0;
+        if (!blockchain.get_active_work_span(start, end, work, elapsed)) return 0.0;
+        if (elapsed > 0) {
+            double hashes = 0.0;
+            for (int i = 3; i >= 0; --i) {
+                hashes = std::ldexp(hashes, 64) + static_cast<double>(work.data[i]);
+            }
+            return hashes / static_cast<double>(elapsed);
+        }
+        // A pair of blocks can have equal or out-of-order timestamps.
+        if (start <= 1 || end - start >= 5000) break;
+        if (limited && info && info->is_height_pruned_for_api(start - 1)) {
+            *limited = true;
+            break;
+        }
+        --start;
+    }
+    return 0.0;
+}
+
+} // namespace
+
 void RPCServer::register_mining_info_methods() {
     register_method({
         .name = "getmininginfo",
@@ -18,7 +60,8 @@ void RPCServer::register_mining_info_methods() {
             auto& blockchain = require_blockchain();
 
             json result;
-            result["blocks"] = blockchain.get_height();
+            const Height height = blockchain.get_height();
+            result["blocks"] = height;
             result["currentblocksize"] = 0;
             result["currentblocktx"] = 0;
 
@@ -30,42 +73,13 @@ void RPCServer::register_mining_info_methods() {
             }
 
             result["errors"] = "";
-            result["networkhashps"] = 0.0;
             result["pooledtx"] = mempool_ ? static_cast<uint64_t>(mempool_->size()) : 0;
             result["chain"] = consensus::Params().network_id();
 
-            if (blockchain.get_height() > 10) {
-                try {
-                    Height current_height = blockchain.get_height();
-                    int blocks_to_check = std::min(120, static_cast<int>(current_height));
-                    Height start_height = current_height - blocks_to_check + 1;
-                    if (node_services_.info && node_services_.info->is_pruned_mode()) {
-                        const auto pruned = node_services_.info->get_pruned_data_info();
-                        if (start_height < pruned.first_available_height) {
-                            start_height = pruned.first_available_height;
-                            if (current_height >= start_height) {
-                                blocks_to_check = static_cast<int>(current_height - start_height + 1);
-                            } else {
-                                blocks_to_check = 0;
-                            }
-                            result["warnings"] = "networkhashps limited by pruned node history window";
-                        }
-                    }
-
-                    core::BlockHeader start_header{}, end_header{};
-                    if (blocks_to_check > 0 &&
-                        blockchain.get_active_header_at_height(start_height, start_header) &&
-                        blockchain.get_active_header_at_height(current_height, end_header)) {
-                        if (end_header.timestamp > start_header.timestamp) {
-                            const uint64_t time_diff =
-                                end_header.timestamp - start_header.timestamp;
-                            double avg_difficulty = bits_to_difficulty(end_header.bits);
-                            double hashrate = (blocks_to_check * avg_difficulty * 4294967296.0) / time_diff;
-                            result["networkhashps"] = hashrate;
-                        }
-                    }
-                } catch (...) {
-                }
+            bool limited = false;
+            result["networkhashps"] = network_hashps(blockchain, node_services_.info.get(), height, 120, &limited);
+            if (limited) {
+                result["warnings"] = "networkhashps limited by pruned node history window";
             }
 
             if (node_services_.info) {
@@ -118,73 +132,10 @@ void RPCServer::register_mining_info_methods() {
         .method = [this](const json& params) -> json {
             auto& blockchain = require_blockchain();
 
-            int blocks = optional_param<int>(params, 0, 120);
-            int height_param = optional_param<int>(params, 1, -1);
-
-            Height current_height = blockchain.get_height();
-            if (height_param >= 0) {
-                current_height = static_cast<Height>(height_param);
-            }
-            require_height_available_for_mining_rpc(node_services_.info.get(), current_height);
-
-            if (current_height < 1 || blocks < 1) {
-                return 0.0;
-            }
-
-            if (blocks > static_cast<int>(current_height)) {
-                blocks = current_height;
-            }
-
-            Height start_height = current_height - blocks + 1;
-            if (start_height < 1) {
-                start_height = 1;
-            }
-            require_height_available_for_mining_rpc(node_services_.info.get(), start_height);
-
-            core::BlockHeader end_header{};
-            if (!blockchain.get_active_header_at_height(current_height, end_header)) {
-                return 0.0;
-            }
-
-            core::BlockHeader start_header{};
-            uint64_t time_diff = 0;
-            Height effective_start = start_height;
-            int effective_blocks = blocks;
-
-            while (true) {
-                require_height_available_for_mining_rpc(node_services_.info.get(), effective_start);
-                if (!blockchain.get_active_header_at_height(effective_start, start_header)) {
-                    return 0.0;
-                }
-
-                if (end_header.timestamp > start_header.timestamp) {
-                    time_diff = end_header.timestamp - start_header.timestamp;
-                    break;
-                }
-
-                if (effective_start <= 1) {
-                    return 0.0;
-                }
-
-                effective_start -= 1;
-                effective_blocks += 1;
-
-                if (effective_blocks > 5000) {
-                    return 0.0;
-                }
-            }
-
-            double diff = bits_to_difficulty(end_header.bits);
-            if (!(diff > 0.0) || std::isnan(diff) || std::isinf(diff)) {
-                diff = 1.0;
-            }
-
-            double hashrate = (static_cast<double>(effective_blocks) * diff * 4294967296.0) / static_cast<double>(time_diff);
-            if (std::isnan(hashrate) || std::isinf(hashrate) || hashrate < 0.0) {
-                return 0.0;
-            }
-
-            return hashrate;
+            const int blocks = optional_param<int>(params, 0, 120);
+            const int height = optional_param<int>(params, 1, -1);
+            const Height end = height < 0 ? blockchain.get_height() : static_cast<Height>(height);
+            return network_hashps(blockchain, node_services_.info.get(), end, blocks);
         },
         .category = "mining",
         .help = "getnetworkhashps ( blocks height )\n\nВозвращает оценку хешрейта сети в хешах в секунду на основе chainwork.\n\nАргументы:\n1. blocks     (numeric, optional, default=120) Количество блоков для оценки\n2. height     (numeric, optional, default=-1) Высота для оценки (-1 = текущая)\n\nРезультат:\nx             (numeric) Хеши в секунду\n",

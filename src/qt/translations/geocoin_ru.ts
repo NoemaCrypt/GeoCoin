@@ -1986,8 +1986,8 @@ Example:
         <translation>Описание</translation>
     </message>
     <message>
-        <source>Image URI</source>
-        <translation>URI изображения</translation>
+        <source>Image URI *</source>
+        <translation>URI изображения *</translation>
     </message>
     <message>
         <source>Location name</source>
@@ -2220,6 +2220,10 @@ Example:
     <message>
         <source>Failed to compute archive hash.</source>
         <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Choose a readable local image using Browse, local:// or file://.</source>
+        <translation>Выберите доступное для чтения изображение через «Обзор» или укажите путь local:// либо file://.</translation>
     </message>
 </context>
 <context>
@@ -5014,7 +5018,7 @@ application built without libqrencode</source>
     </message>
     <message>
         <source>Invalid amount.</source>
-        <translation type="unfinished"></translation>
+        <translation>Неверная сумма.</translation>
     </message>
     <message>
         <source>Invalid fee.</source>
@@ -5022,7 +5026,7 @@ application built without libqrencode</source>
     </message>
     <message>
         <source>Insufficient balance. You need %1 GC (including fee) but only have %2 GC available.</source>
-        <translation type="unfinished"></translation>
+        <translation>Недостаточно средств. Требуется %1 GC с учётом комиссии, доступно %2 GC.</translation>
     </message>
     <message>
         <source>Are you sure you want to send?
@@ -5032,23 +5036,29 @@ Fee: %2 GC
 Total: %3 GC
 
 To: %4</source>
-        <translation type="unfinished"></translation>
+        <translation>Подтвердить отправку?
+
+Сумма: %1 GC
+Комиссия: %2 GC
+Итого: %3 GC
+
+Получатель: %4</translation>
     </message>
     <message>
         <source>Confirm Send</source>
-        <translation type="unfinished"></translation>
+        <translation>Подтверждение отправки</translation>
     </message>
     <message>
         <source>Wallet Password</source>
-        <translation type="unfinished"></translation>
+        <translation>Пароль кошелька</translation>
     </message>
     <message>
         <source>Enter wallet password to sign transaction:</source>
-        <translation type="unfinished"></translation>
+        <translation>Введите пароль кошелька для подписи транзакции:</translation>
     </message>
     <message>
         <source>Incorrect password. Transaction cancelled.</source>
-        <translation type="unfinished"></translation>
+        <translation>Неверный пароль. Транзакция отменена.</translation>
     </message>
     <message>
         <source>Transaction sent successfully!</source>
@@ -5068,7 +5078,7 @@ To: %4</source>
     </message>
     <message>
         <source>Transaction creation failed</source>
-        <translation type="unfinished"></translation>
+        <translation>Не удалось создать транзакцию</translation>
     </message>
     <message>
         <source>Transaction commit failed</source>
@@ -5081,6 +5091,14 @@ To: %4</source>
     <message>
         <source>Error sending transaction: %1</source>
         <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>The payment inputs or fee changed. Review the payment and confirm again.</source>
+        <translation>Изменились входы транзакции или комиссия. Проверьте платёж и подтвердите его заново.</translation>
+    </message>
+    <message>
+        <source>Fee is below the current relay minimum. Enter at least %1 GC.</source>
+        <translation>Комиссия ниже текущего минимума сети. Укажите не менее %1 GC.</translation>
     </message>
 </context>
 <context>

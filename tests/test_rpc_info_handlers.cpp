@@ -81,6 +81,9 @@ geocoin::core::Block make_rpc_hashrate_block(
     block.header.prev_block_hash = prev_hash;
     block.header.timestamp = static_cast<uint32_t>(2000000000 + height * 60);
     block.header.bits = geocoin::consensus::ProofOfWork::get_initial_bits();
+    // A harder block inside the sample distinguishes cumulative work from
+    // extrapolating the last block's difficulty over the entire window.
+    if (height == 10) block.header.bits -= 1U << 24;
     block.header.geo_tag = 0;
     block.header.nonce = height;
 
@@ -874,20 +877,32 @@ void test_mining_hashrate_rpc_on_synthetic_chain()
 
     const json mining = call_ok(port, "getmininginfo", json::array(), "miner", "miner-pass");
     expect_true(mining["blocks"] == 12, "getmininginfo sees synthetic chain height");
-    expect_true(mining["networkhashps"].get<double>() > 0.0,
-                "getmininginfo estimates network hashrate on non-empty chain");
+    const auto work = [](uint32_t bits) {
+        const auto value = geocoin::consensus::calculate_chainwork(nullptr, bits);
+        expect_true(value > geocoin::uint256{} && value.data[1] == 0 &&
+                    value.data[2] == 0 && value.data[3] == 0, "synthetic work fits uint64");
+        return static_cast<double>(value.data[0]);
+    };
+    const double ordinary = work(indexes.front()->get_bits());
+    const double harder = work(indexes[9]->get_bits());
+    expect_true(harder > ordinary, "synthetic difficulty changes inside RPC window");
+    const double full_rate = (10 * ordinary + harder) / (11 * 60);
+    expect_true(mining["networkhashps"].get<double>() == full_rate,
+                "getmininginfo uses work and elapsed time from matching endpoints");
     expect_true(!mining["generate"], "getmininginfo reports stopped mining without node");
 
     const json recent = call_ok(port, "getnetworkhashps", json::array({5, 12}), "miner", "miner-pass");
-    expect_true(recent.get<double>() > 0.0, "getnetworkhashps returns positive recent window");
+    expect_true(recent.get<double>() == (4 * ordinary + harder) / (5 * 60),
+                "getnetworkhashps includes five work increments over five intervals");
 
-    const json expand_same_height_window =
+    const json single =
         call_ok(port, "getnetworkhashps", json::array({1, 2}), "miner", "miner-pass");
-    expect_true(expand_same_height_window.get<double>() > 0.0,
-                "getnetworkhashps expands one-block window to find elapsed time");
+    expect_true(single.get<double>() == ordinary / 60, "one-block window has exactly one interval");
+    const json default_rate = call_ok(port, "getnetworkhashps", json::array(), "miner", "miner-pass");
+    expect_true(default_rate.get<double>() == full_rate, "default 120-block window matches getmininginfo");
 
     const json clamped = call_ok(port, "getnetworkhashps", json::array({50000, 12}), "miner", "miner-pass");
-    expect_true(clamped.get<double>() > 0.0, "getnetworkhashps clamps oversized window to height");
+    expect_true(clamped.get<double>() == full_rate, "getnetworkhashps clamps oversized window to height");
 
     const json missing_height = call_ok(port, "getnetworkhashps", json::array({5, 100}), "miner", "miner-pass");
     expect_true(missing_height.get<double>() == 0.0, "getnetworkhashps returns zero for missing height");

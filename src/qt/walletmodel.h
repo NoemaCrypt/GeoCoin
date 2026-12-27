@@ -30,6 +30,7 @@ class QTimer;
 namespace geocoin {
     namespace wallet {
         class Wallet;
+        struct PaymentPreview;
     }
     namespace state {
         class ChainState;
@@ -69,7 +70,9 @@ public:
         TransactionCommitFailed,
         WalletSaveFailed,
         AbsurdFee,
-        PaymentRequestExpired
+        PaymentRequestExpired,
+        FeeBelowMinimum,
+        IncorrectPassword
     };
 
     TransactionTableModel *getTransactionTableModel();
@@ -103,8 +106,12 @@ public:
     bool verifyPassword(const QString &password) const;
 
     // Send coins
+    StatusCode previewPayment(const QString& address, qint64 amount, qint64 fee,
+                              geocoin::wallet::PaymentPreview& preview) const;
+    StatusCode sendCoins(const geocoin::wallet::PaymentPreview& confirmed, const QString& password);
     StatusCode sendCoins(const QString &address, qint64 amount, qint64 fee, const QString &password = QString());
 
+    QString readableNftImagePath(const QString& imageUri) const;
     StatusCode createNft(const QString& name,
                          const QString& description,
                          const QString& imageUri,

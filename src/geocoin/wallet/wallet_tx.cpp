@@ -25,6 +25,18 @@ inline bool SyncDebugEnabled() {
     return enabled;
 }
 
+Amount payment_size_fee(size_t input_count, bool has_change, uint64_t rate_per_kb = 0) {
+    const size_t tx_size = consensus::params::TX_BASE_SIZE +
+        input_count * consensus::params::TX_INPUT_SIZE +
+        (has_change ? 2 : 1) * consensus::params::TX_OUTPUT_SIZE;
+    const auto rate = std::max<uint64_t>(consensus::params::FEE_RATE_PER_KB, rate_per_kb);
+    const uint64_t fee = utils::mul_div_u64_ceil(tx_size, rate, 1000u);
+    if (fee > static_cast<uint64_t>((std::numeric_limits<Amount>::max)())) {
+        return 0;
+    }
+    return std::max(consensus::params::MIN_TX_FEE, static_cast<Amount>(fee));
+}
+
 bool within_max_tx_size(const core::Transaction& tx) {
     try {
         return tx.serialize().size() <= consensus::params::MAX_TX_SIZE;
@@ -59,7 +71,7 @@ Amount Wallet::estimate_required_fee(
             return 0;
         }
 
-        auto utxos = select_utxos(amount, fee, chain_state, nullptr, pending);
+        auto utxos = select_utxos(amount, fee, chain_state, pending);
         if (utxos.empty()) {
             return fee;
         }
@@ -77,25 +89,11 @@ Amount Wallet::estimate_required_fee(
             !checked_sub_amount(total_input, total_required, change)) {
             return 0;
         }
-        size_t output_count = 1; // получатель
-        if (change >= static_cast<Amount>(consensus::params::DUST_LIMIT)) {
-            output_count += 1; // сдача
-        }
-
-        size_t tx_size = consensus::params::TX_BASE_SIZE +
-            input_count * consensus::params::TX_INPUT_SIZE +
-            output_count * consensus::params::TX_OUTPUT_SIZE;
-
-        const uint64_t rate = static_cast<uint64_t>(consensus::params::FEE_RATE_PER_KB);
-        const uint64_t calculated_fee = utils::mul_div_u64_ceil(
-            static_cast<uint64_t>(tx_size),
-            rate,
-            1000u
-        );
-        if (calculated_fee > static_cast<uint64_t>((std::numeric_limits<Amount>::max)())) {
+        const Amount size_fee = payment_size_fee(
+            input_count, change >= static_cast<Amount>(consensus::params::DUST_LIMIT));
+        if (size_fee == 0) {
             return 0;
         }
-        const Amount size_fee = static_cast<Amount>(calculated_fee);
         const Amount fee_needed = std::max(fee_floor, size_fee);
 
         if (fee_needed == fee) {
@@ -129,58 +127,85 @@ bool Wallet::create_transaction_with_change(
     core::Transaction& tx,
     std::span<const core::Transaction> pending
 ) {
-    if (!chain_state) {
-        GEO_LOG_ERROR("wallet", "create_transaction_with_change: chain_state is null");
-        return false;
-    }
-    if (!crypto::verify_address(to_address)) {
-        return false;
-    }
-    if (!change_address.empty() && !crypto::verify_address(change_address)) {
-        return false;
-    }
-    if (amount < static_cast<Amount>(consensus::params::DUST_LIMIT) || fee < 0) {
-        return false;
+    auto payment = preview_payment(to_address, amount, fee, chain_state, pending, 0, change_address);
+    return payment && sign_payment(*payment, chain_state, tx);
+}
+
+std::optional<PaymentPreview> Wallet::preview_payment(
+    const Address& recipient, Amount amount, Amount fee,
+    std::shared_ptr<state::ChainState> chain_state,
+    std::span<const core::Transaction> pending,
+    uint64_t rate_per_kb, const Address& change_address
+) const {
+    Amount required = 0;
+    if (!chain_state || !crypto::verify_address(recipient) ||
+        (!change_address.empty() && !crypto::verify_address(change_address)) ||
+        amount < static_cast<Amount>(consensus::params::DUST_LIMIT) || fee < 0 ||
+        !checked_add_amount(amount, fee, required)) {
+        return std::nullopt;
     }
 
-    Amount total_required = 0;
-    if (!checked_add_amount(amount, fee, total_required)) {
-        return false;
-    }
-
-    if (SyncDebugEnabled()) {
-        GEO_LOG_DEBUG(
-            "wallet",
-            "create_transaction_with_change: to_address=" << to_address.str()
-                << ", amount=" << amount
-                << ", fee=" << fee
-        );
-    }
-
-    // Выбираем UTXO
-    std::map<Address, secure_bytes> used_keys;
-    auto utxos = select_utxos(amount, fee, chain_state, &used_keys, pending);
+    const auto utxos = select_utxos(amount, fee, chain_state, pending);
     if (utxos.empty() || utxos.size() > consensus::params::MAX_TX_INPUTS) {
-        GEO_LOG_ERROR("wallet", "create_transaction_with_change: No valid UTXO set selected");
-        return false;
+        return std::nullopt;
     }
-
-    if (SyncDebugEnabled()) {
-        GEO_LOG_DEBUG("wallet", "create_transaction_with_change: Selected " << utxos.size() << " UTXOs");
-    }
-
-    // Вычисляем общую сумму входов
-    Amount total_input = 0;
+    PaymentPreview payment;
+    payment.recipient = recipient;
+    payment.amount = amount;
+    payment.requested_fee = payment.actual_fee = fee;
+    payment.inputs.reserve(utxos.size());
     for (const auto& utxo : utxos) {
-        if (!checked_accumulate_nonnegative(total_input, utxo.value)) {
-            return false;
+        if (!checked_accumulate_nonnegative(payment.total_input, utxo.value)) {
+            return std::nullopt;
         }
-    }
-    if (total_input < total_required) {
-        return false;
+        payment.inputs.push_back({utxo.tx_hash, utxo.vout, utxo.address, utxo.value});
     }
 
-    // Создаем транзакцию
+    Amount remainder = 0;
+    if (payment.total_input < required ||
+        !checked_sub_amount(payment.total_input, required, remainder)) {
+        return std::nullopt;
+    }
+    if (remainder >= static_cast<Amount>(consensus::params::DUST_LIMIT)) {
+        payment.change = remainder;
+        payment.change_address = change_address.empty() ? utxos.front().address : change_address;
+        if (!crypto::verify_address(payment.change_address)) {
+            return std::nullopt;
+        }
+    } else if (!checked_add_amount(fee, remainder, payment.actual_fee)) {
+        return std::nullopt;
+    }
+    payment.minimum_fee = payment_size_fee(utxos.size(), payment.change > 0, rate_per_kb);
+    if (payment.minimum_fee == 0) {
+        return std::nullopt;
+    }
+    return payment;
+}
+
+PaymentCreationResult Wallet::create_confirmed_payment(
+    const PaymentPreview& confirmed, uint64_t rate_per_kb,
+    std::shared_ptr<state::ChainState> chain_state, core::Transaction& tx,
+    std::span<const core::Transaction> pending
+) {
+    const auto current = preview_payment(confirmed.recipient, confirmed.amount,
+                                         confirmed.requested_fee, chain_state, pending, rate_per_kb);
+    if (!current || *current != confirmed || current->requested_fee < current->minimum_fee) {
+        return PaymentCreationResult::CHANGED;
+    }
+    // Sign the verified selection itself. No further coin selection is allowed.
+    return sign_payment(*current, chain_state, tx)
+        ? PaymentCreationResult::CREATED : PaymentCreationResult::FAILED;
+}
+
+bool Wallet::sign_payment(
+    const PaymentPreview& payment,
+    std::shared_ptr<state::ChainState> chain_state, core::Transaction& tx
+) {
+    if (SyncDebugEnabled()) {
+        GEO_LOG_DEBUG("wallet", "sign_payment: to_address=" << payment.recipient.str()
+            << ", amount=" << payment.amount << ", fee=" << payment.actual_fee
+            << ", inputs=" << payment.inputs.size());
+    }
     core::Transaction built;
     built.version = 2;
     built.type = core::TransactionType::STANDARD;
@@ -189,60 +214,25 @@ bool Wallet::create_transaction_with_change(
     ).count();
     built.lock_time = 0;
 
-    // Добавляем входы
-    for (const auto& utxo : utxos) {
+    std::vector<Address> input_addresses;
+    input_addresses.reserve(payment.inputs.size());
+    for (const auto& utxo : payment.inputs) {
         core::TxInput input;
         input.prev_tx_hash = utxo.tx_hash;
         input.vout = utxo.vout;
         built.inputs.push_back(input);
+        input_addresses.push_back(utxo.address);
     }
 
-    // Добавляем выход получателю
-    core::TxOutput output_to;
-    output_to.value = amount;
-    output_to.address = to_address;
-    built.outputs.push_back(output_to);
-
-    // Добавляем сдачу если нужно; пылевая сдача поглощается комиссией
-    Amount change = 0;
-    if (!checked_sub_amount(total_input, total_required, change)) {
-        return false;
-    }
-    Amount actual_fee = fee;
-    bool has_change_output = false;
-    Address final_change_address;
-    if (change >= static_cast<Amount>(consensus::params::DUST_LIMIT)) {
-        if (!change_address.empty()) {
-            final_change_address = change_address;
-        } else {
-            final_change_address = utxos[0].address;
-        }
-        if (!crypto::verify_address(final_change_address)) {
-            return false;
-        }
-
-        core::TxOutput output_change;
-        output_change.value = change;
-        output_change.address = final_change_address;
-        built.outputs.push_back(output_change);
-        has_change_output = true;
-    } else if (change > 0) {
-        if (!checked_add_amount(actual_fee, change, actual_fee)) {
-            return false;
-        }
-        change = 0;
+    built.outputs.push_back({payment.amount, payment.recipient, {}});
+    if (payment.change > 0) {
+        built.outputs.push_back({payment.change, payment.change_address, {}});
     }
 
     if (!within_max_tx_size(built)) {
         return false;
     }
 
-    // Подписываем транзакцию (каждый вход ключом его владельца)
-    std::vector<Address> input_addresses;
-    input_addresses.reserve(utxos.size());
-    for (const auto& utxo : utxos) {
-        input_addresses.push_back(utxo.address);
-    }
     if (!sign_transaction_with_inputs(built, input_addresses)) {
         return false;
     }
@@ -254,7 +244,7 @@ bool Wallet::create_transaction_with_change(
     WalletTransaction wtx;
     wtx.tx = built;
     wtx.tx_hash = built.get_hash();
-    if (has_change_output && has_key(final_change_address)) {
+    if (payment.change > 0 && has_key(payment.change_address)) {
         wtx.change_outputs.push_back(1);
     }
     wtx.block_height = 0;  // Еще не в блоке
@@ -262,22 +252,22 @@ bool Wallet::create_transaction_with_change(
         std::chrono::system_clock::now().time_since_epoch()
     ).count();
     const int64_t credit = get_credit(wtx);
-    if (!checked_sub_amount(credit, total_input, wtx.amount)) {
+    if (!checked_sub_amount(credit, payment.total_input, wtx.amount)) {
         return false;
     }
-    wtx.fee = static_cast<uint64_t>(actual_fee);
+    wtx.fee = static_cast<uint64_t>(payment.actual_fee);
     wtx.is_coinbase = false;
     wtx.memo = "";
 
     tx = std::move(built);
 
     // Отмечаем адреса как использованные
-    for (const auto& [address, key] : used_keys) {
-        const_cast<Wallet*>(this)->mark_address_used(address);
+    for (const auto& address : std::set<Address>(input_addresses.begin(), input_addresses.end())) {
+        mark_address_used(address);
     }
 
     // Добавляем транзакцию в историю кошелька
-    const_cast<Wallet*>(this)->add_transaction(wtx);
+    add_transaction(wtx);
     return true;
 }
 
@@ -666,7 +656,6 @@ std::vector<state::UTXO> Wallet::select_utxos(
     Amount amount,
     Amount fee,
     std::shared_ptr<state::ChainState> chain_state,
-    std::map<Address, secure_bytes>* used_keys,
     std::span<const core::Transaction> pending
 ) const {
     if (!chain_state || amount < 0 || fee < 0) {
@@ -679,14 +668,8 @@ std::vector<state::UTXO> Wallet::select_utxos(
     // across a chainstate call. Fee estimation does not need private keys.
     const auto spendable_addresses = get_spendable_addresses();
     for (const auto& address : spendable_addresses) {
-        bytes private_key;
-        utils::ScopedContainerCleanser private_key_cleanser(private_key);
-        auto selected = select_utxos_for_address(
-            address, amount, fee, chain_state, used_keys ? &private_key : nullptr, pending);
+        auto selected = select_utxos_for_address(address, amount, fee, chain_state, nullptr, pending);
         if (!selected.empty()) {
-            if (used_keys) {
-                (*used_keys)[address].assign(private_key.begin(), private_key.end());
-            }
             return selected;
         }
     }
@@ -731,23 +714,6 @@ std::vector<state::UTXO> Wallet::select_utxos(
             return {};
         }
         if (total >= needed) {
-            if (used_keys) {
-                std::map<Address, secure_bytes> resolved_keys;
-                for (const auto& s : selected) {
-                    if (resolved_keys.find(s.address) != resolved_keys.end()) {
-                        continue;
-                    }
-                    bytes private_key;
-                    utils::ScopedContainerCleanser private_key_cleanser(private_key);
-                    if (!get_private_key(s.address, private_key)) {
-                        return {};
-                    }
-                    resolved_keys[s.address].assign(private_key.begin(), private_key.end());
-                }
-                for (auto& [addr, key] : resolved_keys) {
-                    (*used_keys)[addr] = std::move(key);
-                }
-            }
             return selected;
         }
     }

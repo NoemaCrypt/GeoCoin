@@ -29,6 +29,7 @@
 #include <QDebug>
 #include <QFile>
 #include <QFileInfo>
+#include <QUrl>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonArray>
@@ -67,28 +68,41 @@ namespace {
 using namespace geocoin;
 using namespace geocoin::wallet;
 
+bool openNftImage(const QString& imageUri, const QString& dataDir, QFile& file)
+{
+    const QString uri = imageUri.trimmed();
+    QString path;
+    if (uri.startsWith(QStringLiteral("local://"), Qt::CaseInsensitive)) {
+        if (dataDir.isEmpty()) return false;
+        QString rel = uri.mid(QStringLiteral("local://").size());
+        while (rel.startsWith('/')) rel.remove(0, 1);
+        const QString cleaned = QDir::cleanPath(rel);
+        if (cleaned.startsWith("..") || QDir::isAbsolutePath(cleaned)) return false;
+        path = QDir(dataDir).filePath(cleaned);
+    } else if (uri.startsWith(QStringLiteral("file://"), Qt::CaseInsensitive)) {
+        const QUrl url(uri);
+        if (!url.isLocalFile() || !url.host().isEmpty()) return false;
+        path = url.toLocalFile();
+    } else {
+        return false;
+    }
+    file.setFileName(path);
+    return QFileInfo(file).isFile() && file.open(QIODevice::ReadOnly) && !file.peek(1).isEmpty();
+}
+
 bool computeContentHashHexFromImageUri(
     const QString& imageUri,
     const QString& dataDir,
     std::string& outHex
 ) {
-    QString path;
-    if (imageUri.startsWith("local://")) {
-        // local://nft_images/<file> -> <dataDir>/nft_images/<file>
-        const QString rel = imageUri.mid(QString("local://").size());
-        path = QDir(dataDir).filePath(rel);
-    } else if (imageUri.startsWith("file://")) {
-        const QUrl url(imageUri);
-        path = url.toLocalFile();
-    } else {
-        return false;
-    }
-
-    QFile f(path);
-    if (!f.open(QIODevice::ReadOnly)) {
+    QFile f;
+    if (!openNftImage(imageUri, dataDir, f)) {
         return false;
     }
     const QByteArray bytesArr = f.readAll();
+    if (bytesArr.isEmpty() || f.error() != QFileDevice::NoError) {
+        return false;
+    }
     f.close();
 
     geocoin::bytes b(bytesArr.begin(), bytesArr.end());
@@ -342,6 +356,12 @@ bool parseCommitmentDraft(
 
 } // namespace
 
+QString WalletModel::readableNftImagePath(const QString& imageUri) const
+{
+    QFile file;
+    return openNftImage(imageUri, dataDirectory_, file) ? file.fileName() : QString();
+}
+
 WalletModel::StatusCode WalletModel::createNft(const QString& name,
                                                const QString& description,
                                                const QString& imageUri,
@@ -359,15 +379,11 @@ WalletModel::StatusCode WalletModel::createNft(const QString& name,
     if (!chain_state_) {
         return TransactionCreationFailed;
     }
-    if (fee < nftRelayFee()) {
+    if (fee < nftRelayFee() || royaltyPercent > 100) {
         return InvalidAmount;
     }
     if (fee > cachedBalance) {
         return AmountWithFeeExceedsBalance;
-    }
-
-    if (!authorizeSigningPassword(password)) {
-        return TransactionCreationFailed;
     }
 
     try {
@@ -376,12 +392,10 @@ WalletModel::StatusCode WalletModel::createNft(const QString& name,
         meta.description = description.toStdString();
         meta.image_uri = imageUri.toStdString();
 
-        // Consensus commitment to content bytes (SHA-256 hex)
-        std::string contentHashHex;
-        if (!computeContentHashHexFromImageUri(imageUri, dataDirectory_, contentHashHex)) {
+        // Reopen after the password prompt and commit only a complete read.
+        if (!computeContentHashHexFromImageUri(imageUri, dataDirectory_, meta.content_hash)) {
             return TransactionCreationFailed;
         }
-        meta.content_hash = contentHashHex;
 
         meta.geometry = geocoin::nft::coordinates::canonicalize_geometry(geometry);
         if (!geocoin::nft::coordinates::validate_geometry(meta.geometry)) {
@@ -405,10 +419,14 @@ WalletModel::StatusCode WalletModel::createNft(const QString& name,
             meta.cadastral = cadastral;
         }
 
+        if (!authorizeSigningPassword(password)) {
+            return TransactionCreationFailed;
+        }
         geocoin::wallet::WalletApplicationService useCases(
             wallet_, chain_state_, nodeServices_.mutations
         );
-        const auto created = useCases.create_nft(meta, royaltyPercent, fee, pendingTransactions());
+        const quint32 royaltyBasisPoints = royaltyPercent * 100u;
+        const auto created = useCases.create_nft(meta, royaltyBasisPoints, fee, pendingTransactions());
         if (!created.succeeded()) {
             return TransactionCreationFailed;
         }
@@ -1043,48 +1061,83 @@ bool WalletModel::submitTransaction(const geocoin::core::Transaction& transactio
     return useCases.submit(transaction).succeeded();
 }
 
-WalletModel::StatusCode WalletModel::sendCoins(const QString &address, qint64 amount, qint64 fee, const QString &password)
-{
-    if (!wallet_) {
-        return TransactionCreationFailed;
-    }
-
-    if (!chain_state_) {
-        return TransactionCreationFailed;
-    }
-
-    if (amount <= 0 || fee < 0) {
-        return InvalidAmount;
-    }
-
-    const qint64 requiredFee = estimateFee(amount);
-    if (requiredFee <= 0) {
-        return TransactionCreationFailed;
-    }
-    fee = qMax(fee, requiredFee);
-
+WalletModel::StatusCode WalletModel::previewPayment(
+    const QString& address, qint64 amount, qint64 fee, geocoin::wallet::PaymentPreview& preview
+) const {
+    preview = {};
     qint64 total = 0;
-    if (!GUIUtil::addAmounts(amount, fee, total)) {
+    if (amount < static_cast<qint64>(geocoin::consensus::params::DUST_LIMIT) ||
+        fee < 0 || !GUIUtil::addAmounts(amount, fee, total)) {
         return InvalidAmount;
+    }
+    const geocoin::Address recipient(address.toStdString());
+    if (!geocoin::crypto::verify_address(recipient)) {
+        return InvalidAddress;
+    }
+    preview.minimum_fee = standardRelayFee();
+    if (fee < preview.minimum_fee) {
+        return FeeBelowMinimum;
     }
     if (total > cachedBalance) {
         return AmountWithFeeExceedsBalance;
     }
-
-    if (!authorizeSigningPassword(password)) {
+    if (!wallet_ || !chain_state_) {
         return TransactionCreationFailed;
     }
+    try {
+        auto payment = wallet_->preview_payment(recipient, amount, fee, chain_state_, pendingTransactions(),
+            geocoin::network::fee_policy::recommended_rate_per_kb(mempool_.get()));
+        if (!payment) {
+            return TransactionCreationFailed;
+        }
+        preview = std::move(*payment);
+        if (fee < preview.minimum_fee) {
+            return FeeBelowMinimum;
+        }
+        return preview.total() > cachedBalance ? AmountWithFeeExceedsBalance : OK;
+    } catch (const std::exception&) {
+        return TransactionCreationFailed;
+    }
+}
 
-    geocoin::Address to_address(address.toStdString());
-    if (to_address.str().empty() || !geocoin::crypto::verify_address(to_address)) {
-        return InvalidAddress;
+WalletModel::StatusCode WalletModel::sendCoins(
+    const QString& address, qint64 amount, qint64 fee, const QString& password
+) {
+    geocoin::wallet::PaymentPreview preview;
+    const auto status = previewPayment(address, amount, fee, preview);
+    if (status != OK) {
+        return status;
+    }
+    // A caller without an interactive preview approved only the supplied fee.
+    if (preview.actual_fee != fee) {
+        return PaymentRequestExpired;
+    }
+    return sendCoins(preview, password);
+}
+
+WalletModel::StatusCode WalletModel::sendCoins(
+    const geocoin::wallet::PaymentPreview& confirmed, const QString& password
+) {
+    geocoin::wallet::PaymentPreview current;
+    if (previewPayment(QString::fromStdString(confirmed.recipient.str()), confirmed.amount,
+                       confirmed.requested_fee, current) != OK || current != confirmed) {
+        return PaymentRequestExpired;
+    }
+    if ((!password.isEmpty() && isWalletEncrypted() && !verifyPassword(password)) ||
+        !authorizeSigningPassword(password)) {
+        return IncorrectPassword;
     }
 
     try {
         geocoin::wallet::WalletApplicationService useCases(
             wallet_, chain_state_, nodeServices_.mutations
         );
-        const auto created = useCases.create_payment(to_address, amount, fee, pendingTransactions());
+        // Password authorization can take time. Recheck in the builder immediately before signing.
+        const auto created = useCases.create_confirmed_payment(confirmed,
+            geocoin::network::fee_policy::recommended_rate_per_kb(mempool_.get()), pendingTransactions());
+        if (created.error == geocoin::wallet::WalletUseCaseError::PAYMENT_CHANGED) {
+            return PaymentRequestExpired;
+        }
         if (!created.succeeded()) {
             return TransactionCreationFailed;
         }

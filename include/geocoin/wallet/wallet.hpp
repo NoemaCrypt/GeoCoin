@@ -114,6 +114,32 @@ struct WalletBlockLocation {
     Timestamp time = 0;
 };
 
+// Public payment data only. A confirmation binds the exact ordered inputs
+// and outputs, including the fee absorbed from a sub-dust remainder.
+struct PaymentPreview {
+    struct Input {
+        Hash256 tx_hash;
+        uint32_t vout;
+        Address address;
+        Amount value;
+        bool operator==(const Input&) const = default;
+    };
+    std::vector<Input> inputs;
+    Address recipient;
+    Amount amount = 0;
+    Amount requested_fee = 0;
+    Amount minimum_fee = 0;
+    Amount actual_fee = 0;
+    Amount total_input = 0;
+    Amount change = 0;
+    Address change_address;
+
+    Amount total() const { return total_input - change; }
+    bool operator==(const PaymentPreview&) const = default;
+};
+
+enum class PaymentCreationResult { CREATED, CHANGED, FAILED };
+
 struct WalletTransaction {
     core::Transaction tx;
     Hash256 tx_hash;
@@ -305,6 +331,19 @@ public:
         std::span<const core::Transaction> pending = {},
         Amount minimum_fee = 0
     ) const;
+
+    std::optional<PaymentPreview> preview_payment(
+        const Address& recipient, Amount amount, Amount fee,
+        std::shared_ptr<state::ChainState> chain_state,
+        std::span<const core::Transaction> pending = {},
+        uint64_t rate_per_kb = 0, const Address& change_address = {}
+    ) const;
+
+    PaymentCreationResult create_confirmed_payment(
+        const PaymentPreview& confirmed, uint64_t rate_per_kb,
+        std::shared_ptr<state::ChainState> chain_state, core::Transaction& tx,
+        std::span<const core::Transaction> pending = {}
+    );
 
     /**
      * @brief Создать и подписать транзакцию
@@ -824,6 +863,10 @@ private:
     bytes password_salt_;
     uint32_t password_kdf_iterations_ = 0;
 
+    bool sign_payment(const PaymentPreview& payment,
+                      std::shared_ptr<state::ChainState> chain_state,
+                      core::Transaction& tx);
+
     /**
      * @brief Выбрать UTXO для транзакции
      */
@@ -831,7 +874,6 @@ private:
         Amount amount,
         Amount fee,
         std::shared_ptr<state::ChainState> chain_state,
-        std::map<Address, secure_bytes>* used_keys = nullptr,
         std::span<const core::Transaction> pending = {}
     ) const;
 

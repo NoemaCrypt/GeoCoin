@@ -13,6 +13,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
@@ -391,7 +392,7 @@ void test_connect_to_peer_rejects_when_not_running()
     }
 }
 
-void test_connect_only_autoconnect_records_manual_attempt()
+void test_connect_only_autoconnect_records_manual_attempt(bool disable_in_file)
 {
     const auto dir = make_temp_dir("geocoin-node-connections-connect-only");
     std::error_code ec;
@@ -400,12 +401,18 @@ void test_connect_only_autoconnect_records_manual_attempt()
             "127.0.0.1:" + std::to_string(geocoin::test::find_free_port());
 
         auto config = base_config(dir);
-        config.enable_auto_connect = true;
+        config.enable_auto_connect = disable_in_file;
+        if (disable_in_file) {
+            std::filesystem::create_directories(dir / config.network);
+            std::ofstream conf(dir / config.network / "geocoin.conf");
+            expect(static_cast<bool>(conf << "no-auto-connect=1\n"), "write no-auto-connect config");
+        }
         config.connect_nodes = {target, target};
         config.max_outbound_peers = 1;
 
         geocoin::node::Node node(config);
         expect(node.start(make_key(0x44)), "connect-only node starts");
+        expect(!node.get_config().enable_auto_connect, "explicit peers keep automatic discovery disabled");
         expect(node.get_status().running, "connect-only status reports running");
 
         geocoin::network::PeerOutboundAttemptInfo attempt;
@@ -561,6 +568,40 @@ void test_manual_connect_success_records_addrman()
         std::filesystem::remove_all(dir, ec);
         throw;
     }
+}
+
+void test_one_try_disconnect_does_not_schedule_reconnect()
+{
+    const auto dir = make_temp_dir("geocoin-node-connections-onetry");
+    std::error_code ec;
+    try {
+        SingleAcceptServer acceptor;
+        acceptor.start();
+        const std::string target = "127.0.0.1:" + std::to_string(acceptor.port());
+        auto config = base_config(dir);
+        config.network = "degree-load";
+        config.outbound_connect_timeout_ms = 250;
+        geocoin::node::Node node(config);
+        expect(node.start(make_key(0x4a)), "onetry node starts");
+        const auto peers = node.get_peer_manager();
+        expect(peers->connect_to_node(target, {}) && wait_for_connected_peer(node, target),
+               "onetry connects to loopback peer");
+        // Give the running node time to observe the live connection, then
+        // wait for its update loop to process the remote close.
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        acceptor.stop();
+        for (int i = 0; i < 60 && peers->get_stats().outbound_peers; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        expect(peers->get_stats().outbound_peers == 0, "onetry peer disconnected");
+        expect(!geocoin::node::NodeTestAccess::reconnect_target_contains(node, target),
+               "onetry must not create a persistent reconnect target");
+        node.stop();
+    } catch (...) {
+        std::filesystem::remove_all(dir, ec);
+        throw;
+    }
+    std::filesystem::remove_all(dir, ec);
 }
 
 void test_submit_transaction_lookup_and_block_callbacks()
@@ -1135,10 +1176,12 @@ int main()
     try {
         test_connect_to_peer_rejects_when_not_running();
         test_chain_event_dispatcher_never_blocks_writer_and_reports_gap();
-        test_connect_only_autoconnect_records_manual_attempt();
+        test_connect_only_autoconnect_records_manual_attempt(false);
+        test_connect_only_autoconnect_records_manual_attempt(true);
         test_seed_autoconnect_records_config_seed_attempt();
         test_seed_autoconnect_success_records_addrman();
         test_manual_connect_success_records_addrman();
+        test_one_try_disconnect_does_not_schedule_reconnect();
         test_submit_transaction_lookup_and_block_callbacks();
         test_f_node_03_closed_storage_reads_and_concurrent_stop();
         test_f_node_04_concurrent_stop_during_start();

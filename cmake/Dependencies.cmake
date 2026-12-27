@@ -204,6 +204,24 @@ else()
     set(_geocoin_rocksdb_check_includes "${ROCKSDB_INCLUDE_DIR}")
 endif()
 
+# Record the libraries selected by this Linux configure for the release SBOM.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(_rocks_version "${RocksDB_VERSION}")
+    if(NOT _rocks_version)
+        set(_rocks_version "${rocksdb_VERSION}")
+    endif()
+    if(NOT _rocks_version AND EXISTS "${ROCKSDB_INCLUDE_DIR}/rocksdb/version.h")
+        foreach(_part MAJOR MINOR PATCH)
+            file(STRINGS "${ROCKSDB_INCLUDE_DIR}/rocksdb/version.h" _line
+                 REGEX "^#define ROCKSDB_${_part} +[0-9]+")
+            string(REGEX MATCH "[0-9]+" _rocks_${_part} "${_line}")
+        endforeach()
+        set(_rocks_version "${_rocks_MAJOR}.${_rocks_MINOR}.${_rocks_PATCH}")
+    endif()
+    file(WRITE "${CMAKE_BINARY_DIR}/geocoin-dependencies.json"
+         "{\"openssl\":\"${OPENSSL_VERSION}\",\"rocksdb\":\"${_rocks_version}\"}\n")
+endif()
+
 # macOS/arm64: the Homebrew rocksdb bottle records its bz2 dependency as a
 # literal .tbd path from the SDK the bottle was built against (e.g.
 # .../SDKs/MacOSX26.sdk/usr/lib/libbz2.tbd), which goes stale after Xcode

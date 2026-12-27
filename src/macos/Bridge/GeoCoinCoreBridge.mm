@@ -7,6 +7,8 @@
 #include "miningpage.h"
 #include "transactiontablemodel.h"
 #include "walletmodel.h"
+#include "sendcoinspage.h"
+#include "geocoin/wallet/wallet.hpp"
 #include "geocoin/crypto/addresses.hpp"
 
 #include <QCoreApplication>
@@ -412,21 +414,26 @@ static NSArray<NSDictionary<NSString*, NSString*>*>* GeoTableSnapshot(QAbstractI
         report(translate(@"Enter a valid positive amount and fee."));
         return;
     }
-    const qint64 minimum = model->estimateFee(amount);
-    if (minimum <= 0 || fee < minimum) {
-        report(GeoString(QStringLiteral("Fee below the current relay minimum of %1 GC.")
-            .arg(GUIUtil::formatAmount(qMax(minimum, model->standardRelayFee())))));
+    geocoin::wallet::PaymentPreview payment;
+    const auto previewStatus = model->previewPayment(address, amount, fee, payment);
+    if (previewStatus == WalletModel::FeeBelowMinimum) {
+        report(GeoString(SendCoinsPage::tr("Fee is below the current relay minimum. Enter at least %1 GC.")
+            .arg(GUIUtil::formatAmount(payment.minimum_fee))));
         return;
     }
-    if (total > model->getBalance()) {
+    if (previewStatus == WalletModel::AmountWithFeeExceedsBalance) {
         report(translate(@"Insufficient balance."));
+        return;
+    }
+    if (previewStatus != WalletModel::OK) {
+        report(previewStatus == WalletModel::InvalidAmount
+            ? translate(@"Invalid amount.") : translate(@"Transaction creation failed"));
         return;
     }
 
     NSAlert* confirm = [NSAlert new];
     confirm.messageText = translate(@"Confirm Send");
-    confirm.informativeText = GeoString(QStringLiteral("Amount: %1 GC\nFee: %2 GC\nTotal: %3 GC\n\nTo: %4")
-        .arg(GUIUtil::formatAmount(amount), GUIUtil::formatAmount(fee), GUIUtil::formatAmount(total), address));
+    confirm.informativeText = GeoString(SendCoinsPage::confirmationText(payment));
     [confirm addButtonWithTitle:translate(@"Send")].keyEquivalent = @"";
     [confirm addButtonWithTitle:translate(@"Cancel")].keyEquivalent = @"\r";
 
@@ -449,16 +456,17 @@ static NSArray<NSDictionary<NSString*, NSString*>*>* GeoTableSnapshot(QAbstractI
             if (answer == NSAlertFirstButtonReturn) password = QString::fromNSString(field.stringValue);
             field.stringValue = @"";
             if (answer != NSAlertFirstButtonReturn || !model || model->getWalletFilePath() != walletPath) return;
-            if (!model->verifyPassword(password)) {
-                report(translate(@"Incorrect password. Transaction cancelled."));
-                return;
-            }
+            if (password.isEmpty()) return;
         }
-        const auto status = model->sendCoins(address, amount, fee, password);
+        const auto status = model->sendCoins(payment, password);
         GUIUtil::cleanseQString(password);
         if (status == WalletModel::OK) {
             if (completion) completion();
             report(translate(@"Transaction sent."));
+        } else if (status == WalletModel::PaymentRequestExpired) {
+            report(translate(@"The payment inputs or fee changed. Review the payment and confirm again."));
+        } else if (status == WalletModel::IncorrectPassword) {
+            report(translate(@"Incorrect password. Transaction cancelled."));
         } else if (status == WalletModel::WalletSaveFailed) {
             if (completion) completion();
             if (self.onMessage) {

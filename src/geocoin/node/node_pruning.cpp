@@ -20,8 +20,13 @@ PrunedDataInfo Node::get_pruned_data_info() const {
     info.tip_height = get_active_height();
     info.first_available_height = 0;
 
-    if (info.enabled && info.retention > 0 && info.tip_height + 1 > info.retention) {
+    if (info.enabled && info.retention > 0 && info.tip_height >= info.retention) {
         info.first_available_height = info.tip_height - info.retention + 1;
+    }
+    // Widening the configured window cannot restore previously deleted bodies.
+    if (info.enabled && block_storage_ && block_storage_->is_open()) {
+        info.first_available_height = std::max(
+            info.first_available_height, block_storage_->block_body_prune_next_height());
     }
     return info;
 }

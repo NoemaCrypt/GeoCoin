@@ -3,9 +3,9 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 GEO_BUILD_DIR="${GEO_BUILD_DIR:-$ROOT_DIR/out/build/linux-release-gui}"
-LIBGEO_BUILD_DIR="${LIBGEO_BUILD_DIR:-$ROOT_DIR/libgeo/out/build/linux-release}"
 BUNDLE_PROFILE="${BUNDLE_PROFILE:-user}"
 PYTHON_BIN="${PYTHON_BIN:-python3}"
+LIBGEO_BUILD_DIR="${LIBGEO_BUILD_DIR:-$("$PYTHON_BIN" "$ROOT_DIR/scripts/prepare_libgeo.py" --path-only)/out/build/linux-release}"
 case "$BUNDLE_PROFILE" in
   user) SUFFIX="" ;;
   admin|sdk) SUFFIX="-$BUNDLE_PROFILE" ;;
@@ -33,9 +33,17 @@ if [[ "$OUT_DIR" == "$(realpath -m "$GEO_BUILD_DIR")" || "$OUT_DIR" == "$(realpa
   echo "Output directory must differ from the build directories" >&2
   exit 2
 fi
-if [[ "$BUNDLE_PROFILE" == sdk && ! -f "$LIBGEO_BUILD_DIR/libgeo.so" ]]; then
-  echo "libgeo.so was not found at $LIBGEO_BUILD_DIR" >&2
-  exit 1
+if [[ "$BUNDLE_PROFILE" == sdk ]]; then
+  sdk_library="$LIBGEO_BUILD_DIR/libgeo.so"
+  if [[ ! -f "$sdk_library" ]]; then
+    echo "libgeo.so was not found at $LIBGEO_BUILD_DIR" >&2
+    exit 1
+  fi
+  sdk_soname="$(patchelf --print-soname "$sdk_library")"
+  if [[ ! "$sdk_soname" =~ ^libgeo\.so\.[0-9]+$ ]]; then
+    echo "Invalid libgeo SONAME: $sdk_soname" >&2
+    exit 1
+  fi
 fi
 
 rm -rf "$OUT_DIR"
@@ -44,7 +52,10 @@ mkdir -p "$OUT_DIR/bin" "$OUT_DIR/lib"
   --profile "$BUNDLE_PROFILE" --platform linux --build-dir "$GEO_BUILD_DIR" --output "$OUT_DIR"
 
 if [[ "$BUNDLE_PROFILE" == sdk ]]; then
-  cp -f "$LIBGEO_BUILD_DIR/libgeo.so" "$OUT_DIR/lib/"
+  # The linker opens libgeo.so, while the runtime loader requests its SONAME.
+  # Portable archives require ordinary files under both names.
+  cp -L "$sdk_library" "$OUT_DIR/lib/libgeo.so"
+  cp -L "$sdk_library" "$OUT_DIR/lib/$sdk_soname"
 fi
 
 if [[ "$BUNDLE_PROFILE" == user ]]; then

@@ -62,6 +62,31 @@ WalletTransactionResult WalletApplicationService::create_payment(
     }
 }
 
+WalletTransactionResult WalletApplicationService::create_confirmed_payment(
+    const PaymentPreview& confirmed,
+    uint64_t rate_per_kb,
+    std::span<const core::Transaction> pending
+) const {
+    if (!wallet_ || !chain_state_) {
+        return unavailable_result();
+    }
+    try {
+        WalletTransactionResult result;
+        const auto status = wallet_->create_confirmed_payment(
+            confirmed, rate_per_kb, chain_state_, result.transaction, pending);
+        if (status == PaymentCreationResult::CHANGED) {
+            return {WalletUseCaseError::PAYMENT_CHANGED, "Payment requires a new confirmation"};
+        }
+        if (status != PaymentCreationResult::CREATED) {
+            return creation_failed("Wallet could not create payment transaction");
+        }
+        result.txid = result.transaction.get_hash();
+        return result;
+    } catch (const std::exception& error) {
+        return creation_failed(error.what());
+    }
+}
+
 WalletTransactionResult WalletApplicationService::create_nft(
     nft::NFTMetadata metadata,
     uint32_t royalty_percent,

@@ -64,10 +64,6 @@ void RPCServer::register_blockchain_availability_methods() {
                     throw RPCException(RPC_INVALID_PARAMETER, "Неверный hash");
                 }
                 has_hash = true;
-                if (const auto* index = blockchain.find_block_index(hash)) {
-                    height = index->height;
-                    has_height = true;
-                }
             } else {
                 height = static_cast<Height>(required_u64_value(query, "height должен быть числом"));
                 has_height = true;
@@ -79,15 +75,19 @@ void RPCServer::register_blockchain_availability_methods() {
             const node::PrunedDataInfo info = node_services_.info
                 ? node_services_.info->get_pruned_data_info()
                 : node::PrunedDataInfo{};
-            const bool in_active_chain = has_hash && blockchain.get_block_position(hash).in_active_chain;
-            const bool pruned = node_services_.info && has_height &&
-                node_services_.info->is_height_pruned_for_api(height);
+            const auto position = has_hash ? blockchain.get_block_position(hash) : core::BlockPositionSnapshot{};
+            if (!has_height && position.indexed) {
+                height = position.height;
+                has_height = true;
+            }
+            const bool in_active_chain = position.in_active_chain;
+            const bool pruned = info.enabled && has_height && height < info.first_available_height;
 
             json result;
             result["query"] = query;
             result["found"] = in_active_chain;
             result["in_active_chain"] = in_active_chain;
-            result["available"] = in_active_chain && !pruned;
+            result["available"] = in_active_chain && position.has_data && !pruned;
             result["pruned"] = pruned;
             result["node_type"] = info.enabled ? "pruned" : "full";
             result["first_available_height"] = info.first_available_height;
@@ -103,6 +103,8 @@ void RPCServer::register_blockchain_availability_methods() {
                 result["reason"] = "not_found_in_active_chain";
             } else if (pruned && node_services_.info) {
                 result["reason"] = node_services_.info->describe_pruned_api_error(height);
+            } else if (!position.has_data) {
+                result["reason"] = "block_data_unavailable";
             } else {
                 result["reason"] = "available";
             }
@@ -155,9 +157,10 @@ void RPCServer::register_blockchain_availability_methods() {
                 Hash256 hash{};
                 json item;
                 item["height"] = h;
-                item["available"] = !node_services_.info ||
-                    !node_services_.info->is_height_pruned_for_api(h);
+                item["available"] = false;
                 if (blockchain.get_active_block_hash_by_height(h, hash)) {
+                    const auto position = blockchain.get_block_position(hash);
+                    item["available"] = position.in_active_chain && position.has_data;
                     item["hash"] = hash256_to_hex_string(hash);
                 }
                 blocks.push_back(std::move(item));

@@ -153,20 +153,7 @@ def main() -> int:
         nodes.append(node1)
         wait_for_rpc(node1, args.timeout)
 
-        node2 = start_node(args, root, "node2", ports[2], ports[3], connect_to=ports[0])
-        nodes.append(node2)
-        wait_for_rpc(node2, args.timeout)
-
-        try:
-            rpc_call(node1["url"], node1["user"], node1["password"], "addnode", [f"127.0.0.1:{ports[2]}", "onetry"])
-        except Exception:
-            pass
-        peers1 = wait_for_peer(node1, args.timeout)
-        peers2 = wait_for_peer(node2, args.timeout)
-
         wallet1 = rpc_call(node1["url"], node1["user"], node1["password"], "createwallet")
-        wallet2 = rpc_call(node2["url"], node2["user"], node2["password"], "createwallet")
-        recipient = rpc_call(node2["url"], node2["user"], node2["password"], "getnewaddress")
 
         primary = run_builder(
             args,
@@ -196,10 +183,26 @@ def main() -> int:
         if funding_blocks > 3:
             mine_blocks(args, node1, primary_address, funding_blocks - 3)
         funded_height = wait_for_height(node1, initial_height + funding_blocks, args.timeout)
-        wait_for_height(node2, funded_height, args.timeout)
+
+        # The CPU fixture can produce the entire maturity window in a burst.
+        # Sync that history over one connection before testing live relay.
+        node2 = start_node(args, root, "node2", ports[2], ports[3], connect_to=ports[0])
+        nodes.append(node2)
+        wait_for_rpc(node2, args.timeout)
+        peers1 = wait_for_peer(node1, args.timeout)
+        peers2 = wait_for_peer(node2, args.timeout)
+        wallet2 = rpc_call(node2["url"], node2["user"], node2["password"], "createwallet")
+        recipient = rpc_call(node2["url"], node2["user"], node2["password"], "getnewaddress")
+        synced_height = wait_for_height(node2, funded_height, args.timeout)
+        hashes = [rpc_call(n["url"], n["user"], n["password"], "getblockhash", [funded_height])
+                  for n in nodes]
+        if synced_height != funded_height or hashes[0] != hashes[1]:
+            raise RuntimeError("funding tips differ after initial sync")
 
         primary_balance = wait_for_address_balance(node1, primary_address, COIN, args.timeout)
         primary_balance_node2 = wait_for_address_balance(node2, primary_address, COIN, args.timeout)
+        if primary_balance != primary_balance_node2:
+            raise RuntimeError("primary balances differ after funding")
 
         draft = rpc_call(
             node1["url"],

@@ -29,6 +29,12 @@ class ReleaseBundles(unittest.TestCase):
         self.build.mkdir()
         self.sdk = self.base / "sdk-build"
         self.sdk.mkdir()
+        header = self.sdk / "include/libgeo/libgeo.h"
+        header.parent.mkdir(parents=True)
+        header.write_text("#define LIBGEO_API_VERSION 1\nunsigned geo_api_version(void);\n", encoding="ascii")
+        source = mock.patch.dict(os.environ, {"LIBGEO_SOURCE_DIR": str(self.sdk)})
+        source.start()
+        self.addCleanup(source.stop)
         for name in ["geocoin-core", "geocoin-node", "geocoin-db", "geocoin-rpc-miner",
                      "geocoin-gpu-miner", "genesis", "mine_genesis", "geocoin-miner", "degree_node", "test_secret"]:
             for extension in ["", ".exe"]:
@@ -42,7 +48,7 @@ class ReleaseBundles(unittest.TestCase):
         output = self.base / (platform + "-" + profile)
         bundle.stage(ROOT, output, self.build, profile, platform)
         if profile == "sdk":
-            paths = ["lib/libgeo.so"] if platform == "linux" else ["lib/geo.lib", "bin/geo.dll"]
+            paths = ["lib/libgeo.so", "lib/libgeo.so.1"] if platform == "linux" else ["lib/geo.lib", "bin/geo.dll"]
             for name in paths:
                 target = output / name
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -148,7 +154,8 @@ class ReleaseBundles(unittest.TestCase):
     def test_rejects_extra_files(self):
         output = self.staged("user", "linux")
         for name in ["WHATS_NEW.txt", "bin/genesis", "wallet.dat", "config/activation-manifest.testing.json",
-                     "include/libgeo/libgeo.h", "lib/libgeo.so", "runtime-dependencies.txt", "bin/degree_node"]:
+                     "include/libgeo/libgeo.h", "lib/libgeo.so", "lib/libgeo.so.1",
+                     "runtime-dependencies.txt", "bin/degree_node"]:
             with self.subTest(name=name):
                 path = output / name
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -162,6 +169,24 @@ class ReleaseBundles(unittest.TestCase):
         (output / "bin/geo.dll").unlink()
         with self.assertRaisesRegex(ValueError, "bin/geo.dll"):
             bundle.check(output, "sdk", "windows")
+
+    def test_linux_sdk_requires_soname_and_header(self):
+        output = self.staged("sdk", "linux")
+        (output / "lib/libgeo.so.1").unlink()
+        with self.assertRaisesRegex(ValueError, "runtime library"):
+            bundle.check(output, "sdk", "linux")
+        (self.sdk / "include/libgeo/libgeo.h").unlink()
+        with self.assertRaisesRegex(ValueError, "libgeo.h"):
+            bundle.stage(ROOT, self.base / "no-header", self.build, "sdk", "linux")
+
+    def test_legacy_build_directory_does_not_shadow_external_sdk(self):
+        with mock.patch.dict(os.environ, {"LIBGEO_SOURCE_DIR": ""}):
+            legacy = self.base / "libgeo/out"
+            legacy.mkdir(parents=True)
+            self.assertEqual(bundle.libgeo_source(self.base), self.base / "out/deps/libgeo")
+            (self.base / "libgeo/CMakeLists.txt").write_text("project(libgeo)")
+            self.assertEqual(bundle.libgeo_source(self.base), self.base / "libgeo")
+            self.assertTrue(legacy.is_dir())
 
     def test_non_wallet_profiles_reject_qt_runtime(self):
         for profile in ["admin", "sdk"]:
@@ -303,8 +328,13 @@ class ReleaseBundles(unittest.TestCase):
             self.assertEqual(calls[1], ("xcrun", "stapler", "staple", app))
             self.assertEqual(calls[2], ("xcrun", "stapler", "validate", app))
 
-    @unittest.skipUnless(os.name != "nt" and shutil.which("patchelf"), "Linux packager needs patchelf")
+    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("patchelf") and shutil.which("cc"),
+                         "Linux packager needs patchelf and cc")
     def test_linux_packager_profiles(self):
+        # Use a different ABI number to catch hardcoded SONAMEs in the packager.
+        subprocess.run(["cc", "-x", "c", "-shared", "-fPIC", "-Wl,-soname,libgeo.so.7",
+                        "-o", self.sdk / "libgeo.so", "-"],
+                       input="unsigned geo_api_version(void) { return 1; }", text=True, check=True)
         plugins = self.base / "qt/platforms"
         plugins.mkdir(parents=True)
         (plugins / "libqoffscreen.so").write_text("Qt fixture")
@@ -319,6 +349,9 @@ class ReleaseBundles(unittest.TestCase):
                                     env=env, text=True, capture_output=True, timeout=30)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             bundle.check(archive, profile, "linux")
+            if profile == "sdk":
+                self.assertEqual((output / "lib/libgeo.so").read_bytes(),
+                                 (output / "lib/libgeo.so.7").read_bytes())
             for binary in ["geocoin-core", "geocoin-node", "geocoin-rpc-miner", "geocoin-gpu-miner", "geocoin-db"]:
                 wrapper = output / binary
                 if wrapper.is_file():

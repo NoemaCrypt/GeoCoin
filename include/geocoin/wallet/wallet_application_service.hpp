@@ -15,6 +15,7 @@ namespace state { class ChainState; }
 namespace wallet {
 
 class Wallet;
+struct PaymentPreview;
 
 enum class WalletUseCaseError {
     NONE,
@@ -24,6 +25,7 @@ enum class WalletUseCaseError {
     INVALID_ARGUMENT,
     CREATION_FAILED,
     SUBMISSION_REJECTED,
+    PAYMENT_CHANGED,
 };
 
 struct WalletTransactionResult {
@@ -53,6 +55,12 @@ public:
         const Address& recipient,
         Amount amount,
         Amount fee,
+        std::span<const core::Transaction> pending = {}
+    ) const;
+
+    WalletTransactionResult create_confirmed_payment(
+        const PaymentPreview& confirmed,
+        uint64_t rate_per_kb,
         std::span<const core::Transaction> pending = {}
     ) const;
 

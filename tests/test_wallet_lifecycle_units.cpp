@@ -766,34 +766,58 @@ void test_utxo_backed_transaction_paths()
     expect(estimated_fee < geocoin::COIN / 1000,
            "typical base payment fee stays below 0.001 GC");
 
-    auto dust_state = make_chain_state();
-    geocoin::wallet::Wallet dust_wallet;
-    expect(dust_wallet.initialize(make_key(83)), "dust-change wallet initializes");
-    const geocoin::Amount dust_remainder =
-        static_cast<geocoin::Amount>(geocoin::consensus::params::DUST_LIMIT) - 1;
-    geocoin::core::Transaction dust_funding;
-    dust_funding.version = 2;
-    dust_funding.type = geocoin::core::TransactionType::STANDARD;
-    dust_funding.timestamp = 83;
-    dust_funding.outputs.push_back({
-        geocoin::COIN + estimated_fee + dust_remainder,
-        dust_wallet.get_address(),
-        {}
-    });
-    geocoin::state::ChainStateTestAccess::seed_funding(*dust_state, dust_funding, 1);
-    geocoin::core::Transaction dust_tx;
-    expect(dust_wallet.create_transaction(
-               recipient,
-               geocoin::COIN,
-               estimated_fee,
-               dust_state,
-               dust_tx
-           ),
-           "wallet builds payment with sub-dust remainder");
-    expect(dust_tx.outputs.size() == 1,
-           "sub-dust remainder is absorbed into the fee instead of creating dust");
-    expect(dust_state->calculate_transaction_fee(dust_tx) == estimated_fee + dust_remainder,
-           "absorbed sub-dust remainder is accounted as miner fee");
+    for (const geocoin::Amount remainder : {0, 1, 999, 1000}) {
+        auto dust_state = make_chain_state();
+        auto dust_wallet = std::make_shared<geocoin::wallet::Wallet>();
+        expect(dust_wallet->initialize(make_key(83)), "dust-change wallet initializes");
+        const auto owner = dust_wallet->get_address();
+        geocoin::core::Transaction funding;
+        funding.timestamp = 83;
+        // Two equally valued outputs let a pending spend change only the selected outpoint.
+        funding.outputs.assign(2, {geocoin::COIN + estimated_fee + remainder, owner, {}});
+        geocoin::state::ChainStateTestAccess::seed_funding(*dust_state, funding, 1);
+        const auto preview = dust_wallet->preview_payment(recipient, geocoin::COIN, estimated_fee, dust_state);
+        expect(preview && preview->inputs.size() == 1, "payment preview selects one spendable input");
+        const bool has_change = remainder >= static_cast<geocoin::Amount>(geocoin::consensus::params::DUST_LIMIT);
+        expect(preview->actual_fee == estimated_fee + (has_change ? 0 : remainder) &&
+               preview->change == (has_change ? remainder : 0),
+               "preview absorbs only positive change below the dust threshold");
+
+        geocoin::wallet::WalletApplicationService service(dust_wallet, dust_state, nullptr);
+        constexpr auto rate = geocoin::consensus::params::FEE_RATE_PER_KB;
+        const auto changed = geocoin::wallet::WalletUseCaseError::PAYMENT_CHANGED;
+        expect(service.create_confirmed_payment(*preview, 2 * rate).error == changed,
+               "a changed fee estimate requires another confirmation");
+        auto altered = *preview;
+        ++altered.actual_fee;
+        expect(service.create_confirmed_payment(altered, rate).error == changed,
+               "a mismatched displayed fee cannot be signed");
+
+        std::vector<geocoin::core::Transaction> pending(1);
+        auto& reserved = pending.front().inputs.emplace_back();
+        reserved.prev_tx_hash = preview->inputs.front().tx_hash;
+        reserved.vout = preview->inputs.front().vout;
+        const auto replacement = dust_wallet->preview_payment(
+            recipient, geocoin::COIN, estimated_fee, dust_state, pending);
+        expect(replacement && replacement->total() == preview->total() && replacement->inputs != preview->inputs,
+               "a replacement input can have the same total");
+        expect(service.create_confirmed_payment(*preview, rate, pending).error == changed,
+               "an equally valued replacement input requires another confirmation");
+        geocoin::wallet::KeyInfo info;
+        expect(dust_wallet->get_transactions({}, 10).empty() && dust_wallet->get_key_info(owner, info) && !info.used,
+               "preview and stale confirmations leave history and address usage untouched");
+
+        const auto created = service.create_confirmed_payment(*preview, rate);
+        const auto& tx = created.transaction;
+        expect(created.succeeded() && tx.outputs.size() == (has_change ? 2u : 1u) && !tx.witnesses.empty(),
+               "confirmed payment signs the expected outputs");
+        const auto fee = dust_state->calculate_transaction_fee(tx);
+        expect(preview->actual_fee == fee && preview->total() == tx.outputs.front().value + fee,
+               "the confirmation matches the signed debit at each dust boundary");
+        const auto history = dust_wallet->get_transactions({}, 10);
+        expect(history.size() == 1 && history.front().amount == -preview->total(),
+               "the wallet records exactly the confirmed debit once");
+    }
 
     geocoin::core::Transaction tx;
     expect(!wallet.create_transaction(recipient, 1 * geocoin::COIN, geocoin::consensus::params::MIN_TX_FEE, nullptr, tx),

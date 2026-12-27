@@ -22,6 +22,7 @@
 #include <QTemporaryDir>
 #include <QStandardPaths>
 #include "geocoin/wallet/wallet.hpp"
+#include "geocoin/consensus/consensus.hpp"
 #include "geocoin/wallet/wallet_persist_internal.hpp"
 #include "geocoin/node/node.hpp"
 #include "geocoin/node/node_key.hpp"
@@ -121,6 +122,73 @@ static void quiesce(WalletModel& model)
         QThread::msleep(1);
     }
     require(model.isQuiesced(), "quiesce did not complete");
+}
+
+// Capture the signed payload, then reject it locally. No test transaction
+// reaches the node's mempool or triggers a wallet save.
+class CaptureSubmission final : public geocoin::services::ChainMutationService {
+public:
+    geocoin::services::BlockSubmissionResult process_block(const geocoin::core::Block&) override { return {}; }
+    geocoin::services::ChainTipActivationResult activate_tip(const geocoin::Hash256&) override { return {}; }
+    geocoin::services::TransactionSubmissionResult admit_transaction(const geocoin::core::Transaction& tx) override {
+        captured = tx;
+        return {geocoin::services::SubmissionOutcome::REJECTED};
+    }
+    std::optional<geocoin::core::Transaction> captured;
+};
+
+static void checkWalletConfirmations(geocoin::node::Node& node, const QString& root)
+{
+    auto components = node.component_handle();
+    auto capture = std::make_shared<CaptureSubmission>();
+    components.services.mutations = capture;
+    auto wallet = std::make_shared<geocoin::wallet::Wallet>();
+    require(wallet->initialize(geocoin::bytes(32, 31)), "payment fixture wallet");
+    auto chain = std::make_shared<geocoin::state::ChainState>(std::make_unique<geocoin::state::MemoryStorage>());
+    chain->set_height(geocoin::consensus::params::COINBASE_MATURITY + 2);
+    const auto funding = geocoin::core::Transaction::create_coinbase(1, wallet->get_address(), 4 * geocoin::COIN);
+    require(chain->apply_transaction(funding, 1, true), "payment fixture funding");
+    components.chain_state = chain;
+    WalletModel model;
+    model.setDataDirectory(root);
+    require(model.setRuntimeContext(wallet, std::move(components)), "payment fixture runtime");
+    QElapsedTimer timer;
+    timer.start();
+    while (model.getBalance() == 0 && timer.elapsed() < 5000) {
+        QCoreApplication::processEvents();
+        QThread::msleep(1);
+    }
+    const auto fee = model.estimateFee(geocoin::COIN);
+    geocoin::wallet::PaymentPreview payment;
+    require(model.previewPayment(model.getAddress(), geocoin::COIN, fee, payment) == WalletModel::OK,
+            "payment model creates a preview");
+    ++payment.minimum_fee;
+    require(model.sendCoins(payment, {}) == WalletModel::PaymentRequestExpired && !capture->captured,
+            "a changed relay estimate requires confirmation before submission");
+    --payment.minimum_fee;
+    const auto replacement = geocoin::core::Transaction::create_coinbase(2, wallet->get_address(), 5 * geocoin::COIN);
+    require(chain->apply_transaction(replacement, 2, true), "payment fixture replacement");
+    require(model.sendCoins(payment, {}) == WalletModel::PaymentRequestExpired && !capture->captured &&
+            wallet->get_transactions({}, 10).empty(), "a changed input produces no signed or pending payment");
+    require(model.sendCoins(model.getAddress(), geocoin::COIN, fee, {}) == WalletModel::TransactionCommitFailed &&
+            capture->captured && !capture->captured->witnesses.empty(), "the E2E send path submits the exact fee");
+
+    QFile image(root + QStringLiteral("/royalty.bin"));
+    require(image.open(QIODevice::WriteOnly) && image.write("fixture") == 7, "NFT fixture file");
+    image.close();
+    geocoin::nft::NFTMetadata::Geometry geometry;
+    geometry.polygons.front().exterior = {
+        {55750000000LL, 37610000000LL}, {55750100000LL, 37610100000LL}, {55749900000LL, 37610200000LL}
+    };
+    for (const quint32 percent : {0u, 5u, 100u}) {
+        capture->captured.reset();
+        const auto status = model.createNft(QStringLiteral("Fixture"), {}, QStringLiteral("local://royalty.bin"),
+                                            {}, {}, geometry, {}, model.nftRelayFee(), percent);
+        require(status == WalletModel::TransactionCommitFailed && capture->captured &&
+                capture->captured->nft_create && capture->captured->nft_create->royalty_percent == percent * 100u,
+                "the signed NFT encodes 0, 5 and 100 percent as 0, 500 and 10000 basis points");
+    }
+    quiesce(model);
 }
 
 static void checkDelayedWalletSnapshot(geocoin::node::Node& node)
@@ -377,7 +445,10 @@ int main(int argc, char** argv)
                 "isolated loadnet config introduced a seed or changed the test port");
             const auto key = geocoin::node::load_or_create_node_key(geocoin::utils::path_from_utf8(nodeDir.toStdString()));
             require(reopened->start_with_result(key).ok(), "node DB remained locked after async shutdown");
-            if (duringSync) checkDelayedWalletSnapshot(*reopened);
+            if (duringSync) {
+                checkDelayedWalletSnapshot(*reopened);
+                checkWalletConfirmations(*reopened, root);
+            }
             reopened->stop();
             return 0;
         }

@@ -1,6 +1,7 @@
 #include "nftpage_internal.h"
 #include "geocoin/nft/geometry_codec.hpp"
 #include <QComboBox>
+#include <QCoreApplication>
 #include <QGraphicsView>
 #include <QGraphicsScene>
 #include <QGridLayout>
@@ -26,6 +27,7 @@ protected:
 };
 
 class CreateNftDialog final : public QDialog {
+    Q_DECLARE_TR_FUNCTIONS(CreateNftDialog)
 public:
     explicit CreateNftDialog(QWidget* parent, WalletModel* walletModel)
         : QDialog(parent)
@@ -96,6 +98,8 @@ public:
         feeGc_->setText(minimumFee);
         feeGc_->setPlaceholderText(minimumFee);
 
+        nameEdit_->setObjectName(QStringLiteral("nftName"));
+        imageUriEdit_->setObjectName(QStringLiteral("nftImageUri"));
         royaltyPercent_->setRange(0, 100);
         royaltyPercent_->setValue(0);
 
@@ -146,7 +150,7 @@ public:
             rowLayout->addWidget(imageUriEdit_);
             rowLayout->addWidget(browseImageButton_);
             row->setLayout(rowLayout);
-            form->addRow(tr("Image URI"), row);
+            form->addRow(tr("Image URI *"), row);
             connect(browseImageButton_, &QPushButton::clicked, this, [this]() {
                 onBrowseImage();
             });
@@ -162,8 +166,8 @@ public:
             rowLayout->setContentsMargins(0, 0, 0, 0);
             rowLayout->addWidget(centerLatDeg_, 0, 0);
             rowLayout->addWidget(centerLonDeg_, 0, 1);
-            rowLayout->addWidget(sizeMeters_, 1, 0);
-            rowLayout->addWidget(autoFillSquareButton_, 1, 1);
+            rowLayout->addWidget(sizeMeters_, 1, 0, 1, 2);
+            rowLayout->addWidget(autoFillSquareButton_, 2, 0, 1, 2);
             row->setLayout(rowLayout);
 
             centerLatDeg_->setToolTip(tr("Center latitude (degrees)"));
@@ -433,6 +437,13 @@ private:
         if (name().isEmpty()) {
             markFieldError(nameEdit_);
             lightWarning(this, tr("NFT / Cadastr"), tr("Name is required."));
+            return;
+        }
+
+        if (walletModel_->readableNftImagePath(imageUri()).isEmpty()) {
+            markFieldError(imageUriEdit_);
+            lightWarning(this, tr("NFT / Cadastr"),
+                tr("Choose a readable local image using Browse, local:// or file://."));
             return;
         }
 
@@ -795,7 +806,7 @@ void NFTPage::createNftClicked() {
 
         const QString txid = lastCreatedTxid_.trimmed();
         const QString dataDir = walletModel ? walletModel->getDataDirectory() : QString();
-        const QString srcPath = resolveImageUriToLocalPath(dlg.imageUri(), dataDir);
+        const QString srcPath = walletModel ? walletModel->readableNftImagePath(dlg.imageUri()) : QString();
 
         QString qrData;
         if (walletModel) {

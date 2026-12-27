@@ -15,6 +15,15 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def libgeo_source(root=ROOT):
+    if os.environ.get("LIBGEO_SOURCE_DIR"):
+        return Path(os.environ["LIBGEO_SOURCE_DIR"]).resolve()
+    # CI checks out the SDK at libgeo/. Older trees may contain only libgeo/out.
+    if (root / "libgeo/CMakeLists.txt").is_file():
+        return root / "libgeo"
+    return root / "out/deps/libgeo"
+
+
 def manifest(root=ROOT):
     data = json.loads((root / "config/release-bundles.json").read_text(encoding="utf-8"))
     if data["version"] != 1:
@@ -43,7 +52,14 @@ def stage(root, output, build, profile, platform):
                 raise ValueError(f"Required release binary is missing: {source}")
             continue
         binaries.append((source, "bin/" + source.name))
-    sources = [(root / relative_path(src), str(relative_path(dst))) for src, dst in copies.items()]
+    sources = []
+    for src, dst in copies.items():
+        path = relative_path(src)
+        if path.parts[0] == "libgeo":
+            source = libgeo_source(root) / path.relative_to("libgeo")
+        else:
+            source = root / path
+        sources.append((source, str(relative_path(dst))))
     for source, _ in sources:
         if not source.is_file():
             raise ValueError(f"Required release file is missing: {source}")
@@ -141,6 +157,8 @@ def check(source, profile, platform, root=ROOT):
         if platform == "linux":
             allowed.add("lib/libgeo.so")
             required.add("lib/libgeo.so")
+            if not any(re.fullmatch(r"lib/libgeo\.so\.[0-9]+", name) for name in files):
+                raise ValueError("Required SDK runtime library missing: lib/libgeo.so.<SONAME version>")
         else:
             allowed.update({"lib/geo.lib", "bin/geo.dll"})
             required.update({"lib/geo.lib", "bin/geo.dll"})
@@ -152,7 +170,7 @@ def check(source, profile, platform, root=ROOT):
     for name, mode in files.items():
         relative_path(name)
         runtime = bool(re.fullmatch(r"lib/lib[^/]+\.so(?:\.[0-9]+)*", name)) if platform == "linux" else bool(re.fullmatch(r"bin/[^/]+\.dll", name, re.I))
-        if profile != "sdk" and name in {"lib/libgeo.so", "bin/geo.dll"}:
+        if profile != "sdk" and (name == "bin/geo.dll" or re.fullmatch(r"lib/libgeo\.so(?:\.[0-9]+)*", name)):
             runtime = False
         if profile != "user" and re.match(r"(?:lib/lib|bin/)Qt[56]", name, re.I):
             runtime = False

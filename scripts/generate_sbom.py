@@ -6,6 +6,7 @@ import configparser
 import datetime as dt
 import hashlib
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -95,6 +96,38 @@ def _submodule_components(root: Path) -> list[dict[str, Any]]:
         if url:
             component["externalReferences"] = [{"type": "vcs", "url": url}]
         components.append(component)
+    return components
+
+
+def _sdk_component(path: Path, platform: str, expected: str) -> dict[str, Any]:
+    if not (path / ".git").exists():
+        raise ValueError(f"Missing standalone libgeo Git checkout: {path}")
+    revision = subprocess.check_output(["git", "-C", path, "rev-parse", "HEAD"], text=True).strip()
+    if expected and expected != revision:
+        raise ValueError(f"libgeo revision {revision} differs from {expected}")
+    cmake = (path / "CMakeLists.txt").read_text(encoding="utf-8")
+    version = re.search(r"project\(libgeo\s+VERSION\s+([0-9.]+)", cmake, re.I)
+    if not version:
+        raise ValueError("Missing libgeo project version")
+    properties = [{"name": "geocoin:source", "value": "git-checkout"},
+                  {"name": "geocoin:git-commit", "value": revision}]
+    if platform:
+        properties.append({"name": "geocoin:platform", "value": platform})
+    return {"type": "library", "name": "libgeo", "version": version.group(1),
+            "properties": properties,
+            "externalReferences": [{"type": "vcs", "url": "https://github.com/NoemaCrypt/libgeo"}]}
+
+
+def _linux_components(build: Path) -> list[dict[str, Any]]:
+    versions = json.loads((build / "geocoin-dependencies.json").read_text(encoding="utf-8"))
+    components = []
+    for name in ("openssl", "rocksdb"):
+        version = versions.get(name, "")
+        if not re.fullmatch(r"\d+(?:\.\d+)+[a-z]*", version):
+            raise ValueError(f"Missing or invalid {name} version in {build}")
+        components.append({"type": "library", "name": name, "version": version,
+                           "properties": [{"name": "geocoin:package-manager", "value": "cmake-resolved"},
+                                          {"name": "geocoin:platform", "value": "linux"}]})
     return components
 
 
@@ -217,7 +250,7 @@ def _deduplicate_components(components: list[dict[str, Any]]) -> list[dict[str, 
         package_managers = _property_values(component, "geocoin:package-manager")
         if name and not component.get("version") and "vcpkg" in package_managers:
             manifest_by_name[name] = _merge_component(manifest_by_name.get(name, {}), component)
-        if name and component.get("version") and "vcpkg-resolved" in package_managers:
+        if name and component.get("version") and {"vcpkg-resolved", "cmake-resolved"} & package_managers:
             resolved_names.add(name)
 
     normalized: list[dict[str, Any]] = []
@@ -284,6 +317,7 @@ def main() -> int:
         action="store_true",
         help="Fail unless at least one versioned vcpkg-resolved component is present",
     )
+    parser.add_argument("--libgeo-commit", default="", help="Require the SDK checkout at this exact revision")
     args = parser.parse_args()
 
     root = Path(__file__).resolve().parents[1]
@@ -313,6 +347,19 @@ def main() -> int:
     else:
         resolved_roots = [root / "vcpkg_installed", root / "out" / "build"]
     components.extend(_resolved_vcpkg_components(resolved_roots, args.platform.strip()))
+    default_sdk = root / "libgeo" if (root / "libgeo/CMakeLists.txt").is_file() else root / "out/deps/libgeo"
+    sdk = Path(os.environ.get("LIBGEO_SOURCE_DIR") or default_sdk)
+    try:
+        if args.libgeo_commit or (not args.merge_sbom and (sdk / "CMakeLists.txt").is_file()):
+            components.append(_sdk_component(sdk, args.platform.strip(), args.libgeo_commit))
+        if args.platform == "linux":
+            builds = [build for build in resolved_roots if (build / "geocoin-dependencies.json").is_file()]
+            if args.libgeo_commit and not builds:
+                parser.error("Missing Linux CMake dependency versions in the specified build roots")
+            for build in builds:
+                components.extend(_linux_components(build))
+    except (OSError, subprocess.CalledProcessError, ValueError) as error:
+        parser.error(str(error))
 
     merge_paths: list[Path] = []
     for value in args.merge_sbom:

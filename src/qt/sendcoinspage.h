@@ -9,6 +9,7 @@
 
 class ClientModel;
 class WalletModel;
+namespace geocoin::wallet { struct PaymentPreview; }
 
 QT_BEGIN_NAMESPACE
 class QLineEdit;
@@ -28,6 +29,7 @@ public:
     void setClientModel(ClientModel *clientModel);
     void setWalletModel(WalletModel *walletModel);
     void applyTheme();
+    static QString confirmationText(const geocoin::wallet::PaymentPreview& payment);
 
 private:
     ClientModel *clientModel;

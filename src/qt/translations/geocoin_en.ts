@@ -2810,7 +2810,7 @@ Example:
     </message>
     <message>
         <location filename="../nftpage.cpp" line="757"/>
-        <source>Image URI</source>
+        <source>Image URI *</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
@@ -3068,6 +3068,10 @@ Example:
         <location filename="../nftpage.cpp" line="1225"/>
         <source>Failed to compute archive hash.</source>
         <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Choose a readable local image using Browse, local:// or file://.</source>
+        <translation>Choose a readable local image using Browse, local:// or file://.</translation>
     </message>
 </context>
 <context>
@@ -6921,6 +6925,14 @@ To: %4</source>
         <location filename="../sendcoinspage.cpp" line="338"/>
         <source>Error sending transaction: %1</source>
         <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>The payment inputs or fee changed. Review the payment and confirm again.</source>
+        <translation>The payment inputs or fee changed. Review the payment and confirm again.</translation>
+    </message>
+    <message>
+        <source>Fee is below the current relay minimum. Enter at least %1 GC.</source>
+        <translation>Fee is below the current relay minimum. Enter at least %1 GC.</translation>
     </message>
 </context>
 <context>

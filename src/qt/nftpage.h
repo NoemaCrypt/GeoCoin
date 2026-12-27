@@ -30,6 +30,7 @@ public:
     void setClientModel(ClientModel *model);
     void setWalletModel(WalletModel *model);
     void applyTheme();
+    static QString certificateNetwork();
 
 private:
     ClientModel *clientModel;

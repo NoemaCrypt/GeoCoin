@@ -7,11 +7,13 @@ on:
 permissions:
   contents: read
 
+env:
+  LIBGEO_REF: 120164031a88cd267aaa2bf85498a2e3421e8e8d # libgeo v0.3.1
+
 jobs:
   build-and-test:
     env:
       VCPKG_COMMIT: 3855d4d6b52353ee2e2f73044327e59d01a18c84
-      LIBGEO_REF: v0.3.1
     strategy:
       fail-fast: false
       matrix:
@@ -135,8 +137,6 @@ jobs:
 
   linux-arm64:
     runs-on: ubuntu-22.04-arm
-    env:
-      LIBGEO_REF: v0.3.1
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
@@ -166,8 +166,6 @@ jobs:
   macos-arm64:
     runs-on: macos-26
     timeout-minutes: 150
-    env:
-      LIBGEO_REF: v0.3.1
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
