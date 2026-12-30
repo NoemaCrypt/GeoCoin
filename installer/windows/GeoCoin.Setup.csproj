@@ -6,7 +6,7 @@
     <UseWindowsForms>true</UseWindowsForms>
     <LangVersion>latest</LangVersion>
     <AssemblyName>GeoCoin-Setup</AssemblyName>
-    <Version>0.1.4</Version>
+    <Version>0.1.5</Version>
     <Product>GeoCoin Core Setup</Product>
     <ApplicationIcon>../../src/qt/res/icons/geocoin.ico</ApplicationIcon>
     <ApplicationManifest>app.manifest</ApplicationManifest>
