@@ -684,7 +684,7 @@ void test_secret_file_security() {
     {
         utils::ScopedWindowsHandle handle(::CreateFileW(
             secret_path.c_str(),
-            WRITE_DAC,
+            GENERIC_READ | READ_CONTROL | WRITE_DAC,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             nullptr,
             OPEN_EXISTING,
