@@ -16,6 +16,7 @@
 #include "geocoin/core/transaction.hpp"
 #include "geocoin/crypto/addresses.hpp"
 #include "geocoin/utils/bytes.hpp"
+#include "geocoin/utils/secret_file.hpp"
 #include "geocoin/wallet/address_funds.hpp"
 #include "geocoin/wallet/multisig.hpp"
 #include "geocoin/wallet/wallet.hpp"
@@ -877,17 +878,35 @@ void checkTransactionPageDetachAndSecretHygiene()
         GUIUtil::cleanseQString(cancelLiveHandle);
     }
 
-    // F-GUI-10: readPrivateKeyFileHex parses/validates on std::string before constructing QString.
     QTemporaryDir keyDir;
     geocoin::test::expect(keyDir.isValid(), "key file temp dir");
+#ifdef Q_OS_WIN
+    {
+        const QString path = keyDir.filePath(QStringLiteral("geocoin-gpu-rpc-test.pass"));
+        const QByteArray password("synthetic-miner-password\n");
+        geocoin::test::expect(GUIUtil::writeNewPrivateFile(path, password),
+                              "GPU RPC file can be created in a normal Windows temp directory");
+        geocoin::test::expect(!GUIUtil::writeNewPrivateFile(path, QByteArray("replacement\n")),
+                              "GPU RPC file creation never overwrites an existing file");
+        geocoin::test::expect(geocoin::utils::read_secret_file(path.toStdWString(), "RPC password") ==
+                                  "synthetic-miner-password",
+                              "GPU miner accepts the GUI-created RPC file");
+        geocoin::test::expect(QFile::remove(path), "GPU RPC file can be removed after use");
+    }
+#endif
+
+    // F-GUI-10: readPrivateKeyFileHex parses/validates on std::string before constructing QString.
     const QString keyPath = keyDir.filePath(QStringLiteral("test-key.txt"));
     const QString expectedHex = QString(64, QLatin1Char('a'));
     {
+        const QByteArray content = QByteArray("Private Key:  ") + expectedHex.toLatin1() + QByteArray("  \n");
+#ifdef Q_OS_WIN
+        geocoin::test::expect(GUIUtil::writeNewPrivateFile(keyPath, content), "create private key fixture");
+#else
         QFile keyFile(keyPath);
         geocoin::test::expect(keyFile.open(QIODevice::WriteOnly | QIODevice::Truncate), "open key file");
-        keyFile.write(QByteArray("Private Key:  ") + expectedHex.toLatin1() + QByteArray("  \n"));
+        keyFile.write(content);
         keyFile.close();
-#ifndef Q_OS_WIN
         geocoin::test::expect(QFile::setPermissions(keyPath, QFileDevice::ReadOwner | QFileDevice::WriteOwner),
                               "restrict key file permissions");
 #endif

@@ -57,6 +57,11 @@ namespace GUIUtil
 
     using ScopedStringCleanser = geocoin::utils::ScopedContainerCleanser<std::string>;
 
+#ifdef Q_OS_WIN
+    /** Create a new file with the same owner-only access policy as read_secret_file. */
+    bool writeNewPrivateFile(const QString& path, const QByteArray& data);
+#endif
+
     /** Read one 32-byte hex key through the shared owner-only secret-file policy. */
     bool readPrivateKeyFileHex(
         const QString& path,

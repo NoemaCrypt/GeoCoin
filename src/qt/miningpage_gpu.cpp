@@ -249,9 +249,12 @@ bool MiningPage::startPrivateGpuRpc(QString *error)
         .arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
     QString adminRpcPassword = QUuid::createUuid().toString(QUuid::WithoutBraces);
     GUIUtil::ScopedQStringCleanser adminPasswordCleanser(adminRpcPassword);
-    const QString passwordTemplate = QDir(
-        QStandardPaths::writableLocation(QStandardPaths::TempLocation)
-    ).filePath(QStringLiteral("geocoin-gpu-rpc-XXXXXX.pass"));
+    const QDir tempDir(QStandardPaths::writableLocation(QStandardPaths::TempLocation));
+#ifdef Q_OS_WIN
+    const QString passwordPath = tempDir.filePath(
+        QStringLiteral("geocoin-gpu-rpc-%1.pass").arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
+#else
+    const QString passwordTemplate = tempDir.filePath(QStringLiteral("geocoin-gpu-rpc-XXXXXX.pass"));
     QTemporaryFile passFile(passwordTemplate);
     passFile.setAutoRemove(true);
     if (!passFile.open()) {
@@ -265,10 +268,15 @@ bool MiningPage::startPrivateGpuRpc(QString *error)
         stopPrivateGpuRpc();
         return false;
     }
+#endif
     QByteArray passwordBytes = gpuRpcPassword.toUtf8();
     passwordBytes.append('\n');
+#ifdef Q_OS_WIN
+    const bool passwordWritten = GUIUtil::writeNewPrivateFile(passwordPath, passwordBytes);
+#else
     const bool passwordWritten =
         passFile.write(passwordBytes) == passwordBytes.size() && passFile.flush();
+#endif
     passwordBytes.fill('\0');
     passwordBytes.clear();
     if (!passwordWritten) {
@@ -276,9 +284,13 @@ bool MiningPage::startPrivateGpuRpc(QString *error)
         stopPrivateGpuRpc();
         return false;
     }
+#ifdef Q_OS_WIN
+    gpuRpcPasswordFile = passwordPath;
+#else
     gpuRpcPasswordFile = passFile.fileName();
     passFile.setAutoRemove(false);
     passFile.close();
+#endif
 
     const std::string adminUserBytes = adminRpcUser.toStdString();
     std::string adminPasswordBytes = adminRpcPassword.toStdString();

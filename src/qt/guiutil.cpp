@@ -160,6 +160,32 @@ void cleanseString(std::string& value)
     geocoin::utils::cleanse_container(value);
 }
 
+#ifdef Q_OS_WIN
+bool writeNewPrivateFile(const QString& path, const QByteArray& data)
+{
+    // QFile::setPermissions does not change Windows ACLs. Protect the file at
+    // creation, before writing anything, even when Temp grants inherited access.
+    geocoin::utils::CurrentUserOnlySecurity security;
+    if (!security.valid() || data.isEmpty()) return false;
+    const auto nativePath = path.toStdWString();
+    geocoin::utils::ScopedWindowsHandle file(::CreateFileW(
+        nativePath.c_str(), GENERIC_WRITE | READ_CONTROL, 0, security.attributes(),
+        CREATE_NEW, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    if (file.get() == INVALID_HANDLE_VALUE) return false;
+
+    const auto size = static_cast<DWORD>(data.size());
+    DWORD written = 0;
+    if (!geocoin::utils::is_regular_nonreparse_file(file.get()) ||
+        !geocoin::utils::is_file_private_to_current_user(file.get()) ||
+        !::WriteFile(file.get(), data.constData(), size, &written, nullptr) || written != size) {
+        file.reset();
+        ::DeleteFileW(nativePath.c_str());
+        return false;
+    }
+    return true;
+}
+#endif
+
 bool readPrivateKeyFileHex(
     const QString& path,
     QString& privateKeyHex,
